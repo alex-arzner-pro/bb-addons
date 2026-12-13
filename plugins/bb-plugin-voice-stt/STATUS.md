@@ -7,8 +7,8 @@
 
 ## Живой режим (диктовка, спека `docs/specs/voice-stt-live.md`)
 
-Версия 0.1.29 (отображаемое имя — «Gemini STT Live Voice», id остаётся `voice-stt`). Решения — ADR-0014 (вход, плавающая кнопка), ADR-0016
-(захват микрофона), ADR-0063 (нулевая потеря диктовки).
+Версия 0.1.30 (отображаемое имя — «Gemini STT Live Voice», id остаётся `voice-stt`). Решения — ADR-0014 (вход, плавающая кнопка), ADR-0016
+(захват микрофона), ADR-0063 (нулевая потеря диктовки + дополнение от 2026-12-13).
 
 - Вход — перетаскиваемая плавающая кнопка; в строке ввода — нативный
   микрофон bb. Тап — старт/стоп, удержание — push-to-talk, перенос —
@@ -52,7 +52,17 @@
   `RetryPayload` и одиночный `retry()` на плашке ошибки (`canRetry`);
   однократный серверный ретрай отключения хоста (`withHostRetry`);
   идемпотентный `mkdir(tempDir, { recursive: true })` в `chain.ts`.
-- Тесты: 199 (`npx vitest run`), `npx tsc --noEmit`, `bb plugin build .`.
+- Изоляция Gemini Live и длинный стриминг (0.1.30, PLUG-536, ADR-0063):
+  живая сессия Gemini (`WorkerLiveGeminiSession`, `LiveSessionWorkerHost`)
+  работает в одном тёплом мультиплексированном потоке `node:worker_threads`
+  (`new Worker(WORKER_SOURCE, { eval: true })` + `unref()`, прогрев в
+  `liveToken`, `bb.onDispose` → `dispose()`, при падении — `gemini_live_worker_exit`
+  с автовосстановлением на следующем сеансе); порог потокового
+  `MediaRecorder` `STREAM_MAX_BLOB_BYTES` поднят до 4 МБ с адаптивным
+  троттлингом нефинального декода (`< 512 КБ` / `512–1536 КБ` → 1 с /
+  `> 1536 КБ` → 2 с, `flushStream()` декодирует хвост немедленно);
+  `FFMPEG_TIMEOUT_MS` поднят с 4 с до 10 с.
+- Тесты: 216 (`npx vitest run`, включая тест воркера из собранного `dist/server.js`), `npx tsc --noEmit`, `bb plugin build .`.
 
 Проверено 07.11: эмуляция WebKit (iPhone 15, десктоп 1440×900) и
 Chromium (iPhone 15, «мёртвый» Web Audio); реальные записи с iPhone и

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AiServiceFailure,
   FAILURE_CODES,
+  FFMPEG_TIMEOUT_MS,
   contract,
   languageBaseCode,
   normalizeLanguage,
@@ -106,5 +107,9 @@ describe("host RPC contract (§5)", () => {
     const out = contract["voice-stt.status"].output;
     expect(out.safeParse({ codexAuth: "expired", ffmpeg: true }).success).toBe(true);
     expect(out.safeParse({ codexAuth: "bogus", ffmpeg: true }).success).toBe(false);
+  });
+
+  it("FFMPEG_TIMEOUT_MS is 10_000 ms (voice-stt.md §5, PLUG-536)", () => {
+    expect(FFMPEG_TIMEOUT_MS).toBe(10_000);
   });
 });

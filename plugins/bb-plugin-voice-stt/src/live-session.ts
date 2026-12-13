@@ -33,7 +33,7 @@ import {
 export const LIVE_FINISH_MIN_WAIT_MS = 800;
 export const LIVE_FINISH_SETTLE_MS = 1_000;
 export const LIVE_FINISH_CAP_MS = 6_000;
-const FINISH_POLL_MS = 80;
+export const LIVE_FINISH_POLL_MS = 80;
 
 const DEFAULT_SETUP_TIMEOUT_MS = 5_000;
 
@@ -291,7 +291,7 @@ export class LiveGeminiSession {
         return;
       }
       this.scheduleFinishCheck();
-    }, FINISH_POLL_MS);
+    }, LIVE_FINISH_POLL_MS);
   }
 
   private socketFailure(detail: string): void {
