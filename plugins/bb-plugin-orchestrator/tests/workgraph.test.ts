@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import test, { beforeEach, after } from "node:test";
 import fs, { writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { makeTempDir } from "./helpers/temp.js";
 import {
@@ -23,6 +24,8 @@ import {
   runResume,
   runEnqueue,
   runApprove,
+  type RunQueueDeps,
+  type ShadowEvalMemoEntry,
   DEFAULT_ALLOWED_ENV_VARS,
   buildChecksEnvironment,
   runTddFailFirstVerification,
@@ -4533,4 +4536,583 @@ test("PLUG-432 §31.9 п. 8: review.verdict carries the optional target additive
   assert.equal("target" in (withoutTarget ?? {}), false);
   assert.equal(immutableReviewVerdict(store, store.get(ids[0]!)!, "auditor")?.target, "spec");
   assert.equal(immutableReviewVerdict(store, store.get(ids[1]!)!, "auditor")?.target, undefined);
+});
+
+// ── PLUG-535 (A2..A5): shadow_eval memoization, tracker interval, explicit run-queue ──
+
+function createPlug535Fixture() {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const store = new DelegationStore(db);
+
+  let clock = 1_000_000;
+  const now = () => clock;
+  const setClock = (ms: number) => {
+    clock = ms;
+  };
+  const advance = (ms: number) => {
+    clock += ms;
+  };
+
+  // Spy on store.updateTask (only counted when counting is enabled, not during fixture setup)
+  let countingUpdates = false;
+  const updateCalls: string[] = [];
+  const origUpdateTask = store.updateTask.bind(store);
+  store.updateTask = ((taskKey: string, updates: any, at?: number) => {
+    if (countingUpdates) updateCalls.push(taskKey);
+    return origUpdateTask(taskKey, updates, at ?? clock);
+  }) as typeof store.updateTask;
+
+  const branchShas: Record<string, string> = {
+    "task-demo-1": "a".repeat(40),
+    "task-demo-1-v2": "c".repeat(40),
+    "task-demo-2": "b".repeat(40),
+  };
+
+  const cmdCalls: { bin: string; args: string[] }[] = [];
+  const cmd: CmdRunner = {
+    run: async (bin, args) => {
+      cmdCalls.push({ bin, args: [...args] });
+      if (bin === "git" && args[0] === "rev-parse") {
+        const refArg = args[args.length - 1] ?? "";
+        for (const [branchName, sha] of Object.entries(branchShas)) {
+          if (
+            refArg === `refs/heads/${branchName}` ||
+            refArg === branchName ||
+            refArg === `${branchName}^{commit}`
+          ) {
+            return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+          }
+        }
+        return { exitCode: 1, stdout: "", stderr: "not found" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  };
+
+  const bbCliCalls: string[][] = [];
+  const bbCli: BbCli = {
+    run: async (args) => {
+      bbCliCalls.push([...args]);
+      return ok("{}");
+    },
+  };
+
+  const repoCtxCalls: string[] = [];
+  const resolveTaskRepoContext = async (task: { task_key: string }) => {
+    repoCtxCalls.push(task.task_key);
+    return { repoRoot: "/tmp/plug535-fake-repo", mergeBaseBranch: "main" };
+  };
+
+  const trackerStatuses: Record<string, string | null> = {
+    "DEMO-1": "in_progress",
+    "DEMO-2": "todo",
+    "DEMO-3": "in_progress",
+    "DEMO-4": "in_progress",
+  };
+  const trackerSingleCalls: string[] = [];
+  const trackerBatchCalls: string[][] = [];
+
+  const getTrackerStatus = async (key: string) => {
+    trackerSingleCalls.push(key);
+    return trackerStatuses[key] ?? null;
+  };
+  const getTrackerStatuses = async (keys: readonly string[]) => {
+    trackerBatchCalls.push([...keys]);
+    const out = new Map<string, string | null>();
+    for (const k of keys) out.set(k, trackerStatuses[k] ?? null);
+    return out;
+  };
+
+  const policyLoad = parsePolicy(
+    JSON.stringify({
+      version: 1,
+      specBeforeCode: false,
+      limits: { maxActive: 5 },
+      levels: {
+        complex: { chain: ["simple"] },
+        simple: { chain: ["simple"] },
+        review: { role: "auditor", chain: ["simple"] },
+      },
+      routes: {
+        simple: { preset: "simple", provider: "acp-opencode" },
+      },
+    }),
+  );
+
+  // Task 1: code/running with completed code delegation
+  store.insertTask(
+    {
+      taskKey: "DEMO-1",
+      projectId: "p-shadow",
+      coordinatorThreadId: "coord-1",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+      branch: "task-demo-1",
+    },
+    clock - 5_000,
+  );
+  origUpdateTask("DEMO-1", { node: "code", status: "running", entered_at: clock - 4_000 }, clock - 4_000);
+  const del1 = store.insert({
+    taskKey: "DEMO-1",
+    projectId: "p-shadow",
+    coordinatorThreadId: "coord-1",
+    level: "complex",
+    route: "simple",
+    preset: "simple",
+    provider: "acp-opencode",
+  });
+  store.setStatus(del1.id, "done");
+  db.prepare(
+    "UPDATE delegations SET created_at = ?, result_sha = ?, result_commits = ? WHERE id = ?",
+  ).run(clock - 3_000, "1".repeat(40), 2, del1.id);
+
+  // Task 2: start/queued (simple route -> queue_take transitions to code -> triggers shadow spec gate)
+  store.insertTask(
+    {
+      taskKey: "DEMO-2",
+      projectId: "p-shadow",
+      coordinatorThreadId: "coord-1",
+      route: "simple",
+      level: "simple",
+      confirmationMode: "auto",
+      branch: "task-demo-2",
+    },
+    clock - 5_000,
+  );
+
+  const shadowEvalMemo = new Map<string, ShadowEvalMemoEntry>();
+  const trackerSyncLastChecked = new Map<string, number>();
+
+  const resetCounters = () => {
+    updateCalls.length = 0;
+    cmdCalls.length = 0;
+    bbCliCalls.length = 0;
+    repoCtxCalls.length = 0;
+    trackerSingleCalls.length = 0;
+    trackerBatchCalls.length = 0;
+  };
+
+  const baseDeps = (): RunQueueDeps => ({
+    store,
+    workGraphMode: "shadow",
+    policy: policyLoad.policy,
+    cmd,
+    bbCli,
+    repoRoot: "/tmp/plug535-fake-repo",
+    resolveTaskRepoContext,
+    getTrackerStatus,
+    getTrackerStatuses,
+    now,
+  });
+
+  const runBackground = async (extra?: Partial<RunQueueDeps>) => {
+    countingUpdates = true;
+    try {
+      return await runRunQueue({
+        ...baseDeps(),
+        shadowEvalMemo,
+        shadowEvalMinIntervalMs: 60_000,
+        trackerSyncMinIntervalMs: 60_000,
+        trackerSyncLastChecked,
+        ...extra,
+      });
+    } finally {
+      countingUpdates = false;
+    }
+  };
+
+  const runExplicitCli = async (extra?: Partial<RunQueueDeps>) => {
+    countingUpdates = true;
+    try {
+      return await runRunQueue({
+        ...baseDeps(),
+        forceShadowEval: true,
+        shadowEvalMemo,
+        ...extra,
+      });
+    } finally {
+      countingUpdates = false;
+    }
+  };
+
+  const stripEvaluatedAt = (ev: Record<string, unknown> | undefined) => {
+    if (!ev) return ev;
+    const copy = { ...ev };
+    delete copy.evaluated_at;
+    return copy;
+  };
+
+  return {
+    db,
+    store,
+    origUpdateTask,
+    del1,
+    now,
+    setClock,
+    advance,
+    updateCalls,
+    cmdCalls,
+    bbCliCalls,
+    repoCtxCalls,
+    trackerStatuses,
+    trackerSingleCalls,
+    trackerBatchCalls,
+    shadowEvalMemo,
+    trackerSyncLastChecked,
+    resetCounters,
+    baseDeps,
+    runBackground,
+    runExplicitCli,
+    stripEvaluatedAt,
+  };
+}
+
+test("PLUG-535 (A2): repeated background pass within 60s window performs zero updateTask, cmd, bbCli, repoCtx, and tracker calls", async () => {
+  const f = createPlug535Fixture();
+
+  // Pass 1: full evaluation for both tasks
+  await f.runBackground();
+  const t1After1 = f.store.getTask("DEMO-1")!;
+  const t2After1 = f.store.getTask("DEMO-2")!;
+  const eval1 = JSON.parse(t1After1.payload ?? "{}").shadow_eval;
+  const eval2 = JSON.parse(t2After1.payload ?? "{}").shadow_eval;
+
+  assert.equal(f.updateCalls.length, 2, "one updateTask per task on initial pass");
+  assert.equal(eval1.evaluated_at, 1_000_000, "evaluated_at must equal deps.now");
+  assert.equal(eval2.evaluated_at, 1_000_000, "evaluated_at must equal deps.now");
+  assert.equal(eval1.spec_gate?.outcome, "pass");
+  assert.equal(eval1.spec_gate?.base?.ref, "task-demo-1");
+  assert.equal(eval2.spec_gate?.outcome, "pass");
+  assert.equal(eval2.spec_gate?.base?.ref, "task-demo-2");
+  assert.ok(f.cmdCalls.length > 0);
+  assert.equal(f.trackerBatchCalls.length, 1);
+
+  // Pass 2: 5s later with no changes -> completely skipped
+  f.resetCounters();
+  f.advance(5_000);
+  await f.runBackground();
+
+  assert.equal(f.updateCalls.length, 0, "0 updateTask calls within window");
+  assert.equal(f.cmdCalls.length, 0, "0 cmd.run calls within window");
+  assert.equal(f.bbCliCalls.length, 0, "0 bbCli.run calls within window");
+  assert.equal(f.repoCtxCalls.length, 0, "0 resolveTaskRepoContext calls within window");
+  assert.equal(f.trackerSingleCalls.length, 0, "0 getTrackerStatus calls within window");
+  assert.equal(f.trackerBatchCalls.length, 0, "0 getTrackerStatuses calls within window");
+
+  const t1After2 = f.store.getTask("DEMO-1")!;
+  const t2After2 = f.store.getTask("DEMO-2")!;
+  assert.equal(t1After2.payload, t1After1.payload, "DEMO-1 payload unchanged byte-for-byte");
+  assert.equal(t1After2.updated_at, t1After1.updated_at, "DEMO-1 updated_at unchanged");
+  assert.equal(t2After2.payload, t2After1.payload, "DEMO-2 payload unchanged byte-for-byte");
+  assert.equal(t2After2.updated_at, t2After1.updated_at, "DEMO-2 updated_at unchanged");
+});
+
+test("PLUG-535 (A3): expired 60s window re-checks tracker and gate but skips updateTask when shadow_eval is unchanged, then re-arms memo", async () => {
+  const f = createPlug535Fixture();
+
+  // Pass 1 (t=1_000_000) & Pass 2 (t=1_005_000)
+  await f.runBackground();
+  const payload1After1 = f.store.getTask("DEMO-1")!.payload;
+  const updated1After1 = f.store.getTask("DEMO-1")!.updated_at;
+  f.advance(5_000);
+  await f.runBackground();
+
+  // Pass 3: 61s after Pass 1 (t=1_061_000) without changes
+  f.resetCounters();
+  f.setClock(1_061_000);
+  await f.runBackground();
+
+  assert.equal(f.trackerBatchCalls.length, 1, "expired eval window must force tracker check");
+  assert.deepEqual([...f.trackerBatchCalls[0]!].sort(), ["DEMO-1", "DEMO-2"]);
+  assert.deepEqual([...f.repoCtxCalls].sort(), ["DEMO-1", "DEMO-2"], "gate invoked once per task");
+  assert.ok(f.cmdCalls.length > 0, "git invoked by gate after window expiry");
+  assert.equal(f.updateCalls.length, 0, "0 updateTask calls when shadow_eval without evaluated_at is unchanged");
+  assert.equal(f.store.getTask("DEMO-1")!.payload, payload1After1);
+  assert.equal(f.store.getTask("DEMO-1")!.updated_at, updated1After1);
+
+  // Pass 4: 5s later (t=1_066_000) -> memo refreshed, 0 calls again
+  f.resetCounters();
+  f.advance(5_000);
+  await f.runBackground();
+
+  assert.equal(f.cmdCalls.length, 0, "0 cmd calls 5s after refreshed window");
+  assert.equal(f.bbCliCalls.length, 0, "0 bbCli calls 5s after refreshed window");
+  assert.equal(f.repoCtxCalls.length, 0, "0 repoCtx calls 5s after refreshed window");
+  assert.equal(f.trackerSingleCalls.length, 0, "0 single tracker calls 5s after refreshed window");
+  assert.equal(f.trackerBatchCalls.length, 0, "0 batch tracker calls 5s after refreshed window");
+  assert.equal(f.updateCalls.length, 0, "0 updateTask calls 5s after refreshed window");
+});
+
+test("PLUG-535 (A4): state mutations immediately re-evaluate only the changed task and respect terminal tracker status", async () => {
+  const compareAgainstNoMemo = async (
+    f: ReturnType<typeof createPlug535Fixture>,
+    taskKey: string,
+  ) => {
+    const withMemoEval = f.stripEvaluatedAt(
+      JSON.parse(f.store.getTask(taskKey)!.payload ?? "{}").shadow_eval,
+    );
+    await runRunQueue({ ...f.baseDeps() });
+    const noMemoEval = f.stripEvaluatedAt(
+      JSON.parse(f.store.getTask(taskKey)!.payload ?? "{}").shadow_eval,
+    );
+    assert.deepEqual(
+      withMemoEval,
+      noMemoEval,
+      `${taskKey}: memoized shadow_eval must match no-memo evaluation (except evaluated_at)`,
+    );
+  };
+
+  // (a) Delegation status change and result_sha change
+  {
+    const f = createPlug535Fixture();
+    await f.runBackground();
+
+    // Delegation status done -> failed
+    f.resetCounters();
+    f.advance(5_000);
+    f.store.setStatus(f.del1.id, "failed");
+    await f.runBackground();
+
+    assert.deepEqual(f.trackerBatchCalls, [["DEMO-1"]], "(a/status): only DEMO-1 checked in tracker");
+    assert.deepEqual(f.repoCtxCalls, ["DEMO-1"], "(a/status): gate called only for DEMO-1");
+    assert.deepEqual(f.updateCalls, ["DEMO-1"], "(a/status): single updateTask for DEMO-1, 0 for DEMO-2");
+    await compareAgainstNoMemo(f, "DEMO-1");
+
+    // Delegation result_sha change
+    f.resetCounters();
+    f.advance(5_000);
+    f.db.prepare("UPDATE delegations SET result_sha = ? WHERE id = ?").run("2".repeat(40), f.del1.id);
+    await f.runBackground();
+
+    assert.deepEqual(f.trackerBatchCalls, [["DEMO-1"]], "(a/sha): only DEMO-1 checked in tracker");
+    assert.deepEqual(f.repoCtxCalls, ["DEMO-1"], "(a/sha): gate called only for DEMO-1");
+    assert.equal(f.updateCalls.includes("DEMO-2"), false, "(a/sha): DEMO-2 untouched");
+    await compareAgainstNoMemo(f, "DEMO-1");
+  }
+
+  // (b) payload.mirror mutation (mirrorStateHash invalidation)
+  {
+    const f = createPlug535Fixture();
+    await f.runBackground();
+
+    f.resetCounters();
+    f.advance(5_000);
+    const curPayload = JSON.parse(f.store.getTask("DEMO-1")!.payload ?? "{}");
+    curPayload.mirror = { dispatched: true, last_verdict: { review: "OK" } };
+    f.origUpdateTask("DEMO-1", { payload: JSON.stringify(curPayload) }, f.now());
+    await f.runBackground();
+
+    assert.deepEqual(f.trackerBatchCalls, [["DEMO-1"]], "(b): only DEMO-1 checked in tracker");
+    assert.deepEqual(f.repoCtxCalls, ["DEMO-1"], "(b): gate called only for DEMO-1");
+    assert.equal(f.updateCalls.includes("DEMO-2"), false, "(b): DEMO-2 untouched");
+    await compareAgainstNoMemo(f, "DEMO-1");
+  }
+
+  // (c) Task node change
+  {
+    const f = createPlug535Fixture();
+    await f.runBackground();
+
+    f.resetCounters();
+    f.advance(5_000);
+    f.origUpdateTask("DEMO-1", { node: "review" }, f.now());
+    await f.runBackground();
+
+    assert.deepEqual(f.trackerBatchCalls, [["DEMO-1"]], "(c): only DEMO-1 checked in tracker");
+    assert.deepEqual(f.updateCalls, ["DEMO-1"], "(c): single updateTask for DEMO-1");
+    assert.equal(f.repoCtxCalls.length, 0, "(c): DEMO-2 untouched and review node needs no spec gate");
+    assert.equal(
+      JSON.parse(f.store.getTask("DEMO-1")!.payload ?? "{}").shadow_eval.current_node,
+      "review",
+    );
+    await compareAgainstNoMemo(f, "DEMO-1");
+  }
+
+  // (d) Task branch change without node change
+  {
+    const f = createPlug535Fixture();
+    await f.runBackground();
+
+    f.resetCounters();
+    f.advance(5_000);
+    f.origUpdateTask("DEMO-1", { branch: "task-demo-1-v2" }, f.now());
+    await f.runBackground();
+
+    assert.deepEqual(f.trackerBatchCalls, [["DEMO-1"]], "(d): only DEMO-1 checked in tracker");
+    assert.deepEqual(f.repoCtxCalls, ["DEMO-1"], "(d): gate called only for DEMO-1");
+    assert.deepEqual(f.updateCalls, ["DEMO-1"], "(d): single updateTask for DEMO-1");
+    const ev = JSON.parse(f.store.getTask("DEMO-1")!.payload ?? "{}").shadow_eval;
+    assert.equal(ev.spec_gate?.base?.ref, "task-demo-1-v2");
+    assert.equal(ev.spec_gate?.base?.sha, "c".repeat(40));
+    await compareAgainstNoMemo(f, "DEMO-1");
+  }
+
+  // (e) Counter growth (code_review_rounds)
+  {
+    const f = createPlug535Fixture();
+    await f.runBackground();
+
+    f.resetCounters();
+    f.advance(5_000);
+    f.origUpdateTask("DEMO-1", { code_review_rounds: 1 }, f.now());
+    await f.runBackground();
+
+    assert.deepEqual(f.trackerBatchCalls, [["DEMO-1"]], "(e): only DEMO-1 checked in tracker");
+    assert.deepEqual(f.repoCtxCalls, ["DEMO-1"], "(e): gate called only for DEMO-1");
+    assert.equal(f.updateCalls.includes("DEMO-2"), false, "(e): DEMO-2 untouched");
+    await compareAgainstNoMemo(f, "DEMO-1");
+  }
+
+  // Terminal tracker status for mutated task: closes via shadow:sync, no fresh would_transition
+  {
+    const f = createPlug535Fixture();
+    await f.runBackground();
+    const oldEvalAt = JSON.parse(f.store.getTask("DEMO-1")!.payload ?? "{}").shadow_eval.evaluated_at;
+
+    f.resetCounters();
+    f.advance(5_000);
+    f.origUpdateTask("DEMO-1", { branch: "task-demo-1-v2" }, f.now());
+    f.trackerStatuses["DEMO-1"] = "done";
+    await f.runBackground();
+
+    const closed = f.store.getTask("DEMO-1")!;
+    assert.equal(closed.status, "done", "changed task closed in tracker must transition to done");
+    const lastTr = f.store.listTransitions("DEMO-1").at(-1)!;
+    assert.equal(lastTr.actor, "shadow:sync");
+    assert.equal(lastTr.reason, "tracker-terminal:done");
+    assert.deepEqual(f.repoCtxCalls, [], "closed task must not run shadow spec gate");
+    assert.deepEqual(f.updateCalls, [], "closed task must not receive fresh shadow_eval");
+    assert.equal(
+      JSON.parse(closed.payload ?? "{}").shadow_eval.evaluated_at,
+      oldEvalAt,
+      "no fresh would_transition written after tracker close",
+    );
+    assert.equal(f.shadowEvalMemo.has("DEMO-1"), false, "closed task evicted from shadowEvalMemo");
+  }
+});
+
+test("PLUG-535 (A5): explicit run-queue checks all open shadow statuses without tracker interval, forces full eval, and updates memo", async () => {
+  const f = createPlug535Fixture();
+
+  // Add two open shadow tasks outside queued/running: waiting_approval and stalled
+  f.store.insertTask(
+    {
+      taskKey: "DEMO-3",
+      projectId: "p-shadow",
+      coordinatorThreadId: "coord-1",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "manual",
+    },
+    f.now() - 5_000,
+  );
+  f.origUpdateTask("DEMO-3", { node: "owner_gate", status: "waiting_approval" }, f.now() - 4_000);
+
+  f.store.insertTask(
+    {
+      taskKey: "DEMO-4",
+      projectId: "p-shadow",
+      coordinatorThreadId: "coord-1",
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    },
+    f.now() - 5_000,
+  );
+  f.origUpdateTask("DEMO-4", { node: "code", status: "stalled" }, f.now() - 4_000);
+
+  // Initial background pass populates trackerSyncLastChecked for all 4 tasks and memo for DEMO-1/DEMO-2
+  await f.runBackground();
+  assert.equal(f.trackerBatchCalls.length, 1);
+  assert.deepEqual([...f.trackerBatchCalls[0]!].sort(), ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-4"]);
+  const lastCheckedSnapshot = new Map(f.trackerSyncLastChecked);
+  assert.equal(lastCheckedSnapshot.get("DEMO-3"), 1_000_000);
+  assert.equal(lastCheckedSnapshot.get("DEMO-4"), 1_000_000);
+
+  // 5s later: explicit CLI run-queue (forceShadowEval: true, same memo, NO trackerSyncMinIntervalMs/LastChecked)
+  f.resetCounters();
+  f.advance(5_000); // 1_005_000
+  f.trackerStatuses["DEMO-4"] = "done";
+  await f.runExplicitCli();
+
+  assert.equal(f.trackerBatchCalls.length, 1, "explicit run-queue does one batch tracker sync");
+  assert.deepEqual(
+    [...f.trackerBatchCalls[0]!].sort(),
+    ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-4"],
+    "all 4 open shadow tasks including waiting_approval and stalled must be checked without interval skip",
+  );
+  assert.equal(f.store.getTask("DEMO-4")!.status, "done", "stalled task closed by tracker done status");
+  const demo4Tr = f.store.listTransitions("DEMO-4").at(-1)!;
+  assert.equal(demo4Tr.actor, "shadow:sync");
+  assert.equal(demo4Tr.reason, "tracker-terminal:done");
+  assert.deepEqual(
+    f.trackerSyncLastChecked,
+    lastCheckedSnapshot,
+    "explicit run-queue must not modify shared trackerSyncLastChecked",
+  );
+  assert.deepEqual([...f.repoCtxCalls].sort(), ["DEMO-1", "DEMO-2"], "gate ran for both A2 tasks");
+  assert.deepEqual([...f.updateCalls].sort(), ["DEMO-1", "DEMO-2"], "one updateTask per A2 task");
+  assert.equal(JSON.parse(f.store.getTask("DEMO-1")!.payload ?? "{}").shadow_eval.evaluated_at, 1_005_000);
+  assert.equal(JSON.parse(f.store.getTask("DEMO-2")!.payload ?? "{}").shadow_eval.evaluated_at, 1_005_000);
+  assert.equal(f.shadowEvalMemo.get("DEMO-1")?.evaluatedAt, 1_005_000);
+  assert.equal(f.shadowEvalMemo.get("DEMO-2")?.evaluatedAt, 1_005_000);
+
+  // Next background pass 5s later (1_010_000): 0 cmd, 0 bbCli, 0 updateTask, 0 tracker calls
+  f.resetCounters();
+  f.advance(5_000);
+  await f.runBackground();
+
+  assert.equal(f.cmdCalls.length, 0, "0 cmd calls on background pass after explicit run-queue");
+  assert.equal(f.bbCliCalls.length, 0, "0 bbCli calls on background pass after explicit run-queue");
+  assert.equal(f.repoCtxCalls.length, 0, "0 repoCtx calls on background pass after explicit run-queue");
+  assert.equal(f.updateCalls.length, 0, "0 updateTask calls on background pass after explicit run-queue");
+  assert.equal(f.trackerBatchCalls.length, 0, "0 tracker calls (waiting_approval still within 60s)");
+  assert.equal(f.trackerSingleCalls.length, 0);
+
+  // Direct call without shadowEvalMemo behaves as pre-r34.52 (full eval + write on every call)
+  const fNoMemo = createPlug535Fixture();
+  await runRunQueue({ ...fNoMemo.baseDeps() });
+  const t1First = JSON.parse(fNoMemo.store.getTask("DEMO-1")!.payload ?? "{}").shadow_eval.evaluated_at;
+  assert.equal(t1First, 1_000_000);
+
+  fNoMemo.resetCounters();
+  fNoMemo.advance(5_000);
+  await runRunQueue({ ...fNoMemo.baseDeps() });
+  const t1Second = JSON.parse(fNoMemo.store.getTask("DEMO-1")!.payload ?? "{}").shadow_eval.evaluated_at;
+  assert.equal(t1Second, 1_005_000, "direct call without memo writes fresh evaluated_at every pass");
+  assert.deepEqual([...fNoMemo.repoCtxCalls].sort(), ["DEMO-1", "DEMO-2"]);
+
+  // Source check: CLI handler cmd === "run-queue" in server.ts passes forceShadowEval: true
+  // and does not contain trackerSyncMinIntervalMs or trackerSyncLastChecked
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const serverSrc = fs.readFileSync(path.join(here, "..", "server.ts"), "utf8");
+  const start = serverSrc.indexOf('if (cmd === "run-queue")');
+  assert.ok(start >= 0, 'cmd === "run-queue" handler must exist in server.ts');
+  const end = serverSrc.indexOf('if (cmd === "pool")', start);
+  assert.ok(end > start, 'cmd === "pool" block must follow cmd === "run-queue"');
+  const handlerBlock = serverSrc.slice(start, end);
+  assert.ok(
+    handlerBlock.includes("forceShadowEval: true"),
+    'cmd === "run-queue" must pass forceShadowEval: true',
+  );
+  assert.ok(
+    handlerBlock.includes("shadowEvalMemo"),
+    'cmd === "run-queue" must pass shared shadowEvalMemo',
+  );
+  assert.ok(
+    handlerBlock.includes("getTrackerStatuses"),
+    'cmd === "run-queue" must pass getTrackerStatuses',
+  );
+  assert.equal(
+    handlerBlock.includes("trackerSyncMinIntervalMs"),
+    false,
+    'cmd === "run-queue" must NOT pass trackerSyncMinIntervalMs',
+  );
+  assert.equal(
+    handlerBlock.includes("trackerSyncLastChecked"),
+    false,
+    'cmd === "run-queue" must NOT pass trackerSyncLastChecked',
+  );
 });

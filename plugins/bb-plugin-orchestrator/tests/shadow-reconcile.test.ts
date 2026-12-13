@@ -7,9 +7,10 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
 import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createCmd } from "../src/cmd.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
@@ -19,12 +20,16 @@ import { makeTempDir } from "./helpers/temp.js";
 import {
   buildShadowReport,
   matrixEdges,
+  readLocalTrackerTaskStatus,
+  readLocalTrackerTaskStatuses,
   releaseRefusalCountedByEvent,
   reverseReviewLevel,
   SHADOW_RECONCILE_STARTED_EVENT,
   shadowAdopt,
   shadowFollow,
   shadowObserveDelegate,
+  syncShadowTerminalStatuses,
+  trackerStatusBatchViaCli,
 } from "../src/shadow-reconcile.js";
 import {
   parseWorkGraphProjects,
@@ -1976,4 +1981,190 @@ test("PLUG-480 §31.9 п.3.2: first shadow adoption follows spec without opening
   assert.equal(preCodeRes.kind, "adopted");
   assert.equal(store.getTask(preCodeRef)!.node, "spec");
   assert.equal(store.listTransitions(preCodeRef).at(-1)!.reason, "shadow-adopt:delegate");
+});
+
+test("PLUG-535 (A6): batch tracker reader opens SQLite at most once per batch and syncShadowTerminalStatuses uses one batch call", async () => {
+  const dir = makeTempDir("bb-plug535-a6-");
+  const dbPath = join(dir, "tasks.db");
+  const corruptPath = join(dir, "corrupt.db");
+  try {
+    const setupDb = new DatabaseSync(dbPath);
+    setupDb.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        prefix TEXT NOT NULL UNIQUE COLLATE NOCASE
+      );
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE task_key_aliases (
+        prefix TEXT NOT NULL COLLATE NOCASE,
+        number INTEGER NOT NULL,
+        task_id TEXT NOT NULL,
+        PRIMARY KEY (prefix, number)
+      );
+      INSERT INTO projects VALUES ('p-demo', 'DEMO');
+      INSERT INTO tasks VALUES ('t-demo-1', 'p-demo', 1, 'done');
+      INSERT INTO tasks VALUES ('t-demo-2', 'p-demo', 2, 'in_progress');
+      INSERT INTO tasks VALUES ('t-demo-3', 'p-demo', 3, 'canceled');
+      INSERT INTO task_key_aliases VALUES ('OLDDEMO', 1, 't-demo-1');
+    `);
+    setupDb.close();
+
+    // 1. readLocalTrackerTaskStatuses: 5 keys (main, alias, missing, invalid, lowercase) -> 1 open, matches single-key reader
+    const fiveKeys = ["DEMO-1", "OLDDEMO-1", "DEMO-999", "not-a-valid-key", "demo-2"];
+    let openCount = 0;
+    const batchMap = readLocalTrackerTaskStatuses(fiveKeys, dbPath, undefined, {
+      openDb: (p) => {
+        openCount++;
+        return new DatabaseSync(p, { open: true, readOnly: true });
+      },
+    });
+    assert.equal(openCount, 1, "batch read must open SQLite exactly once");
+    for (const key of fiveKeys) {
+      assert.equal(
+        batchMap.get(key),
+        readLocalTrackerTaskStatus(key, dbPath),
+        `batch result for ${key} must match single-key reader`,
+      );
+    }
+
+    // 2. Only invalid keys -> 0 opens
+    let invalidOpens = 0;
+    const invalidMap = readLocalTrackerTaskStatuses(["bad", "123-4", "DEMO-0"], dbPath, undefined, {
+      openDb: (p) => {
+        invalidOpens++;
+        return new DatabaseSync(p, { open: true, readOnly: true });
+      },
+    });
+    assert.equal(invalidOpens, 0, "invalid-only batch must not open SQLite");
+    assert.equal(invalidMap.get("bad"), null);
+    assert.equal(invalidMap.get("123-4"), null);
+    assert.equal(invalidMap.get("DEMO-0"), null);
+
+    // 3. syncShadowTerminalStatuses with getTrackerStatuses over 3 shadow tasks -> 1 batch call, 0 single calls
+    const memDb = new Database(":memory:");
+    for (const m of MIGRATIONS) memDb.exec(m);
+    const store = new DelegationStore(memDb);
+    for (const key of ["DEMO-1", "DEMO-2", "DEMO-3"]) {
+      store.insertTask({
+        taskKey: key,
+        projectId: PROJECT,
+        coordinatorThreadId: "coord-a6",
+        route: "feature",
+        level: "complex",
+        confirmationMode: "auto",
+      } as any);
+      store.updateTask(key, { node: "code", status: "running" } as any, 1_000);
+    }
+
+    let singleCalls = 0;
+    const batchBatches: string[][] = [];
+    const lastChecked = new Map<string, number>();
+    let nowMs = 10_000;
+
+    const firstSync = await syncShadowTerminalStatuses(store, {
+      getMode: () => "shadow",
+      getTrackerStatus: async () => {
+        singleCalls++;
+        return null;
+      },
+      getTrackerStatuses: async (keys) => {
+        batchBatches.push([...keys]);
+        return new Map<string, string | null>([
+          ["DEMO-1", "done"],
+          ["DEMO-2", "in_progress"],
+          ["DEMO-3", "canceled"],
+        ]);
+      },
+      now: () => nowMs,
+      minIntervalMs: 60_000,
+      lastChecked,
+    });
+
+    assert.equal(singleCalls, 0, "getTrackerStatus must not be called when getTrackerStatuses is provided");
+    assert.equal(batchBatches.length, 1, "exactly one batch call for three tasks");
+    assert.deepEqual([...batchBatches[0]!].sort(), ["DEMO-1", "DEMO-2", "DEMO-3"]);
+    assert.equal(firstSync.checked, 3);
+    assert.equal(store.getTask("DEMO-1")!.status, "done");
+    assert.equal(store.getTask("DEMO-2")!.status, "running");
+    assert.equal(store.getTask("DEMO-3")!.status, "cancelled");
+
+    // Empty selection (only open task DEMO-2 is within minIntervalMs) -> 0 batch calls
+    nowMs = 15_000;
+    const secondSync = await syncShadowTerminalStatuses(store, {
+      getMode: () => "shadow",
+      getTrackerStatus: async () => {
+        singleCalls++;
+        return null;
+      },
+      getTrackerStatuses: async (keys) => {
+        batchBatches.push([...keys]);
+        return new Map();
+      },
+      now: () => nowMs,
+      minIntervalMs: 60_000,
+      lastChecked,
+    });
+    assert.equal(secondSync.checked, 0);
+    assert.equal(batchBatches.length, 1, "empty selection must make 0 batch calls");
+    assert.equal(singleCalls, 0);
+
+    // 4. trackerStatusBatchViaCli: existing valid DB -> 0 CLI calls (even for missing key)
+    const cliCallsValid: string[][] = [];
+    let viaCliOpens = 0;
+    const batchViaValidDb = trackerStatusBatchViaCli(
+      {
+        run: async (args) => {
+          cliCallsValid.push(args);
+          return { exitCode: 0, stdout: JSON.stringify({ status: "done" }) };
+        },
+      },
+      {
+        tasksDbPath: dbPath,
+        openDb: (p) => {
+          viaCliOpens++;
+          return new DatabaseSync(p, { open: true, readOnly: true });
+        },
+      },
+    );
+    const validDbRes = await batchViaValidDb(["DEMO-1", "DEMO-999", "OLDDEMO-1", "bad-key"]);
+    assert.equal(viaCliOpens, 1, "trackerStatusBatchViaCli opens SQLite once for batch");
+    assert.equal(cliCallsValid.length, 0, "no CLI fallback when SQLite DB is readable (even for missing keys)");
+    assert.equal(validDbRes.get("DEMO-1"), "done");
+    assert.equal(validDbRes.get("DEMO-999"), null);
+    assert.equal(validDbRes.get("OLDDEMO-1"), "done");
+    assert.equal(validDbRes.get("bad-key"), null);
+
+    // 5. trackerStatusBatchViaCli: corrupted DB -> CLI fallback per valid key in batch (invalid key skipped)
+    writeFileSync(corruptPath, "not a sqlite database");
+    const cliCallsCorrupt: string[][] = [];
+    const batchViaCorruptDb = trackerStatusBatchViaCli(
+      {
+        run: async (args) => {
+          cliCallsCorrupt.push(args);
+          const key = args[2];
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ task: { status: key === "DEMO-1" ? "done" : "in_progress" } }),
+          };
+        },
+      },
+      { tasksDbPath: corruptPath },
+    );
+    const corruptDbRes = await batchViaCorruptDb(["DEMO-1", "DEMO-2", "not-valid"]);
+    assert.deepEqual(
+      cliCallsCorrupt.map((a) => a[2]),
+      ["DEMO-1", "DEMO-2"],
+      "corrupted DB must fall back to CLI for valid keys only",
+    );
+    assert.equal(corruptDbRes.get("DEMO-1"), "done");
+    assert.equal(corruptDbRes.get("DEMO-2"), "in_progress");
+    assert.equal(corruptDbRes.get("not-valid"), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

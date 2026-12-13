@@ -167,6 +167,22 @@ export function resolveWorkGraphMode(
 }
 
 /**
+ * §32.5 п. 1 (PLUG-535, ADR-0078): истинно, если глобальный режим или
+ * хотя бы одно действующее переопределение проекта равно `"strict"`.
+ */
+export function hasStrictWorkGraph(
+  globalMode?: unknown,
+  projectsMap?: Record<string, WorkGraphMode> | null,
+): boolean {
+  if (normalizeWorkGraphMode(globalMode) === "strict") return true;
+  if (!projectsMap) return false;
+  for (const mode of Object.values(projectsMap)) {
+    if (mode === "strict") return true;
+  }
+  return false;
+}
+
+/**
  * §32.2: Computes effective workGraph mode in UI.
  * Server is canonical source of truth when present; falls back to normalized project override and global mode.
  */

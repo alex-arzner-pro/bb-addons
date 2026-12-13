@@ -4,6 +4,7 @@
  * queue CLI commands (enqueue, dequeue, defer, reject, resume, approve,
  * release-note, run-queue) and owner-only guards.
  */
+import { createHash } from "node:crypto";
 import fs, { existsSync, readFileSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -117,6 +118,7 @@ import {
   shadowFollow,
   isShadowAdopted,
   syncShadowTerminalStatuses,
+  type TrackerStatusBatchFn,
   type TrackerStatusFn,
 } from "./shadow-reconcile.js";
 import {
@@ -5043,9 +5045,102 @@ export interface RunQueueDeps {
   }>;
   /** §32.5.4 (PLUG-398): статус задачи в трекере для синхронизации shadow. */
   getTrackerStatus?: TrackerStatusFn;
+  /** §32.5 п. 5 (PLUG-535): пакетное чтение статусов трекера. */
+  getTrackerStatuses?: TrackerStatusBatchFn;
   /** §32.5.4: интервал между запросами трекера по одной задаче (такт сервиса). */
   trackerSyncMinIntervalMs?: number;
   trackerSyncLastChecked?: Map<string, number>;
+  /** §32.5 п. 2 (PLUG-535): явный вызов CLI/RPC — полная оценка и запись shadow_eval без пропуска. */
+  forceShadowEval?: boolean;
+  /** §32.5 п. 4 (PLUG-535): память оценок shadow_eval (живёт в процессе сервиса). */
+  shadowEvalMemo?: Map<string, ShadowEvalMemoEntry>;
+  /** §32.5 п. 4 (PLUG-535): окно повторной оценки неизменной записи (по умолчанию 60_000 мс). */
+  shadowEvalMinIntervalMs?: number;
+}
+
+export const DEFAULT_SHADOW_EVAL_MIN_INTERVAL_MS = 60_000;
+
+/** §32.5 п. 4 (PLUG-535): запись памяти мемоизации shadow_eval. */
+export interface ShadowEvalMemoEntry {
+  stateKey: string;
+  evaluatedAt: number;
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  const sorted: Record<string, unknown> = {};
+  for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[k];
+    if (v !== undefined) {
+      sorted[k] = canonicalizeJsonValue(v);
+    }
+  }
+  return sorted;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalizeJsonValue(value));
+}
+
+/**
+ * §32.5 п. 4 (PLUG-535): sha256 канонического JSON payload записи без ключа `shadow_eval`.
+ */
+export function mirrorStateHash(
+  payload: Record<string, unknown> | string | null | undefined,
+): string {
+  const obj = typeof payload === "string" || payload == null ? parsePayload(payload) : payload;
+  const withoutEval: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "shadow_eval") continue;
+    if (v !== undefined) withoutEval[k] = v;
+  }
+  return createHash("sha256").update(canonicalJson(withoutEval)).digest("hex");
+}
+
+/**
+ * §32.5 п. 4 (PLUG-535): детерминированный ключ состояния задачи для мемоизации `shadow_eval`.
+ */
+export function shadowEvalStateKey(
+  task: TaskQueueRow,
+  latestDel: DelegationRow | null | undefined,
+  payload?: Record<string, unknown>,
+): string {
+  const counters = extractCounters(task);
+  const hash = mirrorStateHash(payload ?? task.payload);
+  return JSON.stringify([
+    task.node ?? null,
+    task.status ?? null,
+    task.route ?? null,
+    task.level ?? null,
+    task.confirmation_mode ?? null,
+    task.spec_sha ?? null,
+    task.result_sha ?? null,
+    task.branch ?? null,
+    task.project_id ?? null,
+    task.coordinator_thread_id ?? null,
+    counters.spec_attempts,
+    counters.spec_review_rounds,
+    counters.code_attempts,
+    counters.check_attempts,
+    counters.code_review_rounds,
+    counters.design_check_rounds,
+    counters.release_attempts,
+    latestDel?.id ?? null,
+    latestDel?.status ?? null,
+    latestDel?.result_sha ?? null,
+    latestDel?.result_commits ?? null,
+    hash,
+  ]);
+}
+
+function canonicalShadowEvalWithoutAt(ev: Record<string, unknown>): string {
+  const withoutAt: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ev)) {
+    if (k === "evaluated_at") continue;
+    if (v !== undefined) withoutAt[k] = v;
+  }
+  return canonicalJson(withoutAt);
 }
 
 export interface RunQueueResult {
@@ -5189,9 +5284,9 @@ async function evaluateShadowSpecGate(opts: {
   defaultRepoRoot?: string | null;
   deps: RunQueueDeps;
   getTaskMode: (projectId?: string | null) => WorkGraphMode;
-  writeShadowEval: (taskKey: string, evalObj: any) => void;
-}): Promise<void> {
-  const { t, wouldTransition, payload, defaultRepoRoot, deps, getTaskMode, writeShadowEval } = opts;
+  now: number;
+}): Promise<Record<string, unknown> | null> {
+  const { t, wouldTransition, payload, defaultRepoRoot, deps, getTaskMode, now } = opts;
   try {
     const tRepo = deps.resolveTaskRepoContext
       ? await Promise.resolve(deps.resolveTaskRepoContext(t)).catch(() => null)
@@ -5200,9 +5295,9 @@ async function evaluateShadowSpecGate(opts: {
     const proj = await resolveWorkgraphProject(t, deps, effectiveRepo);
 
     if (!deps.cmd || !effectiveRepo) {
-      writeShadowEval(t.task_key, {
+      return {
         command: "run-queue",
-        evaluated_at: Date.now(),
+        evaluated_at: now,
         would_transition: wouldTransition,
         spec_gate: {
           outcome: "not_run",
@@ -5211,8 +5306,7 @@ async function evaluateShadowSpecGate(opts: {
         note: "вычислено, но не подключено",
         current_node: t.node,
         current_status: t.status,
-      });
-      return;
+      };
     }
 
     // §32.5.9 п. 3: Ref базы выбирает вызывающий код теневого прохода
@@ -5267,9 +5361,9 @@ async function evaluateShadowSpecGate(opts: {
 
     // 3) иначе -> not_run (task-branch-unresolved)
     if (!chosenRef || !chosenSource || !chosenBaseBranchName) {
-      writeShadowEval(t.task_key, {
+      return {
         command: "run-queue",
-        evaluated_at: Date.now(),
+        evaluated_at: now,
         would_transition: wouldTransition,
         spec_gate: {
           outcome: "not_run",
@@ -5278,8 +5372,7 @@ async function evaluateShadowSpecGate(opts: {
         note: "вычислено, но не подключено",
         current_node: t.node,
         current_status: t.status,
-      });
-      return;
+      };
     }
 
     // Без неявного отката: передаём from = chosenRef
@@ -5293,9 +5386,9 @@ async function evaluateShadowSpecGate(opts: {
     });
 
     if (!gateBase.baseSha || gateBase.baseSha.length !== 40) {
-      writeShadowEval(t.task_key, {
+      return {
         command: "run-queue",
-        evaluated_at: Date.now(),
+        evaluated_at: now,
         would_transition: wouldTransition,
         spec_gate: {
           outcome: "not_run",
@@ -5304,8 +5397,7 @@ async function evaluateShadowSpecGate(opts: {
         note: "вычислено, но не подключено",
         current_node: t.node,
         current_status: t.status,
-      });
-      return;
+      };
     }
 
     // Вызываем verifySpecBeforeCodeGate с readOnly: true и baseBranchName выбранной базы
@@ -5330,9 +5422,9 @@ async function evaluateShadowSpecGate(opts: {
         readOnly: true,
       });
 
-      const passEval: Record<string, any> = {
+      return {
         command: "run-queue",
-        evaluated_at: Date.now(),
+        evaluated_at: now,
         would_transition: wouldTransition,
         spec_gate: {
           outcome: "pass",
@@ -5349,16 +5441,15 @@ async function evaluateShadowSpecGate(opts: {
         current_node: t.node,
         current_status: t.status,
       };
-      writeShadowEval(t.task_key, passEval);
     } catch (err: any) {
       if (err?.code === "spec-gate-violation") {
         const gateHint =
           typeof err.hint === "string" && err.hint.trim()
             ? err.hint.trim()
             : undefined;
-        const blockedEval = {
+        return {
           command: "run-queue",
-          evaluated_at: Date.now(),
+          evaluated_at: now,
           would_transition: wouldTransition,
           would_reject: "spec-gate-violation",
           would_block: {
@@ -5378,30 +5469,45 @@ async function evaluateShadowSpecGate(opts: {
           current_node: t.node,
           current_status: t.status,
         };
-        writeShadowEval(t.task_key, blockedEval);
-      } else {
-        writeShadowEval(t.task_key, {
-          command: "run-queue",
-          evaluated_at: Date.now(),
-          would_transition: wouldTransition,
-          spec_gate: {
-            outcome: "not_run",
-            detail: err?.message || "error",
-          },
-          note: "вычислено, но не подключено",
-          current_node: t.node,
-          current_status: t.status,
-        });
       }
+      return {
+        command: "run-queue",
+        evaluated_at: now,
+        would_transition: wouldTransition,
+        spec_gate: {
+          outcome: "not_run",
+          detail: err?.message || "error",
+        },
+        note: "вычислено, но не подключено",
+        current_node: t.node,
+        current_status: t.status,
+      };
     }
   } catch (e) {
-    // Continue loop in shadow evaluation
+    // Непредусмотренное исключение гейта: вызывающий код запишет базовую оценку (§32.5 п. 4)
+    return null;
   }
 }
 
 export async function runRunQueue(
   deps: RunQueueDeps,
 ): Promise<RunQueueResult> {
+  // §32.5 пп. 3–4 (PLUG-535): единые часы прохода для forceKeys, окна оценки,
+  // evaluatedAt памяти и shadow_eval.evaluated_at.
+  const passNow = deps.now?.() ?? Date.now();
+  const shadowEvalMinIntervalMs =
+    deps.shadowEvalMinIntervalMs ?? DEFAULT_SHADOW_EVAL_MIN_INTERVAL_MS;
+  const shadowMemo = deps.shadowEvalMemo;
+  const forceShadowEval = deps.forceShadowEval === true;
+
+  const shouldSkipShadowEval = (taskKey: string, stateKey: string): boolean => {
+    if (forceShadowEval || !shadowMemo) return false;
+    const entry = shadowMemo.get(taskKey);
+    if (!entry) return false;
+    if (entry.stateKey !== stateKey) return false;
+    return passNow - entry.evaluatedAt < shadowEvalMinIntervalMs;
+  };
+
   if (deps.resolveProjectForRepo) {
     const resolveUncached = deps.resolveProjectForRepo;
     const cache = new Map<string, Promise<ResolvedProject | null>>();
@@ -5440,27 +5546,38 @@ export async function runRunQueue(
     );
   }
 
-  // §32.5.4 (PLUG-398): закрытые в трекере задачи shadow-проектов
+  // §32.5.4 (PLUG-398) + §32.5 пп. 3, 5 (PLUG-535): закрытые в трекере задачи shadow-проектов
   // закрываются в очереди до любых вычислений — их не «берут заново».
-  if (deps.getTrackerStatus) {
+  if (deps.getTrackerStatus || deps.getTrackerStatuses) {
     try {
-      // Записи, которые ниже получат `shadow_eval`, проверяются в трекере
-      // без пропуска по интервалу: закрытая в трекере задача не должна
-      // получить would_transition ещё 60–120 с (§32.5.4 п. 2).
+      // В фоне forceKeys получают ровно те записи, которые на этом проходе получат
+      // полную оценку (ключ изменился, записи нет в памяти или истекло окно оценки);
+      // при forceShadowEval или без памяти — все shadow-записи queued/active, как раньше.
       const evaluatedKeys = new Set<string>();
       if (!deps.autoAdvance) {
         for (const t of [
           ...deps.store.listQueuedTasks(),
           ...deps.store.listActiveTasks(),
         ]) {
-          if (getTaskMode(t.project_id) === "shadow") evaluatedKeys.add(t.task_key);
+          if (getTaskMode(t.project_id) !== "shadow") continue;
+          if (forceShadowEval || !shadowMemo) {
+            evaluatedKeys.add(t.task_key);
+          } else {
+            const delegations = deps.store.delegationsByTask(t.task_key);
+            const latestDel = getActiveDelegationForTask(t, delegations, deps.store);
+            const stateKey = shadowEvalStateKey(t, latestDel);
+            if (!shouldSkipShadowEval(t.task_key, stateKey)) {
+              evaluatedKeys.add(t.task_key);
+            }
+          }
         }
       }
       await syncShadowTerminalStatuses(deps.store, {
         forceKeys: evaluatedKeys,
         getMode: getTaskMode,
         getTrackerStatus: deps.getTrackerStatus,
-        now: deps.now,
+        getTrackerStatuses: deps.getTrackerStatuses,
+        now: () => passNow,
         log: deps.log,
         minIntervalMs: deps.trackerSyncMinIntervalMs,
         lastChecked: deps.trackerSyncLastChecked,
@@ -5752,22 +5869,50 @@ export async function runRunQueue(
     finalQueued.some((t) => getTaskMode(t.project_id) === "shadow") ||
     finalActive.some((t) => getTaskMode(t.project_id) === "shadow");
   if (hasShadowTasks && !deps.autoAdvance) {
-    // §32.5.2 (PLUG-398): payload перечитывается в момент записи — между
-    // чтением списка и записью идут await (гейт §31.9), за которые
-    // следование зеркала могло обновить payload.mirror; устаревшая копия
-    // его бы затёрла.
-    const writeShadowEval = (taskKey: string, ev: Record<string, unknown>) => {
+    // §32.5.2 (PLUG-398) + §32.5 п. 4 (PLUG-535): payload перечитывается в момент записи
+    // (запоздалое следование зеркала не затирается), запись — не больше одного updateTask
+    // на запись за проход; в фоне с памятью запись пропускается, если shadow_eval не
+    // изменился помимо evaluated_at.
+    const commitShadowEval = (
+      taskKey: string,
+      ev: Record<string, unknown>,
+      stateKey: string,
+    ) => {
       const fresh = deps.store.getTask(taskKey);
       if (!fresh) return;
-      deps.store.updateTask(taskKey, {
-        payload: JSON.stringify({ ...parsePayload(fresh.payload), shadow_eval: ev }),
-      });
+      const freshPayload = parsePayload(fresh.payload);
+      const prevRaw = freshPayload.shadow_eval;
+      const prevShadowEval =
+        prevRaw && typeof prevRaw === "object" && !Array.isArray(prevRaw)
+          ? (prevRaw as Record<string, unknown>)
+          : null;
+      const shouldWrite =
+        forceShadowEval ||
+        !shadowMemo ||
+        !prevShadowEval ||
+        canonicalShadowEvalWithoutAt(ev) !== canonicalShadowEvalWithoutAt(prevShadowEval);
+      if (shouldWrite) {
+        deps.store.updateTask(
+          taskKey,
+          { payload: JSON.stringify({ ...freshPayload, shadow_eval: ev }) },
+          passNow,
+        );
+      }
+      if (shadowMemo) {
+        shadowMemo.set(taskKey, { stateKey, evaluatedAt: passNow });
+      }
     };
+
     // 1. Evaluate queued tasks: start -> <target_node>
     for (const t of finalQueued) {
       if (getTaskMode(t.project_id) !== "shadow") continue;
       try {
         const payload = parsePayload(t.payload);
+        const delegations = deps.store.delegationsByTask(t.task_key);
+        const latestDel = getActiveDelegationForTask(t, delegations, deps.store);
+        const stateKey = shadowEvalStateKey(t, latestDel, payload);
+        if (shouldSkipShadowEval(t.task_key, stateKey)) continue;
+
         const res = resolveTransition({
           route: t.route,
           node: "start",
@@ -5778,9 +5923,9 @@ export async function runRunQueue(
           maxRounds: resolveMaxReviewRounds(deps.policy),
           hasSpecPath: resolveHasSpecPath(deps.store, t),
         });
-        const shadowEval = {
+        const shadowEval: Record<string, unknown> = {
           command: "run-queue",
-          evaluated_at: Date.now(),
+          evaluated_at: passNow,
           would_transition: res.allowed
             ? {
                 from_node: "start",
@@ -5793,19 +5938,21 @@ export async function runRunQueue(
           current_node: t.node,
           current_status: t.status,
         };
-        writeShadowEval(t.task_key, shadowEval);
 
+        let finalEval: Record<string, unknown> = shadowEval;
         if (res.allowed && res.toNode === "code") {
-          await evaluateShadowSpecGate({
+          const gateEval = await evaluateShadowSpecGate({
             t,
             wouldTransition: shadowEval.would_transition,
             payload,
             defaultRepoRoot: repoRoot,
             deps,
             getTaskMode,
-            writeShadowEval,
+            now: passNow,
           });
+          if (gateEval) finalEval = gateEval;
         }
+        commitShadowEval(t.task_key, finalEval, stateKey);
       } catch (e) {
         // Continue loop in shadow evaluation
       }
@@ -5818,6 +5965,9 @@ export async function runRunQueue(
         const payload = parsePayload(t.payload);
         const delegations = deps.store.delegationsByTask(t.task_key);
         const latestDel = getActiveDelegationForTask(t, delegations, deps.store);
+        const stateKey = shadowEvalStateKey(t, latestDel, payload);
+        if (shouldSkipShadowEval(t.task_key, stateKey)) continue;
+
         let wouldTrans:
           | { from_node: string; to_node: string; to_status: string; event: string }
           | undefined;
@@ -5933,29 +6083,48 @@ export async function runRunQueue(
           }
         }
 
-        const shadowEval = {
+        const shadowEval: Record<string, unknown> = {
           command: "run-queue",
-          evaluated_at: Date.now(),
+          evaluated_at: passNow,
           would_transition: wouldTrans,
           note: "вычислено, но не подключено",
           current_node: t.node,
           current_status: t.status,
         };
-        writeShadowEval(t.task_key, shadowEval);
 
+        let finalEval: Record<string, unknown> = shadowEval;
         if (t.node === "code" || wouldTrans?.to_node === "code") {
-          await evaluateShadowSpecGate({
+          const gateEval = await evaluateShadowSpecGate({
             t,
             wouldTransition: wouldTrans,
             payload,
             defaultRepoRoot: repoRoot,
             deps,
             getTaskMode,
-            writeShadowEval,
+            now: passNow,
           });
+          if (gateEval) finalEval = gateEval;
         }
+        commitShadowEval(t.task_key, finalEval, stateKey);
       } catch (e) {
         // Continue loop in shadow evaluation
+      }
+    }
+  }
+
+  // §32.5 п. 4 (PLUG-535): удалить из памяти записи для ключей, которых в конце
+  // прохода нет среди shadow-записей queued и активных статусов.
+  if (shadowMemo && !deps.autoAdvance) {
+    const liveShadowKeys = new Set<string>();
+    for (const t of finalQueued) {
+      if (getTaskMode(t.project_id) === "shadow") liveShadowKeys.add(t.task_key);
+    }
+    for (const t of finalActive) {
+      if (getTaskMode(t.project_id) === "shadow") liveShadowKeys.add(t.task_key);
+    }
+    for (const key of shadowMemo.keys()) {
+      if (!liveShadowKeys.has(key)) {
+        shadowMemo.delete(key);
       }
     }
   }

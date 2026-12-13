@@ -276,6 +276,7 @@ import {
   recoverSpecAmendState,
   resolveTransition,
   extractCounters,
+  type ShadowEvalMemoEntry,
   type WorkGraphMode,
 } from "./src/workgraph.js";
 import {
@@ -290,14 +291,17 @@ import {
   releaseRefusalCountedByEvent,
   syncShadowTerminalStatuses,
   trackerRouteViaCli,
+  trackerStatusBatchViaCli,
   trackerStatusViaCli,
   parseTaskPayload,
 } from "./src/shadow-reconcile.js";
 import {
   expiredWorkGraphOverrides,
+  hasStrictWorkGraph,
   parseWorkGraphOverrides,
   rewriteWorkGraphProjects,
 } from "./src/workgraph-mode.js";
+import { runFastServiceTick } from "./src/service-ticks.js";
 
 /** §13.2 п.1: the new-chat window's role picker writes the project's
  * current selection through `setPendingRole`; `pendingRole` reads it back
@@ -4306,7 +4310,11 @@ export async function createPlugin(
   const getTrackerStatus = trackerStatusViaCli(bbCli, {
     experimentalDataDir: bb.server?.experimental_dataDir,
   });
+  const getTrackerStatuses = trackerStatusBatchViaCli(bbCli, {
+    experimentalDataDir: bb.server?.experimental_dataDir,
+  });
   const shadowSyncLastChecked = new Map<string, number>();
+  const shadowEvalMemo = new Map<string, ShadowEvalMemoEntry>();
   store.eventObserver = (kind, doc) =>
     shadowObserveStoreEvent(store, kind, doc, {
       getMode: getWorkGraphMode,
@@ -4481,6 +4489,7 @@ export async function createPlugin(
     syncShadowTerminalStatuses(store, {
       getMode: getWorkGraphMode,
       getTrackerStatus,
+      getTrackerStatuses,
       now,
       log: bb.log,
       ...(throttled
@@ -4598,8 +4607,12 @@ export async function createPlugin(
       cmd,
       bbCli,
       getTrackerStatus,
+      getTrackerStatuses,
       trackerSyncMinIntervalMs: 60_000,
       trackerSyncLastChecked: shadowSyncLastChecked,
+      shadowEvalMemo,
+      shadowEvalMinIntervalMs: 60_000,
+      now,
       resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
       resolveProjectForRepo,
       t,
@@ -5238,6 +5251,7 @@ export async function createPlugin(
         await ensureShadowReconcileStarted(store, {
           getMode: getWorkGraphMode,
           getTrackerStatus,
+          getTrackerStatuses,
           now,
           log: bb.log,
         }).catch((e) =>
@@ -5282,12 +5296,19 @@ export async function createPlugin(
       }, 60_000);
       const timersTimer = setInterval(
         () =>
-          beat(async () => {
-            await watchdog.checkTimers();
-            await helperWatchdog.checkTimers();
-            await pumpRelease();
-            await pumpRunQueue();
-          }),
+          beat(() =>
+            runFastServiceTick({
+              checkWatchdogTimers: () => watchdog.checkTimers(),
+              checkHelperTimers: () => helperWatchdog.checkTimers(),
+              pumpRelease,
+              pumpRunQueue,
+              hasStrict: () =>
+                hasStrictWorkGraph(
+                  normalizeWorkGraphMode(currentSettings.workGraph),
+                  getWorkGraphProjectsMap(),
+                ),
+            }),
+          ),
         5_000,
       );
       return new Promise<void>((resolve) => {
@@ -9132,6 +9153,7 @@ abandoned: ${res.reported
           await ensureShadowReconcileStarted(store, {
             getMode: getWorkGraphMode,
             getTrackerStatus,
+            getTrackerStatuses,
             now,
             log: bb.log,
           });
@@ -9174,6 +9196,10 @@ abandoned: ${res.reported
             maxActiveTasks: getMaxActiveTasks(),
             repoRoot: ctx.cwd || process.cwd(),
             getTrackerStatus,
+            getTrackerStatuses,
+            forceShadowEval: true,
+            shadowEvalMemo,
+            now,
             cmd: cmdRunner,
             bbCli,
             t,

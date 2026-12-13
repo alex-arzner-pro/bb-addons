@@ -1417,6 +1417,9 @@ export function shadowObserveStoreEvent(
 // ── §32.5.4: синхронизация конечных статусов ────────────────────────────
 
 export type TrackerStatusFn = (taskKey: string) => Promise<string | null | undefined>;
+export type TrackerStatusBatchFn = (
+  taskKeys: readonly string[],
+) => Promise<Map<string, string | null | undefined>>;
 
 export function normalizeTrackerStatus(raw: unknown): "done" | "cancelled" | null {
   if (typeof raw !== "string") return null;
@@ -1430,7 +1433,9 @@ export async function syncShadowTerminalStatuses(
   store: DelegationStore,
   deps: {
     getMode: (projectId?: string | null) => WorkGraphMode;
-    getTrackerStatus: TrackerStatusFn;
+    getTrackerStatus?: TrackerStatusFn;
+    /** §32.5 п. 5 (PLUG-535): пакетное чтение статусов (одно открытие SQLite на батч). */
+    getTrackerStatuses?: TrackerStatusBatchFn;
     now?: () => number;
     log?: Log;
     /** минимальный интервал между запросами трекера по одной задаче */
@@ -1445,6 +1450,9 @@ export async function syncShadowTerminalStatuses(
 ): Promise<{ checked: number; synced: { taskKey: string; status: "done" | "cancelled" }[] }> {
   const synced: { taskKey: string; status: "done" | "cancelled" }[] = [];
   let checked = 0;
+
+  // 1. Отбор ключей (запись не закрыта, режим shadow, интервал и forceKeys)
+  const selected: { task: TaskQueueRow; at: number }[] = [];
   for (const task of store.listAllTasks()) {
     if (task.status === "done" || task.status === "cancelled") continue;
     if (deps.getMode(task.project_id) !== "shadow") continue;
@@ -1455,13 +1463,40 @@ export async function syncShadowTerminalStatuses(
       if (!forced && last !== undefined && now - last < deps.minIntervalMs) continue;
       deps.lastChecked.set(task.task_key, now);
     }
-    let raw: string | null | undefined;
+    selected.push({ task, at: now });
+  }
+
+  if (selected.length === 0) {
+    return { checked: 0, synced };
+  }
+
+  // 2. Чтение статусов: пакетом при наличии getTrackerStatuses, иначе по одному ключу
+  let statusMap: Map<string, string | null | undefined>;
+  if (deps.getTrackerStatuses) {
     try {
-      raw = await deps.getTrackerStatus(task.task_key);
+      statusMap = await deps.getTrackerStatuses(selected.map((s) => s.task.task_key));
     } catch (e) {
-      deps.log?.warn?.(`orchestrator: shadow-sync ${task.task_key}: ${String(e)}`);
-      continue;
+      deps.log?.warn?.(`orchestrator: shadow-sync batch: ${String(e)}`);
+      return { checked: 0, synced };
     }
+  } else if (deps.getTrackerStatus) {
+    statusMap = new Map();
+    for (const { task } of selected) {
+      try {
+        const raw = await deps.getTrackerStatus(task.task_key);
+        statusMap.set(task.task_key, raw);
+      } catch (e) {
+        deps.log?.warn?.(`orchestrator: shadow-sync ${task.task_key}: ${String(e)}`);
+      }
+    }
+  } else {
+    return { checked: 0, synced };
+  }
+
+  // 3. Применение терминальных статусов
+  for (const { task, at } of selected) {
+    if (!deps.getTrackerStatuses && !statusMap.has(task.task_key)) continue;
+    const raw = statusMap.get(task.task_key);
     checked++;
     const terminal = normalizeTrackerStatus(raw);
     if (!terminal) continue;
@@ -1478,7 +1513,7 @@ export async function syncShadowTerminalStatuses(
         reason: `tracker-terminal:${String(raw).trim().toLowerCase()}`,
         transitionPayload: JSON.stringify({ event: "tracker_sync", tracker_status: raw }),
       },
-      now,
+      at,
     );
     if (tr.ok) synced.push({ taskKey: fresh.task_key, status: terminal });
   }
@@ -1585,6 +1620,75 @@ export function readLocalTrackerTaskStatus(
   }
 }
 
+/**
+ * §5.6 п. 1.1 + §32.5 п. 5 (PLUG-535, r34.52): пакетное чтение статусов задач трекера
+ * из SQLite (read-only) за одно открытие базы на весь батч.
+ * Невалидные ключи отсекаются до раскрытия пути и открытия БД; при отсутствии
+ * валидных ключей база не открывается. Соединение закрывается в finally.
+ */
+export function readLocalTrackerTaskStatuses(
+  taskKeys: readonly string[],
+  tasksDbPath?: string,
+  experimentalDataDir?: string,
+  opts?: {
+    openDb?: (dbPath: string) => DatabaseSync;
+  },
+): Map<string, string | null> {
+  const result = new Map<string, string | null>();
+  const valid: { key: string; prefix: string; number: number }[] = [];
+  const seen = new Set<string>();
+  for (const key of taskKeys) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parsed = parseTrackerTaskKey(key);
+    if (!parsed) {
+      result.set(key, null);
+      continue;
+    }
+    valid.push({ key, prefix: parsed.prefix, number: parsed.number });
+  }
+  if (valid.length === 0) return result;
+
+  const dbPath = resolveTasksDbPath(tasksDbPath, experimentalDataDir);
+  if (!existsSync(dbPath)) {
+    throw new Error(`Tasks database not found: ${dbPath}`);
+  }
+
+  const openDb =
+    opts?.openDb ?? ((p: string) => new DatabaseSync(p, { open: true, readOnly: true }));
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = openDb(dbPath);
+    const mainStmt = db.prepare(
+      "SELECT t.status FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.prefix = ? COLLATE NOCASE AND t.number = ? LIMIT 1",
+    );
+    const aliasStmt = db.prepare(
+      "SELECT t.status FROM task_key_aliases a JOIN tasks t ON t.id = a.task_id WHERE a.prefix = ? COLLATE NOCASE AND a.number = ? LIMIT 1",
+    );
+    for (const item of valid) {
+      const row = mainStmt.get(item.prefix, item.number) as { status?: string } | undefined;
+      if (row && typeof row.status === "string") {
+        result.set(item.key, row.status);
+        continue;
+      }
+      const aliasRow = aliasStmt.get(item.prefix, item.number) as { status?: string } | undefined;
+      if (aliasRow && typeof aliasRow.status === "string") {
+        result.set(item.key, aliasRow.status);
+        continue;
+      }
+      result.set(item.key, null);
+    }
+    return result;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
 /** `bb tasks show <KEY> --json` → статус задачи трекера с прямым чтением SQLite и CLI-фоллбэком. */
 export function trackerStatusViaCli(
   cli: {
@@ -1610,6 +1714,69 @@ export function trackerStatusViaCli(
     } catch {
       return null;
     }
+  };
+}
+
+/**
+ * §32.5 п. 5 (PLUG-535, r34.52): пакетное чтение статусов трекера с прямым
+ * SQLite (одно открытие на батч) и аварийным CLI-фоллбэком по ключам батча.
+ */
+export function trackerStatusBatchViaCli(
+  cli: {
+    run(args: string[], opts?: { timeoutMs?: number }): Promise<{ exitCode: number; stdout: string }>;
+  },
+  opts?: {
+    tasksDbPath?: string;
+    experimentalDataDir?: string;
+    openDb?: (dbPath: string) => DatabaseSync;
+  },
+): TrackerStatusBatchFn {
+  return async (taskKeys) => {
+    const result = new Map<string, string | null | undefined>();
+    const validKeys: string[] = [];
+    const seen = new Set<string>();
+    for (const taskKey of taskKeys) {
+      if (seen.has(taskKey)) continue;
+      seen.add(taskKey);
+      if (!parseTrackerTaskKey(taskKey)) {
+        result.set(taskKey, null);
+      } else {
+        validKeys.push(taskKey);
+      }
+    }
+    if (validKeys.length === 0) return result;
+
+    const dbPath = resolveTasksDbPath(opts?.tasksDbPath, opts?.experimentalDataDir);
+    if (existsSync(dbPath)) {
+      try {
+        const batch = readLocalTrackerTaskStatuses(
+          validKeys,
+          dbPath,
+          undefined,
+          opts?.openDb ? { openDb: opts.openDb } : undefined,
+        );
+        for (const [k, v] of batch) {
+          result.set(k, v);
+        }
+        return result;
+      } catch {
+        // прямое чтение выбросило ошибку — аварийный CLI-фоллбэк по валидным ключам батча
+      }
+    }
+    for (const taskKey of validKeys) {
+      const res = await cli.run(["tasks", "show", taskKey, "--json"], { timeoutMs: 10_000 });
+      if (res.exitCode !== 0 || !res.stdout) {
+        result.set(taskKey, null);
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(res.stdout) as { task?: { status?: string }; status?: string };
+        result.set(taskKey, parsed.task?.status ?? parsed.status ?? null);
+      } catch {
+        result.set(taskKey, null);
+      }
+    }
+    return result;
   };
 }
 
