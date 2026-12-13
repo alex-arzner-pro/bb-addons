@@ -197,7 +197,9 @@ const contract = {
    webm). Лимит входа 20 МБ (как у codex).
 2. **ffmpeg → PCM** (`audio.ts`, нужен только для Gemini): `ffmpeg -v error -i
    in -f s16le -acodec pcm_s16le -ar 16000 -ac 1 out` через `spawn`/execFile,
-   таймаут 4 c (как в таблице бюджетов). Нет ffmpeg или ошибка декода —
+   таймаут `FFMPEG_TIMEOUT_MS` = 10 000 мс, 10 c (как в таблице бюджетов;
+   до `0.1.30` — 4 c, поднят в PLUG-536 — дополнение от 2026-12-13 к
+   [ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md)). Нет ffmpeg или ошибка декода —
    Gemini-стадия пропускается (пометить в лог), codex/groq работают по
    исходному webm.
 3. **Стадия Gemini Live** (§6): по каждому ключу из `geminiKeys` один заход;
@@ -218,12 +220,20 @@ provider-codex: `AiServiceFailure{code, detailCode, message}` →
 `{ok:false, code, message}`; AbortError → `timeout`).
 
 Бюджеты стадий (в рамках общих 65 c):
-ffmpeg ≤4 c, Gemini `min(15 + 0.4·audioSec, 55)` c на ключ-сессию
+ffmpeg ≤10 c (`FFMPEG_TIMEOUT_MS` = 10 000 мс, PLUG-536; было ≤4 c), Gemini `min(15 + 0.4·audioSec, 55)` c на ключ-сессию
 (connect+setup ≤5 c), Codex ≤15 c, Groq ≤15 c. **Guard по остатку**: перед
 каждой стадией если `remainingMs < 5000` — стадия пропускается с пометкой
 `timeout` в причинах (дедлайн считается от `timeoutMs`/signal один раз на
 входе). Бюджет Gemini масштабируется длиной аудио, потому что файл уходит
 пачкой, а транскрипт догоняет потоком (§6.6).
+Таймаут ffmpeg по-прежнему ограничен остатком общего дедлайна
+(`budget(FFMPEG_TIMEOUT_MS)` в `src/chain.ts`); в худшем случае (ffmpeg
+около 10 c плюс полный бюджет Gemini) Codex и Groq пропускаются guard'ом по
+остатку с пометкой `timeout`. Причина подъёма с 4 c: на загруженной
+4-ядерной ARM-машине старт и декод длинной записи `audio/mp4` не
+укладывались в 4 c и завершались `SIGKILL` (`ffmpeg_timeout`) — см.
+дополнение от 2026-12-13 к
+[ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md).
 
 ## 6. Gemini Live — точный протокол (порт OmniFlow)
 
