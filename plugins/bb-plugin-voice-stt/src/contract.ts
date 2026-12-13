@@ -54,7 +54,7 @@ export const HOST_CALL_TIMEOUT_MS = CHAIN_TIMEOUT_MS + 1_000;
 export const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 /** Стадия пропускается, если до общего дедлайна осталось меньше (спека §5). */
 export const STAGE_MIN_REMAINING_MS = 5_000;
-export const FFMPEG_TIMEOUT_MS = 4_000;
+export const FFMPEG_TIMEOUT_MS = 10_000;
 // Бюджет Gemini-ключ-сессии считается в chain от длины PCM:
 // min(15_000 + audioMs·0.4, 55_000) — спека §5, файловый режим §6.6.
 export const GEMINI_SETUP_TIMEOUT_MS = 5_000;

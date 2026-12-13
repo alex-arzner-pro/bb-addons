@@ -45,7 +45,7 @@ export function resetFfmpegAvailabilityCache(): void {
 
 /**
  * Декодирует `inputPath` в PCM16 s16le 16 kHz mono и возвращает байты.
- * Таймаут — `timeoutMs` (спека: ≤4 c); прерывание по `signal`.
+ * Таймаут — `timeoutMs` (спека: ≤10 c); прерывание по `signal`.
  */
 export async function decodeToPcm16(
   inputPath: string,

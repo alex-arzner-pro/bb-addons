@@ -22,10 +22,33 @@ import {
   type TranscribeConfig,
   type TranscribeOutput,
 } from "./src/contract.js";
-import { LiveGeminiSession } from "./src/live-session.js";
+import {
+  LiveSessionWorkerHost,
+  WorkerLiveGeminiSession,
+  WORKER_PROTOCOL_VERSION,
+  WORKER_SOURCE,
+} from "./src/live-session-worker.js";
 import { LiveTokenStore } from "./src/live-token.js";
-import { createLiveVoiceHandler, type LiveVoiceConfig } from "./src/live-ws.js";
+import {
+  createLiveVoiceHandler,
+  type LiveVoiceConfig,
+  type LiveVoiceDeps,
+  type LiveVoiceSessionLike,
+} from "./src/live-ws.js";
 import { vocabularyTerms } from "./src/gemini-live.js";
+
+export { LiveSessionWorkerHost, WorkerLiveGeminiSession, WORKER_SOURCE, WORKER_PROTOCOL_VERSION };
+
+type LiveSessionFactory = (
+  options: Parameters<LiveVoiceDeps["createSession"]>[0] & { log: (message: string) => void },
+) => LiveVoiceSessionLike;
+
+let testLiveSessionFactory: LiveSessionFactory | null = null;
+
+/** Тестовый шов подмены фабрики live-сессии (§4.3в; null — вернуть фабрику по умолчанию). */
+export function __setLiveSessionFactoryForTests(factory: LiveSessionFactory | null): void {
+  testLiveSessionFactory = factory;
+}
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-transcribe-live";
 const DEFAULT_GROQ_MODEL = "whisper-large-v3-turbo";
@@ -400,6 +423,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   const liveTokens = new LiveTokenStore();
   const liveLog = (message: string) => bb.log.info(message);
+  const workerHost = new LiveSessionWorkerHost({ log: liveLog });
+  bb.onDispose?.(() => workerHost.dispose());
 
   /** Фоллбэк живого режима (§4.5): WAV → host-RPC codex→groq без ffmpeg. */
   const liveFallback = async (wav: Uint8Array): Promise<TranscribeOutput> =>
@@ -426,7 +451,10 @@ export default async function plugin(bb: BbPluginApi) {
     createLiveVoiceHandler({
       tokens: liveTokens,
       readConfig: readLiveConfig,
-      createSession: (options) => new LiveGeminiSession({ ...options, log: liveLog }),
+      createSession: (options) =>
+        testLiveSessionFactory !== null
+          ? testLiveSessionFactory({ ...options, log: liveLog })
+          : new WorkerLiveGeminiSession({ ...options, host: workerHost, log: liveLog }),
       fallback: liveFallback,
       log: liveLog,
     }),
@@ -438,6 +466,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!(await liveInputEnabled())) {
         throw new Error("живой ввод выключен в настройках плагина");
       }
+      workerHost.warm();
       return { token: liveTokens.issue() };
     },
     /**

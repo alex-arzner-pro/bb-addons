@@ -6,7 +6,11 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import plugin, { HOST_RETRY_DELAY_MS } from "../server.js";
+import plugin, {
+  HOST_RETRY_DELAY_MS,
+  __setLiveSessionFactoryForTests,
+} from "../server.js";
+import { LiveGeminiSession } from "../src/live-session.js";
 import type { LiveSock, LiveVoiceWsHandler } from "../src/live-ws.js";
 import type { TranscribeOutput } from "../src/contract.js";
 import { FakeWebSocket } from "./helpers.js";
@@ -47,6 +51,8 @@ interface MockServerHarness {
   };
   wsRoute: LiveVoiceWsHandler;
   hostCalls: Array<{ client: "host" | "liveHost"; method: string; input: unknown; opts: unknown }>;
+  logs: string[];
+  disposeHooks: Array<() => void | Promise<void>>;
   setPrimaryHostId: (id: string | null) => void;
   setHostBehavior: (
     client: "host" | "liveHost",
@@ -54,9 +60,11 @@ interface MockServerHarness {
   ) => void;
 }
 
-async function setupServer(): Promise<MockServerHarness> {
+async function setupServer(opts: { withOnDispose?: boolean } = {}): Promise<MockServerHarness> {
   let primaryHostId: string | null = "host-1";
   const hostCalls: MockServerHarness["hostCalls"] = [];
+  const logs: string[] = [];
+  const disposeHooks: Array<() => void | Promise<void>> = [];
   let hostFn: (method: string, input: unknown, opts: unknown) => Promise<TranscribeOutput> = async () => ({
     ok: true,
     text: "ok",
@@ -122,8 +130,17 @@ async function setupServer(): Promise<MockServerHarness> {
       },
     },
     log: {
-      info: () => {},
+      info: (msg: string) => {
+        logs.push(msg);
+      },
     },
+    ...(opts.withOnDispose
+      ? {
+          onDispose: (hook: () => void | Promise<void>) => {
+            disposeHooks.push(hook);
+          },
+        }
+      : {}),
   } as unknown as BbPluginApi;
 
   await plugin(bb);
@@ -134,6 +151,8 @@ async function setupServer(): Promise<MockServerHarness> {
     rpcHandlers: capturedRpc,
     wsRoute: capturedWs,
     hostCalls,
+    logs,
+    disposeHooks,
     setPrimaryHostId: (id) => {
       primaryHostId = id;
     },
@@ -145,6 +164,7 @@ async function setupServer(): Promise<MockServerHarness> {
 }
 
 afterEach(() => {
+  __setLiveSessionFactoryForTests(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();
   FakeWebSocket.reset();
@@ -225,8 +245,11 @@ describe("server host retry (§4.3а, P8–P9)", () => {
     vi.useFakeTimers();
     FakeWebSocket.reset();
     vi.stubGlobal("WebSocket", FakeWebSocket);
+    __setLiveSessionFactoryForTests(
+      (options) => new LiveGeminiSession({ ...options, wsFactory: FakeWebSocket.factory }),
+    );
 
-    const h = await setupServer();
+    const h = await setupServer({ withOnDispose: true });
     let liveAttempts = 0;
     h.setHostBehavior("liveHost", async () => {
       liveAttempts += 1;
@@ -262,5 +285,28 @@ describe("server host retry (§4.3а, P8–P9)", () => {
       engine: "codex",
       degraded: true,
     });
+    for (const hook of h.disposeHooks) await hook();
+  });
+
+  it("V4: liveToken warms worker, bb.onDispose disposes worker, and mock bb without onDispose loads cleanly", async () => {
+    // 1. Мок bb без onDispose загрузку плагина не ломает.
+    const hNoDispose = await setupServer({ withOnDispose: false });
+    expect(hNoDispose.disposeHooks).toHaveLength(0);
+
+    // 2. С onDispose: liveToken прогревает воркер (live-worker: started), onDispose останавливает (live-worker: disposed).
+    const h = await setupServer({ withOnDispose: true });
+    expect(h.disposeHooks).toHaveLength(1);
+    expect(h.logs).not.toContain("live-worker: started");
+
+    const { token } = await h.rpcHandlers.liveToken();
+    expect(typeof token).toBe("string");
+    expect(h.logs.filter((l) => l === "live-worker: started")).toHaveLength(1);
+
+    // Повторный liveToken второй воркер не создаёт.
+    await h.rpcHandlers.liveToken();
+    expect(h.logs.filter((l) => l === "live-worker: started")).toHaveLength(1);
+
+    await h.disposeHooks[0]!();
+    expect(h.logs).toContain("live-worker: disposed");
   });
 });

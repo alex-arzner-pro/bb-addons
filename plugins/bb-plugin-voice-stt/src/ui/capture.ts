@@ -73,7 +73,19 @@ export const DECODE_TIMEOUT_MS = 1_500;
 /** Верхняя граница ожидания декода в flushStream() (§8.0). */
 export const FLUSH_TOTAL_TIMEOUT_MS = 1_500;
 /** Порог суммарного размера кусков MediaRecorder для переключения в файловый fallback (§8.0). */
-export const STREAM_MAX_BLOB_BYTES = 512 * 1024;
+export const STREAM_MAX_BLOB_BYTES = 4 * 1024 * 1024;
+/** Пороги адаптивного троттлинга нефинального decodeOnce(false) по размеру owned (§8.0). */
+export const STREAM_DECODE_THROTTLE_MID_BYTES = 512 * 1024;
+export const STREAM_DECODE_THROTTLE_HIGH_BYTES = 1536 * 1024;
+export const STREAM_DECODE_MID_INTERVAL_MS = 1_000;
+export const STREAM_DECODE_HIGH_INTERVAL_MS = 2_000;
+
+/** Минимальный интервал между стартами нефинальных декодов по текущему размеру `owned` (§8.0). */
+export function streamDecodeMinIntervalMs(totalBytes: number): number {
+  if (totalBytes < STREAM_DECODE_THROTTLE_MID_BYTES) return 0;
+  if (totalBytes <= STREAM_DECODE_THROTTLE_HIGH_BYTES) return STREAM_DECODE_MID_INTERVAL_MS;
+  return STREAM_DECODE_HIGH_INTERVAL_MS;
+}
 /** Порог молчания ondataavailable в режиме MediaRecorder до requestData() (§8.0). */
 export const RECORDER_STALL_MS = 3_000;
 /** Верхняя граница ожидания mr.onstop в finishRecording() (§4.3б). */
@@ -342,6 +354,9 @@ export class MicCapture implements MicCaptureLike {
   private lastDecodedSamples = 0;
   private finalDecodeFailed = false;
   private lastDataAt = 0;
+  private lastDecodeStartedAt: number | null = null;
+  private decodeThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamFlushing = false;
 
   /** iOS: AudioContext живёт, только если создан и запущен прямо в нажатии. */
   unlock(): void {
@@ -650,6 +665,9 @@ export class MicCapture implements MicCaptureLike {
     this.finalDecodeFailed = false;
     this.decodeDirty = false;
     this.decodeBusy = null;
+    this.clearDecodeThrottle();
+    this.lastDecodeStartedAt = null;
+    this.streamFlushing = false;
     this.streaming = typeof OfflineAudioContext === "function";
     if (this.streaming) {
       try {
@@ -667,6 +685,7 @@ export class MicCapture implements MicCaptureLike {
           const totalBytes = owned.reduce((sum, b) => sum + b.size, 0);
           if (totalBytes > STREAM_MAX_BLOB_BYTES) {
             this.streaming = false;
+            this.clearDecodeThrottle();
             this.onEvent({
               kind: "fallback",
               info: `${this.info}; stream size ${Math.round(totalBytes / 1024)} KB > ${Math.round(STREAM_MAX_BLOB_BYTES / 1024)} KB`,
@@ -702,14 +721,52 @@ export class MicCapture implements MicCaptureLike {
     return { parts: this.mrChunks, mimeType, filename };
   }
 
+  private clearDecodeThrottle(): void {
+    if (this.decodeThrottleTimer !== null) {
+      clearTimeout(this.decodeThrottleTimer);
+      this.decodeThrottleTimer = null;
+    }
+  }
+
   private scheduleDecode(final: boolean): Promise<void> {
+    if (!final && this.streamFlushing) {
+      return this.decodeBusy ?? Promise.resolve();
+    }
     if (this.decodeBusy !== null) {
       this.decodeDirty = true;
       return this.decodeBusy;
     }
+    if (!final) {
+      const totalBytes = this.mrChunks.reduce((sum, b) => sum + b.size, 0);
+      const minInterval = streamDecodeMinIntervalMs(totalBytes);
+      if (minInterval > 0 && this.lastDecodeStartedAt !== null) {
+        const wait = this.lastDecodeStartedAt + minInterval - performance.now();
+        if (wait > 0) {
+          if (this.decodeThrottleTimer === null && !this.streamFlushing) {
+            const mr = this.mr;
+            const gen = this.generation;
+            this.decodeThrottleTimer = setTimeout(() => {
+              this.decodeThrottleTimer = null;
+              if (
+                this.mr !== mr ||
+                gen !== this.generation ||
+                !this.streaming ||
+                this.streamFlushing
+              ) {
+                return;
+              }
+              void this.scheduleDecode(false);
+            }, wait);
+          }
+          return Promise.resolve();
+        }
+      }
+      this.clearDecodeThrottle();
+      this.lastDecodeStartedAt = performance.now();
+    }
     const run = this.decodeOnce(final).finally(() => {
       this.decodeBusy = null;
-      if (this.decodeDirty && this.streaming) {
+      if (this.decodeDirty && this.streaming && !this.streamFlushing) {
         this.decodeDirty = false;
         void this.scheduleDecode(false);
       }
@@ -751,6 +808,7 @@ export class MicCapture implements MicCaptureLike {
       // Раскодировать кусками не выходит (в т.ч. после уже отправленных
       // кусков) — файл целиком после записи: в нём вся запись, без потерь.
       this.streaming = false;
+      this.clearDecodeThrottle();
       this.onEvent({
         kind: "fallback",
         info: `${this.info}; stream decode failed: ${reason}`,
@@ -777,6 +835,7 @@ export class MicCapture implements MicCaptureLike {
       if (totalBytes > STREAM_MAX_BLOB_BYTES) {
         if (gen === this.generation && this.streaming) {
           this.streaming = false;
+          this.clearDecodeThrottle();
           this.onEvent({
             kind: "fallback",
             info: `${this.info}; stream size ${Math.round(totalBytes / 1024)} KB > ${Math.round(STREAM_MAX_BLOB_BYTES / 1024)} KB`,
@@ -843,60 +902,66 @@ export class MicCapture implements MicCaptureLike {
   async flushStream(): Promise<void> {
     const mr = this.mr;
     if (mr === null || !this.streaming) return;
+    this.clearDecodeThrottle();
+    this.streamFlushing = true;
     const owned = this.mrChunks;
     const gen = this.generation;
-    // Забрать незакрытый кусок и раскодировать всё до конца, хвост включительно.
-    await new Promise<void>((resolve) => {
-      const prev = mr.ondataavailable;
-      let finished = false;
-      const done = (): void => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        mr.ondataavailable = prev;
-        resolve();
-      };
-      const timer = setTimeout(done, FLUSH_WAIT_MS);
-      mr.ondataavailable = (e: BlobEvent) => {
-        // Chromium отвечает на requestData() сначала пустым событием, а
-        // сам хвост (0,2–0,3 с) приходит следующим. Пустое — ждём дальше.
-        if (!e.data || e.data.size === 0) return;
-        owned.push(e.data);
-        this.lastDataAt = performance.now();
-        done();
-      };
-      try {
-        mr.requestData();
-      } catch {
-        done();
-      }
-    });
-    if (gen !== this.generation || !this.streaming) return;
-    let timedOut = false;
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    const runFinal = async (): Promise<void> => {
-      // Сбрасываем decodeDirty ДО ожидания decodeBusy, чтобы .finally() не запустил
-      // параллельный decodeOnce(false), который обновит lastDecodedSamples и даст ложный finalDecodeFailed.
-      this.decodeDirty = false;
-      if (this.decodeBusy !== null) {
-        await this.decodeBusy.catch(() => {});
-      }
-      if (timedOut || gen !== this.generation || !this.streaming) return;
-      await this.decodeOnce(true);
-    };
-    await Promise.race([
-      runFinal(),
-      new Promise<void>((resolve) => {
-        flushTimer = setTimeout(() => {
-          timedOut = true;
-          if (gen === this.generation && this.streaming) {
-            this.finalDecodeFailed = true;
-          }
+    try {
+      // Забрать незакрытый кусок и раскодировать всё до конца, хвост включительно.
+      await new Promise<void>((resolve) => {
+        const prev = mr.ondataavailable;
+        let finished = false;
+        const done = (): void => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          mr.ondataavailable = prev;
           resolve();
-        }, FLUSH_TOTAL_TIMEOUT_MS);
-      }),
-    ]);
-    if (flushTimer !== null) clearTimeout(flushTimer);
+        };
+        const timer = setTimeout(done, FLUSH_WAIT_MS);
+        mr.ondataavailable = (e: BlobEvent) => {
+          // Chromium отвечает на requestData() сначала пустым событием, а
+          // сам хвост (0,2–0,3 с) приходит следующим. Пустое — ждём дальше.
+          if (!e.data || e.data.size === 0) return;
+          owned.push(e.data);
+          this.lastDataAt = performance.now();
+          done();
+        };
+        try {
+          mr.requestData();
+        } catch {
+          done();
+        }
+      });
+      if (gen !== this.generation || !this.streaming) return;
+      let timedOut = false;
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      const runFinal = async (): Promise<void> => {
+        // Сбрасываем decodeDirty ДО ожидания decodeBusy, чтобы .finally() не запустил
+        // параллельный decodeOnce(false), который обновит lastDecodedSamples и даст ложный finalDecodeFailed.
+        this.decodeDirty = false;
+        if (this.decodeBusy !== null) {
+          await this.decodeBusy.catch(() => {});
+        }
+        if (timedOut || gen !== this.generation || !this.streaming) return;
+        await this.decodeOnce(true);
+      };
+      await Promise.race([
+        runFinal(),
+        new Promise<void>((resolve) => {
+          flushTimer = setTimeout(() => {
+            timedOut = true;
+            if (gen === this.generation && this.streaming) {
+              this.finalDecodeFailed = true;
+            }
+            resolve();
+          }, FLUSH_TOTAL_TIMEOUT_MS);
+        }),
+      ]);
+      if (flushTimer !== null) clearTimeout(flushTimer);
+    } finally {
+      if (this.mr === mr) this.streamFlushing = false;
+    }
   }
 
   isRecorderMode(): boolean {
@@ -913,6 +978,8 @@ export class MicCapture implements MicCaptureLike {
     this.mr = null;
     this.mrChunks = [];
     this.streaming = false;
+    this.clearDecodeThrottle();
+    this.streamFlushing = false;
     if (mr.state !== "inactive") {
       await new Promise<void>((resolve) => {
         let settled = false;
@@ -1045,6 +1112,8 @@ export class MicCapture implements MicCaptureLike {
     // Отпускаем ссылку на owned-массив, не очищая его и не снимая ondataavailable (§4.3б).
     this.mrChunks = [];
     this.streaming = false;
+    this.clearDecodeThrottle();
+    this.streamFlushing = false;
     this.decodeCtx = null;
     this.decodeDirty = false;
     if (mr !== null && mr.state !== "inactive") {
@@ -1149,6 +1218,8 @@ export class MicCapture implements MicCaptureLike {
     this.ring = [];
     this.ringBytes = 0;
     this.clearWatch();
+    this.clearDecodeThrottle();
+    this.streamFlushing = false;
     this.restarting = false;
     this.closePipeline(true);
     this.onChunk = null;
