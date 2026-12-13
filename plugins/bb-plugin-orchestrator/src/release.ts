@@ -6083,22 +6083,38 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
     if (row.status === "auditing" && row.audit_delegation_id === null) continue;
     await clearReleaseWorktreeAfterChecks(deps, row.id);
   }
-  // ADR-0049 recovery sweep: every terminal release re-proves that no
-  // member of its audit chain survived as an active orphan. The cleanup
-  // is idempotent and bounded to rows still active.
-  for (const terminal of deps.store.releasesByStatuses([
-    "failed",
-    "rejected",
-    "published",
-  ])) {
+  // ADR-0049 / ADR-0079 recovery sweep (§40.4): select only terminal releases
+  // that still need orphan-audit cleanup or have running check commands,
+  // keeping a fallback to releasesByStatuses + runningChecksForRelease when
+  // optional store methods are absent (e.g. mock stores in unit tests).
+  let terminals: ReleaseRow[] | undefined;
+  const allTerminals = () =>
+    (terminals ??= deps.store.releasesByStatuses([
+      "failed",
+      "rejected",
+      "published",
+    ]));
+  const auditTargets =
+    typeof deps.store.terminalReleasesNeedingAuditCleanup === "function"
+      ? deps.store.terminalReleasesNeedingAuditCleanup()
+      : allTerminals();
+  for (const terminal of auditTargets) {
     await cancelOrphanAuditChain(deps, terminal).catch((e) =>
       deps.log?.warn?.(
         `orchestrator release: orphan audit sweep ${terminal.task_key}: ${message(e)}`,
       ),
     );
-    for (const cr of deps.store.runningChecksForRelease(terminal.id)) {
-      scheduleCheckRunCleanup(deps, terminal.id, cr);
-    }
+  }
+  const checks =
+    typeof deps.store.runningChecksForTerminalReleases === "function"
+      ? deps.store.runningChecksForTerminalReleases()
+      : allTerminals().flatMap((t) =>
+          deps.store
+            .runningChecksForRelease(t.id)
+            .map((run) => ({ releaseId: t.id, run })),
+        );
+  for (const { releaseId, run } of checks) {
+    scheduleCheckRunCleanup(deps, releaseId, run);
   }
   // §2 r10 п.5: rows with a saved but undelivered outcome line — the
   // досмотр resends ONLY the stored text (no post-check, no postPublish,

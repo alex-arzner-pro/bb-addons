@@ -726,7 +726,38 @@ export const MIGRATIONS: readonly string[] = [
   ON CONFLICT(thread_id) DO UPDATE SET
     parent_thread_id = CASE WHEN thread_facts.project_id IS NULL THEN NULL ELSE thread_facts.parent_thread_id END,
     project_id = COALESCE(thread_facts.project_id, excluded.project_id)`,
+  // §40.1 (PLUG-537, ADR-0079): non-partial indexes on delegations for task lookup and level/status counts.
+  `CREATE INDEX IF NOT EXISTS delegations_task_id_idx ON delegations(task_key, id DESC);
+  CREATE INDEX IF NOT EXISTS delegations_level_status_idx ON delegations(level, status);`,
 ];
+
+/**
+ * §40.2 (PLUG-537, ADR-0079): select only terminal releases whose task still
+ * has a release-audit delegation requiring cancelOrphanAuditChain work.
+ * Unary `+d.level` prevents SQLite from picking delegations_level_status_idx
+ * instead of delegations_task_id_idx inside the correlated EXISTS.
+ */
+export const TERMINAL_RELEASES_AUDIT_CLEANUP_SQL = `SELECT r.* FROM releases r
+WHERE r.status IN ('failed', 'rejected', 'published')
+  AND COALESCE(r.audit_root_delegation_id, r.audit_delegation_id) IS NOT NULL
+  AND EXISTS (
+    SELECT 1 FROM delegations d
+    WHERE d.task_key = r.task_key
+      AND +d.level = 'release-audit'
+      AND (
+        d.status IN ('dispatching', 'running')
+        OR (
+          d.thread_id IS NOT NULL
+          AND d.thread_id != ''
+          AND instr(COALESCE(d.setup_errors, ''), '"step":"stop-confirmed"') = 0
+          AND NOT (
+            d.status = 'cancelled'
+            AND instr(COALESCE(d.setup_errors, ''), '"step":"coordinator-cancel"') > 0
+          )
+        )
+      )
+  )
+ORDER BY r.id`;
 
 export type CommandRunStatus =
   | "queued"
@@ -5520,6 +5551,18 @@ export class DelegationStore {
       .all(...statuses) as ReleaseRow[];
   }
 
+  /**
+   * §40.2 (PLUG-537, ADR-0079): terminal releases whose task still has a
+   * release-audit delegation needing cancelOrphanAuditChain work. Declared as
+   * an optional class method so mock stores in ReleaseDeps tests remain
+   * type-compatible without implementing it.
+   */
+  terminalReleasesNeedingAuditCleanup?(): ReleaseRow[] {
+    return this.db
+      .prepare(TERMINAL_RELEASES_AUDIT_CLEANUP_SQL)
+      .all() as ReleaseRow[];
+  }
+
   releasesForStatus(coordinatorThreadId?: string): ReleaseStatusSummary[] {
     const active = "'auditing', 'publishing'";
     return this.db.prepare(
@@ -5683,6 +5726,46 @@ export class DelegationStore {
          ORDER BY id`,
       )
       .all(`${id}:check:%`) as CommandRunRow[];
+  }
+
+  /**
+   * §40.3 (PLUG-537, ADR-0079): running check command_runs belonging to
+   * terminal releases via a single indexed scan of running checks. Declared
+   * as an optional class method so mock stores in ReleaseDeps tests remain
+   * type-compatible without implementing it.
+   */
+  runningChecksForTerminalReleases?(): {
+    releaseId: number;
+    run: CommandRunRow;
+  }[] {
+    const runs = this.db
+      .prepare(
+        `SELECT * FROM command_runs
+         WHERE source = 'check' AND status = 'running'
+         ORDER BY id`,
+      )
+      .all() as CommandRunRow[];
+    if (runs.length === 0) return [];
+    const terminalById = new Map<number, boolean>();
+    const out: { releaseId: number; run: CommandRunRow }[] = [];
+    for (const run of runs) {
+      const m = /^([1-9][0-9]*):check:/i.exec(run.run_key);
+      if (!m) continue;
+      const releaseId = Number(m[1]);
+      if (!Number.isSafeInteger(releaseId)) continue;
+      let isTerminal = terminalById.get(releaseId);
+      if (isTerminal === undefined) {
+        const rel = this.getRelease(releaseId);
+        isTerminal =
+          rel !== undefined &&
+          (rel.status === "failed" ||
+            rel.status === "rejected" ||
+            rel.status === "published");
+        terminalById.set(releaseId, isTerminal);
+      }
+      if (isTerminal) out.push({ releaseId, run });
+    }
+    return out;
   }
 
   /** §2 r11.18: условный переход шага выкладки (WHERE status = 'auditing'). */

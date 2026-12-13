@@ -9,7 +9,13 @@ import { makeTempDir } from "./helpers/temp.js";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
-import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import {
+  DelegationStore,
+  MIGRATIONS,
+  TERMINAL_RELEASES_AUDIT_CLEANUP_SQL,
+  type CommandRunRow,
+  type ReleaseRow,
+} from "../src/store.js";
 import {
   commitIdentityMissing,
   parseReleaseConfig,
@@ -11538,4 +11544,1199 @@ test("§37.12 / PLUG-478: step 4 & step 7 reject non-ASCII-compatible commit enc
     assert.match(pktBody, /\[raw-utf8\]/);
     assert.match(pktBody, /raw utf8 text/);
   }
+});
+
+// ── PLUG-537 (ADR-0079, §40): indexed terminal-release cleanup in pumpReleases ──
+
+function makePlug537Db(): { db: Database.Database; store: DelegationStore } {
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  return { db, store: new DelegationStore(db) };
+}
+
+function seedPlug537ConfirmedHistory(
+  db: Database.Database,
+  store: DelegationStore,
+  count: number,
+  nowMs: number,
+): void {
+  const terminalStatuses = ["published", "failed", "rejected"] as const;
+  const otherLevels = ["simple", "medium", "complex", "review", "spec"] as const;
+  db.transaction(() => {
+    for (let i = 0; i < count; i++) {
+      const taskKey = `HIST-${i + 1}`;
+      const status = terminalStatuses[i % terminalStatuses.length]!;
+      for (let j = 0; j < 5; j++) {
+        const d = store.insert({
+          taskKey,
+          projectId: "proj_m",
+          coordinatorThreadId: "thr_c",
+          level: otherLevels[j]!,
+          route: "r",
+          preset: "p",
+          provider: "p",
+        });
+        store.setThreadInfo(d.id, `t_h_${i}_${j}`);
+        store.setStatus(d.id, "done");
+      }
+      let rootId: number | null = null;
+      let leafId: number | null = null;
+      for (let a = 0; a < 3; a++) {
+        const d = store.insert({
+          taskKey,
+          projectId: "proj_m",
+          coordinatorThreadId: "thr_c",
+          level: "release-audit",
+          route: "ra",
+          preset: "ra",
+          provider: "p",
+        });
+        if (rootId === null) rootId = d.id;
+        if (leafId !== null) {
+          db.prepare(`UPDATE delegations SET reissue_of = ? WHERE id = ?`).run(leafId, d.id);
+        }
+        leafId = d.id;
+        store.setThreadInfo(d.id, `t_a_${i}_${a}`);
+        store.setStatus(d.id, a < 2 ? "reissued" : "done");
+        store.addSetupError(d.id, "stop-confirmed", "release-terminal");
+      }
+      const rel = store.insertRelease({
+        taskKey,
+        projectId: "proj_m",
+        coordinatorThreadId: "thr_c",
+        repoPath: "/tmp/plug537-repo",
+        branch: `feat/h-${i}`,
+        targetAction: "push",
+        targetBranch: "main",
+        now: nowMs,
+      });
+      store.updateRelease(rel.id, {
+        status,
+        auditRootDelegationId: rootId,
+        auditDelegationId: leafId,
+      });
+      // Mark notice already delivered so pendingReleaseNotices() is empty.
+      db.prepare(`UPDATE releases SET notified_at = ? WHERE id = ?`).run(nowMs, rel.id);
+    }
+  })();
+}
+
+function makePlug537PumpHarness(
+  store: DelegationStore,
+  opts: {
+    nowMs: number;
+    threadStatuses?: Map<string, string>;
+    pendingRetries?: Map<string, unknown[]>;
+    queuedMsgs?: Map<string, Array<{ id: string }>>;
+    onGetThread?: (threadId: string) => string;
+  },
+) {
+  const threadStatuses = opts.threadStatuses ?? new Map<string, string>();
+  const pendingRetries = opts.pendingRetries ?? new Map<string, unknown[]>();
+  const queuedMsgs = opts.queuedMsgs ?? new Map<string, Array<{ id: string }>>();
+  const counts = {
+    bbCli: 0,
+    providerRetryCancel: [] as string[],
+    queuedDeleted: [] as Array<{ threadId: string; id: string }>,
+    threadsGet: [] as string[],
+    threadsStop: [] as string[],
+    killGroup: [] as number[],
+  };
+
+  const bbCli: BbCli = {
+    run: async (args) => {
+      counts.bbCli++;
+      if (args[0] === "provider-retry" && args[1] === "status") {
+        const tid = args[2]!;
+        return ok(JSON.stringify({ retries: pendingRetries.get(tid) ?? [] }));
+      }
+      if (args[0] === "provider-retry" && args[1] === "cancel") {
+        const tid = args[2]!;
+        counts.providerRetryCancel.push(tid);
+        pendingRetries.delete(tid);
+        return ok(JSON.stringify({ ok: true }));
+      }
+      return ok();
+    },
+  };
+
+  const threads: ReleaseThreads = {
+    get: async ({ threadId }) => {
+      counts.threadsGet.push(threadId);
+      const st = opts.onGetThread
+        ? opts.onGetThread(threadId)
+        : (threadStatuses.get(threadId) ?? "idle");
+      return { id: threadId, status: st };
+    },
+    output: async () => ({ output: null }),
+    send: async () => ({}),
+    events: { list: async () => [] },
+  };
+
+  const stepsDeps = {
+    threads: {
+      spawn: async () => ({ id: "t_unused" }),
+      list: async () => [],
+      update: async () => ({}),
+      stop: async ({ threadId }: { threadId: string }) => {
+        counts.threadsStop.push(threadId);
+        if (!opts.onGetThread) threadStatuses.set(threadId, "idle");
+        return {};
+      },
+      updatePluginMetadata: async () => ({}),
+      queuedMessages: {
+        list: async ({ threadId }: { threadId: string }) => [
+          ...(queuedMsgs.get(threadId) ?? []),
+        ],
+        delete: async ({
+          threadId,
+          queuedMessageId,
+        }: {
+          threadId: string;
+          queuedMessageId: string;
+        }) => {
+          counts.queuedDeleted.push({ threadId, id: queuedMessageId });
+          const cur = queuedMsgs.get(threadId) ?? [];
+          queuedMsgs.set(
+            threadId,
+            cur.filter((m) => m.id !== queuedMessageId),
+          );
+          return {};
+        },
+      },
+    },
+    bbCli,
+  } as unknown as ReleaseDeps["stepsDeps"];
+
+  const deps: ReleaseDeps = {
+    store,
+    bbCli,
+    threads,
+    stepsDeps,
+    loadPolicy: async () => parsePolicy(POLICY, new Set(["ra"])),
+    loadReleaseConfig: () => parseReleaseConfig(RELEASE_CFG),
+    cmd: { run: async () => ({ exitCode: 0, stdout: "", stderr: "" }) },
+    probes: {
+      delegationByThreadId: () => undefined,
+      hasFreshDispatching: () => false,
+    },
+    hooksDir: () => "/tmp/plug537-hooks",
+    packetDir: () => "/tmp/plug537-packets",
+    enqueue: async (fn) => fn(),
+    now: () => opts.nowMs,
+    alive: () => false,
+    killGroup: (pgid) => {
+      counts.killGroup.push(pgid);
+    },
+    procStart: () => null,
+    groupBelongsToCwd: () => false,
+    sleep: async () => {},
+    killGraceMs: 1,
+    log: { warn: () => {}, info: () => {} },
+  };
+  return { deps, counts };
+}
+
+function seedPlug537FourCases(
+  db: Database.Database,
+  store: DelegationStore,
+  nowMs: number,
+) {
+  // (a) running release-audit with thread_id
+  const delA = store.insert({
+    taskKey: "CASE-A",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  store.setThreadInfo(delA.id, "t_case_a");
+  store.setStatus(delA.id, "running");
+  const relA = store.insertRelease({
+    taskKey: "CASE-A",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    repoPath: "/tmp/plug537-repo",
+    branch: "feat/a",
+    targetAction: "push",
+    targetBranch: "main",
+    now: nowMs,
+  });
+  store.updateRelease(relA.id, {
+    status: "failed",
+    auditRootDelegationId: delA.id,
+    auditDelegationId: delA.id,
+  });
+  db.prepare(`UPDATE releases SET notified_at = ? WHERE id = ?`).run(nowMs, relA.id);
+
+  // (b) stalled release-audit with thread_id, without stop-confirmed, with pending + watchdog-stop markers
+  const delB = store.insert({
+    taskKey: "CASE-B",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  store.setThreadInfo(delB.id, "t_case_b");
+  store.setStatus(delB.id, "stalled");
+  store.addSetupError(delB.id, "coordinator-cancel-pending", "release-terminal");
+  store.addSetupError(delB.id, "watchdog-stop", "stale");
+  const relB = store.insertRelease({
+    taskKey: "CASE-B",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    repoPath: "/tmp/plug537-repo",
+    branch: "feat/b",
+    targetAction: "push",
+    targetBranch: "main",
+    now: nowMs,
+  });
+  store.updateRelease(relB.id, {
+    status: "rejected",
+    auditRootDelegationId: delB.id,
+    auditDelegationId: delB.id,
+  });
+  db.prepare(`UPDATE releases SET notified_at = ? WHERE id = ?`).run(nowMs, relB.id);
+
+  // (c) dispatching release-audit without thread_id, with queue-waiting
+  const delC = store.insert({
+    taskKey: "CASE-C",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  store.addSetupError(delC.id, "queue-waiting", "busy");
+  const relC = store.insertRelease({
+    taskKey: "CASE-C",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    repoPath: "/tmp/plug537-repo",
+    branch: "feat/c",
+    targetAction: "push",
+    targetBranch: "main",
+    now: nowMs,
+  });
+  store.updateRelease(relC.id, {
+    status: "failed",
+    auditRootDelegationId: delC.id,
+    auditDelegationId: delC.id,
+  });
+  db.prepare(`UPDATE releases SET notified_at = ? WHERE id = ?`).run(nowMs, relC.id);
+
+  // (d) terminal release whose audit IS confirmed, but has a running check command_run
+  const delD = store.insert({
+    taskKey: "CASE-D",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  store.setThreadInfo(delD.id, "t_case_d");
+  store.setStatus(delD.id, "done");
+  store.addSetupError(delD.id, "stop-confirmed", "release-terminal");
+  const relD = store.insertRelease({
+    taskKey: "CASE-D",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    repoPath: "/tmp/plug537-repo",
+    branch: "feat/d",
+    targetAction: "push",
+    targetBranch: "main",
+    now: nowMs,
+  });
+  store.updateRelease(relD.id, {
+    status: "failed",
+    auditRootDelegationId: delD.id,
+    auditDelegationId: delD.id,
+  });
+  db.prepare(`UPDATE releases SET notified_at = ? WHERE id = ?`).run(nowMs, relD.id);
+  const runD = store.enqueueCommandRun(
+    {
+      source: "check",
+      runKey: `${relD.id}:check:1`,
+      name: "test-check",
+      argv: ["echo", "ok"],
+      cwd: "/tmp/plug537-repo",
+    },
+    nowMs,
+  );
+  db.prepare(
+    `UPDATE command_runs SET status = 'running', pid = 424242, pgid = 424242, started_at = ? WHERE id = ?`,
+  ).run(nowMs, runD.id);
+
+  return { delA, relA, delB, relB, delC, relC, delD, relD, runD };
+}
+
+async function waitForCommandRunStatus(
+  store: DelegationStore,
+  runKey: string,
+  expected: string,
+  timeoutMs = 2000,
+): Promise<CommandRunRow> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const row = store.commandRunByKey(runKey);
+    if (row?.status === expected) return row;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const finalRow = store.commandRunByKey(runKey);
+  assert.fail(
+    `command_run ${runKey} did not reach ${expected} within ${timeoutMs}ms (got ${finalRow?.status})`,
+  );
+}
+
+test("PLUG-537 (A2) TERMINAL_RELEASES_AUDIT_CLEANUP_SQL uses delegations_task_id_idx via +d.level", () => {
+  const { db, store } = makePlug537Db();
+  const nowMs = Date.now();
+  seedPlug537ConfirmedHistory(db, store, 220, nowMs);
+
+  assert.ok(
+    TERMINAL_RELEASES_AUDIT_CLEANUP_SQL.includes("+d.level = 'release-audit'"),
+    "TERMINAL_RELEASES_AUDIT_CLEANUP_SQL must contain unary +d.level = 'release-audit'",
+  );
+
+  const plan = (
+    db
+      .prepare(`EXPLAIN QUERY PLAN ${TERMINAL_RELEASES_AUDIT_CLEANUP_SQL}`)
+      .all() as Array<{ detail: string }>
+  )
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(
+    plan,
+    /USING INDEX delegations_task_id_idx/,
+    `expected USING INDEX delegations_task_id_idx in plan: ${plan}`,
+  );
+  assert.doesNotMatch(plan, /\bSCAN d\b/, `unexpected SCAN d in plan: ${plan}`);
+  assert.doesNotMatch(
+    plan,
+    /\bSCAN delegations\b/,
+    `unexpected SCAN delegations in plan: ${plan}`,
+  );
+  assert.doesNotMatch(
+    plan,
+    /delegations_level_status_idx/,
+    `unexpected delegations_level_status_idx in plan: ${plan}`,
+  );
+
+  // Spy on db.prepare to confirm terminalReleasesNeedingAuditCleanup prepares the exact constant
+  const preparedSql: string[] = [];
+  const origPrepare = db.prepare.bind(db);
+  (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+    preparedSql.push(sql);
+    return origPrepare(sql);
+  }) as typeof db.prepare;
+  try {
+    const rows = store.terminalReleasesNeedingAuditCleanup!();
+    assert.deepEqual(rows, []);
+    assert.deepEqual(preparedSql, [TERMINAL_RELEASES_AUDIT_CLEANUP_SQL]);
+  } finally {
+    (db as unknown as { prepare: typeof db.prepare }).prepare = origPrepare;
+  }
+
+  db.close();
+});
+
+test("PLUG-537 (A3) terminalReleasesNeedingAuditCleanup selection matrix, oracle, case-insensitive task_key, and no cache", () => {
+  const { db, store } = makePlug537Db();
+  const nowMs = Date.now();
+
+  const addCase = (spec: {
+    key: string;
+    relStatus: "failed" | "rejected" | "published" | "auditing" | "publishing";
+    delLevel?: string;
+    delStatus: string;
+    threadId?: string | null;
+    setupSteps?: string[];
+    setRoot?: "both" | "legacy-only" | "none";
+    delTaskKey?: string;
+  }) => {
+    const d = store.insert({
+      taskKey: spec.delTaskKey ?? spec.key,
+      projectId: "proj_m",
+      coordinatorThreadId: "thr_c",
+      level: spec.delLevel ?? "release-audit",
+      route: "ra",
+      preset: "ra",
+      provider: "p",
+    });
+    if (spec.threadId !== undefined && spec.threadId !== null) {
+      db.prepare(`UPDATE delegations SET thread_id = ? WHERE id = ?`).run(
+        spec.threadId,
+        d.id,
+      );
+    }
+    if (spec.delStatus !== "dispatching") {
+      db.prepare(`UPDATE delegations SET status = ? WHERE id = ?`).run(
+        spec.delStatus,
+        d.id,
+      );
+    }
+    for (const step of spec.setupSteps ?? []) {
+      store.addSetupError(d.id, step, "test");
+    }
+    const rel = store.insertRelease({
+      taskKey: spec.key,
+      projectId: "proj_m",
+      coordinatorThreadId: "thr_c",
+      repoPath: "/tmp/plug537-repo",
+      branch: `b/${spec.key}`,
+      targetAction: "push",
+      targetBranch: "main",
+      now: nowMs,
+    });
+    const mode = spec.setRoot ?? "both";
+    store.updateRelease(rel.id, {
+      status: spec.relStatus,
+      auditRootDelegationId: mode === "both" ? d.id : null,
+      auditDelegationId: mode === "none" ? null : d.id,
+    });
+    return { d, rel };
+  };
+
+  // Included cases
+  const incRunningWithThread = addCase({
+    key: "M-RUN-T",
+    relStatus: "failed",
+    delStatus: "running",
+    threadId: "t_1",
+  });
+  const incRunningNoThread = addCase({
+    key: "M-RUN-N",
+    relStatus: "rejected",
+    delStatus: "running",
+    threadId: null,
+  });
+  const incDispQueue = addCase({
+    key: "M-DISP-Q",
+    relStatus: "published",
+    delStatus: "dispatching",
+    threadId: null,
+    setupSteps: ["queue-waiting"],
+  });
+  const incDispConfirmed = addCase({
+    key: "M-DISP-SC",
+    relStatus: "failed",
+    delStatus: "dispatching",
+    threadId: "t_2",
+    setupSteps: ["stop-confirmed"],
+  });
+  const incStalled = addCase({
+    key: "M-STALLED",
+    relStatus: "failed",
+    delStatus: "stalled",
+    threadId: "t_3",
+  });
+  const incQuota = addCase({
+    key: "M-QUOTA",
+    relStatus: "rejected",
+    delStatus: "quota",
+    threadId: "t_4",
+  });
+  const incFailed = addCase({
+    key: "M-FAILED",
+    relStatus: "published",
+    delStatus: "failed",
+    threadId: "t_5",
+  });
+  const incReissued = addCase({
+    key: "M-REISSUED",
+    relStatus: "failed",
+    delStatus: "reissued",
+    threadId: "t_6",
+  });
+  const incDone = addCase({
+    key: "M-DONE",
+    relStatus: "published",
+    delStatus: "done",
+    threadId: "t_7",
+  });
+  const incCancelledNoMarker = addCase({
+    key: "M-CANC-NONE",
+    relStatus: "failed",
+    delStatus: "cancelled",
+    threadId: "t_8",
+  });
+  const incCancelledPending = addCase({
+    key: "M-CANC-PEND",
+    relStatus: "failed",
+    delStatus: "cancelled",
+    threadId: "t_9",
+    setupSteps: ["coordinator-cancel-pending"],
+  });
+  const incLegacyRootOnly = addCase({
+    key: "M-LEGACY",
+    relStatus: "failed",
+    delStatus: "stalled",
+    threadId: "t_10",
+    setRoot: "legacy-only",
+  });
+  // Case-insensitive task_key normalization
+  const incCaseNorm = addCase({
+    key: "  m-case-1 ",
+    delTaskKey: "M-case-1",
+    relStatus: "failed",
+    delStatus: "stalled",
+    threadId: "t_11",
+  });
+
+  // Excluded cases
+  for (const st of ["stalled", "quota", "failed", "reissued", "done", "cancelled"]) {
+    addCase({
+      key: `EX-SC-${st}`,
+      relStatus: "published",
+      delStatus: st,
+      threadId: `t_sc_${st}`,
+      setupSteps: ["stop-confirmed"],
+    });
+  }
+  addCase({
+    key: "EX-CANC-CC",
+    relStatus: "failed",
+    delStatus: "cancelled",
+    threadId: "t_cc",
+    setupSteps: ["coordinator-cancel"],
+  });
+  for (const st of ["failed", "cancelled", "reissued"]) {
+    addCase({
+      key: `EX-NT-${st}`,
+      relStatus: "rejected",
+      delStatus: st,
+      threadId: null,
+    });
+  }
+  addCase({
+    key: "EX-EMPTY-T",
+    relStatus: "failed",
+    delStatus: "stalled",
+    threadId: "",
+  });
+  addCase({
+    key: "EX-AUDITING",
+    relStatus: "auditing",
+    delStatus: "running",
+    threadId: "t_aud",
+  });
+  addCase({
+    key: "EX-PUBLISHING",
+    relStatus: "publishing",
+    delStatus: "running",
+    threadId: "t_pub",
+  });
+  addCase({
+    key: "EX-NULL-ROOT",
+    relStatus: "failed",
+    delStatus: "running",
+    threadId: "t_nr",
+    setRoot: "none",
+  });
+  // Unconfirmed release-audit only on another task
+  const exOtherTask = addCase({
+    key: "EX-OTHER-OWN",
+    relStatus: "published",
+    delStatus: "done",
+    threadId: "t_other_ok",
+    setupSteps: ["stop-confirmed"],
+  });
+  store.insert({
+    taskKey: "EX-OTHER-UNRELATED",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  // Unconfirmed delegation of non-audit level (medium)
+  addCase({
+    key: "EX-NON-AUDIT",
+    relStatus: "failed",
+    delLevel: "medium",
+    delStatus: "stalled",
+    threadId: "t_med",
+  });
+
+  const expectedIds = [
+    incRunningWithThread.rel.id,
+    incRunningNoThread.rel.id,
+    incDispQueue.rel.id,
+    incDispConfirmed.rel.id,
+    incStalled.rel.id,
+    incQuota.rel.id,
+    incFailed.rel.id,
+    incReissued.rel.id,
+    incDone.rel.id,
+    incCancelledNoMarker.rel.id,
+    incCancelledPending.rel.id,
+    incLegacyRootOnly.rel.id,
+    incCaseNorm.rel.id,
+  ].sort((a, b) => a - b);
+
+  const gotIds = store.terminalReleasesNeedingAuditCleanup!().map((r) => r.id);
+  assert.deepEqual(gotIds, expectedIds);
+
+  // No caching between calls: manual DB edit to setup_errors reflects immediately
+  db.prepare(`UPDATE delegations SET setup_errors = ? WHERE id = ?`).run(
+    JSON.stringify([{ step: "stop-confirmed", message: "manual" }]),
+    incStalled.d.id,
+  );
+  const afterConfirm = store.terminalReleasesNeedingAuditCleanup!().map((r) => r.id);
+  assert.ok(!afterConfirm.includes(incStalled.rel.id), "manual stop-confirmed excludes release immediately");
+  assert.ok(!afterConfirm.includes(exOtherTask.rel.id));
+
+  db.prepare(`UPDATE delegations SET setup_errors = '[]' WHERE id = ?`).run(
+    exOtherTask.d.id,
+  );
+  const afterClear = store.terminalReleasesNeedingAuditCleanup!().map((r) => r.id);
+  assert.ok(afterClear.includes(exOtherTask.rel.id), "manual clearing of stop-confirmed re-includes release immediately");
+  db.close();
+
+  // Randomized oracle (>= 50 releases, deterministic LCG)
+  const { db: odb, store: ostore } = makePlug537Db();
+  let seed = 53701;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed;
+  };
+  const relStatuses = ["failed", "rejected", "published", "auditing", "publishing"] as const;
+  const delStatuses = ["dispatching", "running", "stalled", "quota", "failed", "reissued", "done", "cancelled"] as const;
+  const levels = ["release-audit", "release-audit", "medium", "review"] as const;
+  const errorPresets: string[][] = [
+    [],
+    ["stop-confirmed"],
+    ["coordinator-cancel"],
+    ["coordinator-cancel-pending"],
+    ["queue-waiting"],
+    ["watchdog-stop"],
+  ];
+
+  const allInsertedReleases: ReleaseRow[] = [];
+  for (let i = 0; i < 65; i++) {
+    const taskKey = `ORC-${i}`;
+    const relStatus = relStatuses[nextRand() % relStatuses.length]!;
+    const delCount = 1 + (nextRand() % 4);
+    let lastAuditId: number | null = null;
+    for (let j = 0; j < delCount; j++) {
+      const level = levels[nextRand() % levels.length]!;
+      const delStatus = delStatuses[nextRand() % delStatuses.length]!;
+      const tidKind = nextRand() % 3; // 0: null, 1: "", 2: non-empty
+      // Retire any prior active row for this task before inserting the next one (delegations_active_task_idx).
+      odb
+        .prepare(
+          `UPDATE delegations SET status = 'done' WHERE task_key = ? AND status IN ('dispatching','running')`,
+        )
+        .run(taskKey);
+      const d = ostore.insert({
+        taskKey,
+        projectId: "proj_m",
+        coordinatorThreadId: "thr_c",
+        level,
+        route: "ra",
+        preset: "ra",
+        provider: "p",
+      });
+      if (tidKind === 1) {
+        odb.prepare(`UPDATE delegations SET thread_id = '' WHERE id = ?`).run(d.id);
+      } else if (tidKind === 2) {
+        odb.prepare(`UPDATE delegations SET thread_id = ? WHERE id = ?`).run(`t_o_${i}_${j}`, d.id);
+      }
+      odb.prepare(`UPDATE delegations SET status = ? WHERE id = ?`).run(delStatus, d.id);
+      for (const step of errorPresets[nextRand() % errorPresets.length]!) {
+        ostore.addSetupError(d.id, step, "oracle");
+      }
+      if (level === "release-audit") lastAuditId = d.id;
+    }
+    const rel = ostore.insertRelease({
+      taskKey,
+      projectId: "proj_m",
+      coordinatorThreadId: "thr_c",
+      repoPath: "/tmp/plug537-repo",
+      branch: `b/o-${i}`,
+      targetAction: "push",
+      targetBranch: "main",
+      now: nowMs,
+    });
+    const rootMode = nextRand() % 4; // 0: none, 1: legacy, 2-3: both
+    ostore.updateRelease(rel.id, {
+      status: relStatus,
+      auditRootDelegationId: rootMode >= 2 ? lastAuditId : null,
+      auditDelegationId: rootMode >= 1 ? lastAuditId : null,
+    });
+    allInsertedReleases.push(ostore.getRelease(rel.id)!);
+  }
+
+  const oracleExpectedIds = allInsertedReleases
+    .filter(
+      (r) =>
+        (r.status === "failed" || r.status === "rejected" || r.status === "published") &&
+        (r.audit_root_delegation_id ?? r.audit_delegation_id) != null,
+    )
+    .filter((r) =>
+      ostore.delegationsByTask(r.task_key).some((d) => {
+        if (d.level !== "release-audit") return false;
+        const isLive = d.status === "dispatching" || d.status === "running";
+        if (isLive) return true;
+        if (!d.thread_id) return false;
+        const alreadyConfirmed =
+          d.setup_errors.includes('"step":"stop-confirmed"') ||
+          (d.status === "cancelled" && d.setup_errors.includes('"step":"coordinator-cancel"'));
+        return !alreadyConfirmed;
+      }),
+    )
+    .map((r) => r.id)
+    .sort((a, b) => a - b);
+
+  const oracleGotIds = ostore.terminalReleasesNeedingAuditCleanup!().map((r) => r.id);
+  assert.deepEqual(oracleGotIds, oracleExpectedIds);
+  // Strictly ascending by id
+  for (let i = 1; i < oracleGotIds.length; i++) {
+    assert.ok(oracleGotIds[i]! > oracleGotIds[i - 1]!, "results ordered ascending by releases.id");
+  }
+  odb.close();
+});
+
+test("PLUG-537 (A4) runningChecksForTerminalReleases filters by run_key, source, status, and terminal release", () => {
+  const { db, store } = makePlug537Db();
+  const nowMs = Date.now();
+
+  const makeRel = (taskKey: string, status: "failed" | "rejected" | "published" | "auditing") => {
+    const rel = store.insertRelease({
+      taskKey,
+      projectId: "proj_m",
+      coordinatorThreadId: "thr_c",
+      repoPath: "/tmp/plug537-repo",
+      branch: `b/${taskKey}`,
+      targetAction: "push",
+      targetBranch: "main",
+      now: nowMs,
+    });
+    store.updateRelease(rel.id, { status });
+    return store.getRelease(rel.id)!;
+  };
+
+  // Seed releases at IDs 1..12 so IDs 7, 8, 9, 12 match the spec cases literally
+  for (let i = 1; i <= 6; i++) makeRel(`PAD-${i}`, "published");
+  const rel7 = makeRel("CHK-7", "failed");
+  const rel8 = makeRel("CHK-8", "auditing");
+  const rel9 = makeRel("CHK-9", "rejected");
+  makeRel("PAD-10", "published");
+  makeRel("PAD-11", "published");
+  const rel12 = makeRel("CHK-12", "published");
+  assert.equal(rel7.id, 7);
+  assert.equal(rel8.id, 8);
+  assert.equal(rel9.id, 9);
+  assert.equal(rel12.id, 12);
+
+  const addRun = (runKey: string, source: "check" | "postPublish", status: "running" | "ok") => {
+    const r = store.enqueueCommandRun(
+      { source, runKey, name: "cmd", argv: ["true"], cwd: "/tmp/plug537-repo" },
+      nowMs,
+    );
+    db.prepare(`UPDATE command_runs SET status = ? WHERE id = ?`).run(status, r.id);
+    return store.commandRunByKey(runKey)!;
+  };
+
+  const r7Run1 = addRun("7:check:1", "check", "running");
+  addRun("7:check:2", "check", "ok");
+  addRun("8:check:1", "check", "running");
+  addRun("9:check:1", "postPublish", "running");
+  addRun("70:check:1", "check", "running");
+  addRun("07:check:1", "check", "running");
+  addRun("x:check:1", "check", "running");
+  addRun("7:checkx", "check", "running");
+  const r12Run1 = addRun("12:CHECK:1", "check", "running");
+  const r7Run3 = addRun("7:check:3", "check", "running");
+
+  const getReleaseCalls: number[] = [];
+  const origGetRelease = store.getRelease.bind(store);
+  store.getRelease = (id: number) => {
+    getReleaseCalls.push(id);
+    return origGetRelease(id);
+  };
+
+  const got = store.runningChecksForTerminalReleases!();
+  assert.deepEqual(
+    got.map((x) => ({ releaseId: x.releaseId, id: x.run.id, runKey: x.run.run_key })),
+    [
+      { releaseId: 7, id: r7Run1.id, runKey: "7:check:1" },
+      { releaseId: 12, id: r12Run1.id, runKey: "12:CHECK:1" },
+      { releaseId: 7, id: r7Run3.id, runKey: "7:check:3" },
+    ],
+  );
+  // getRelease called at most once per distinct releaseId (7, 8, 70, 12)
+  assert.equal(
+    getReleaseCalls.filter((id) => id === 7).length,
+    1,
+    "getRelease must be called at most once per releaseId per invocation",
+  );
+
+  // Set equivalence with union of runningChecksForRelease across terminal releases
+  const unionSet = new Set<string>();
+  for (const t of store.releasesByStatuses(["failed", "rejected", "published"])) {
+    for (const run of store.runningChecksForRelease(t.id)) {
+      unionSet.add(`${t.id}:${run.id}`);
+    }
+  }
+  const fastSet = new Set(got.map((x) => `${x.releaseId}:${x.run.id}`));
+  assert.deepEqual(fastSet, unionSet);
+
+  // Zero running checks -> exactly 1 db.prepare and 0 getRelease calls
+  db.prepare(`UPDATE command_runs SET status = 'ok' WHERE status = 'running'`).run();
+  getReleaseCalls.length = 0;
+  let prepareCount = 0;
+  const origPrepare = db.prepare.bind(db);
+  (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+    prepareCount++;
+    return origPrepare(sql);
+  }) as typeof db.prepare;
+  try {
+    const empty = store.runningChecksForTerminalReleases!();
+    assert.deepEqual(empty, []);
+    assert.equal(prepareCount, 1, "expected exactly 1 db.prepare when no running checks exist");
+    assert.equal(getReleaseCalls.length, 0, "expected 0 getRelease calls when no running checks exist");
+  } finally {
+    (db as unknown as { prepare: typeof db.prepare }).prepare = origPrepare;
+    store.getRelease = origGetRelease;
+  }
+
+  db.close();
+});
+
+test("PLUG-537 (A5) pumpReleases skips 300+ confirmed terminal releases with zero delegationsByTask calls", async () => {
+  const { db, store } = makePlug537Db();
+  const nowMs = Date.now();
+  seedPlug537ConfirmedHistory(db, store, 320, nowMs);
+
+  const snapshot = () => ({
+    releases: db.prepare(`SELECT id, status, worktree_path, notified_at FROM releases ORDER BY id`).all(),
+    delegations: db.prepare(`SELECT id, status, setup_errors FROM delegations ORDER BY id`).all(),
+    commandRuns: db.prepare(`SELECT id, status FROM command_runs ORDER BY id`).all(),
+  });
+  const before = snapshot();
+
+  let delegationsByTaskCalls = 0;
+  let getCalls = 0;
+  let terminalReleasesByStatusesCalls = 0;
+  let runningChecksForReleaseCalls = 0;
+
+  const origByTask = store.delegationsByTask.bind(store);
+  const origGet = store.get.bind(store);
+  const origByStatuses = store.releasesByStatuses.bind(store);
+  const origRunningChecks = store.runningChecksForRelease.bind(store);
+
+  store.delegationsByTask = (taskKey: string) => {
+    delegationsByTaskCalls++;
+    return origByTask(taskKey);
+  };
+  store.get = (id: number) => {
+    getCalls++;
+    return origGet(id);
+  };
+  store.releasesByStatuses = (statuses: readonly string[]) => {
+    if (statuses.some((s) => s === "failed" || s === "rejected" || s === "published")) {
+      terminalReleasesByStatusesCalls++;
+    }
+    return origByStatuses(statuses);
+  };
+  store.runningChecksForRelease = (id: number) => {
+    runningChecksForReleaseCalls++;
+    return origRunningChecks(id);
+  };
+
+  const { deps, counts } = makePlug537PumpHarness(store, { nowMs });
+
+  const t0 = performance.now();
+  await pumpReleases(deps);
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(delegationsByTaskCalls, 0, "delegationsByTask must not be called");
+  assert.equal(getCalls, 0, "store.get must not be called");
+  assert.equal(
+    terminalReleasesByStatusesCalls,
+    0,
+    "releasesByStatuses with terminal statuses must not be called",
+  );
+  assert.equal(runningChecksForReleaseCalls, 0, "runningChecksForRelease must not be called");
+  assert.equal(counts.threadsStop.length, 0, "threads.stop must not be called");
+  assert.equal(counts.threadsGet.length, 0, "threads.get must not be called");
+  assert.equal(counts.bbCli, 0, "bbCli must not be called");
+  assert.deepEqual(snapshot(), before, "DB must remain unchanged");
+  assert.ok(elapsedMs < 100, `expected pumpReleases < 100ms, took ${elapsedMs.toFixed(1)}ms`);
+
+  db.close();
+});
+
+test("PLUG-537 (A6) pumpReleases cleans up four unfinished terminal cases per ADR-0049 and retries unconfirmed stops", async () => {
+  const { db, store } = makePlug537Db();
+  const nowMs = Date.now();
+  seedPlug537ConfirmedHistory(db, store, 300, nowMs);
+  const { delA, delB, delC, relD, runD } = seedPlug537FourCases(db, store, nowMs);
+
+  const byTaskKeys: string[] = [];
+  const origByTask = store.delegationsByTask.bind(store);
+  store.delegationsByTask = (taskKey: string) => {
+    byTaskKeys.push(taskKey);
+    return origByTask(taskKey);
+  };
+
+  const pendingRetries = new Map<string, unknown[]>([["t_case_a", [{ id: "pr-1" }]]]);
+  const queuedMsgs = new Map<string, Array<{ id: string }>>([["t_case_a", [{ id: "qm-1" }]]]);
+  const threadStatuses = new Map<string, string>([
+    ["t_case_a", "running"],
+    ["t_case_b", "running"],
+  ]);
+
+  const { deps, counts } = makePlug537PumpHarness(store, {
+    nowMs,
+    threadStatuses,
+    pendingRetries,
+    queuedMsgs,
+  });
+
+  await pumpReleases(deps);
+  // Wait for detached scheduleCheckRunCleanup (d) to mark command_run interrupted before second pass
+  const runDAfter = await waitForCommandRunStatus(store, runD.run_key, "interrupted");
+  assert.equal(runDAfter.status, "interrupted");
+
+  // (a) running with thread -> cancelled with coordinator-cancel; retries + queue drained + stop + control get
+  const freshA = store.get(delA.id)!;
+  assert.equal(freshA.status, "cancelled");
+  assert.ok(freshA.setup_errors.includes('"step":"coordinator-cancel"'));
+  assert.ok(counts.providerRetryCancel.includes("t_case_a"));
+  assert.ok(counts.queuedDeleted.some((q) => q.threadId === "t_case_a" && q.id === "qm-1"));
+  assert.ok(counts.threadsStop.includes("t_case_a"));
+  assert.ok(counts.threadsGet.includes("t_case_a"));
+
+  // (b) stalled with thread -> status stays stalled, stop-confirmed added, pending & watchdog-stop cleared
+  const freshB = store.get(delB.id)!;
+  assert.equal(freshB.status, "stalled");
+  assert.ok(freshB.setup_errors.includes('"step":"stop-confirmed"'));
+  assert.ok(!freshB.setup_errors.includes('"step":"coordinator-cancel-pending"'));
+  assert.ok(!freshB.setup_errors.includes('"step":"watchdog-stop"'));
+
+  // (c) dispatching without thread + queue-waiting -> cancelQueuedPreSpawn -> cancelled
+  const freshC = store.get(delC.id)!;
+  assert.equal(freshC.status, "cancelled");
+  assert.ok(freshC.setup_errors.includes('"step":"coordinator-cancel"'));
+  assert.ok(!freshC.setup_errors.includes('"step":"queue-waiting"'));
+
+  // delegationsByTask called ONLY for (a), (b), (c) — not (d) and not the 300 confirmed rows
+  assert.deepEqual([...byTaskKeys].sort(), ["CASE-A", "CASE-B", "CASE-C"]);
+
+  // Second pumpReleases -> nothing selected, 0 delegationsByTask calls
+  byTaskKeys.length = 0;
+  assert.deepEqual(store.terminalReleasesNeedingAuditCleanup!(), []);
+  assert.deepEqual(store.runningChecksForTerminalReleases!(), []);
+  await pumpReleases(deps);
+  assert.equal(byTaskKeys.length, 0, "second pumpReleases must not call delegationsByTask");
+
+  // Unconfirmed stop (threads.get returns active on first pass, idle on second) -> stays in selection & retries
+  const delStuck = store.insert({
+    taskKey: "CASE-STUCK",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    level: "release-audit",
+    route: "ra",
+    preset: "ra",
+    provider: "p",
+  });
+  store.setThreadInfo(delStuck.id, "t_stuck");
+  store.setStatus(delStuck.id, "stalled");
+  const relStuck = store.insertRelease({
+    taskKey: "CASE-STUCK",
+    projectId: "proj_m",
+    coordinatorThreadId: "thr_c",
+    repoPath: "/tmp/plug537-repo",
+    branch: "feat/stuck",
+    targetAction: "push",
+    targetBranch: "main",
+    now: nowMs,
+  });
+  store.updateRelease(relStuck.id, {
+    status: "failed",
+    auditRootDelegationId: delStuck.id,
+    auditDelegationId: delStuck.id,
+  });
+  db.prepare(`UPDATE releases SET notified_at = ? WHERE id = ?`).run(nowMs, relStuck.id);
+
+  let stuckGetCount = 0;
+  const { deps: stuckDeps } = makePlug537PumpHarness(store, {
+    nowMs,
+    onGetThread: (tid) => {
+      if (tid === "t_stuck") {
+        stuckGetCount++;
+        return stuckGetCount === 1 ? "active" : "idle";
+      }
+      return "idle";
+    },
+  });
+
+  await pumpReleases(stuckDeps);
+  assert.ok(
+    !store.get(delStuck.id)!.setup_errors.includes('"step":"stop-confirmed"'),
+    "active thread must remain unconfirmed",
+  );
+  assert.deepEqual(
+    store.terminalReleasesNeedingAuditCleanup!().map((r) => r.id),
+    [relStuck.id],
+    "unconfirmed release must stay in selection for next tick",
+  );
+
+  await pumpReleases(stuckDeps);
+  assert.ok(
+    store.get(delStuck.id)!.setup_errors.includes('"step":"stop-confirmed"'),
+    "second pass confirms stop once thread is idle",
+  );
+  assert.deepEqual(store.terminalReleasesNeedingAuditCleanup!(), []);
+
+  // Final DB state of (a)-(d) matches fallback path exactly (compare with clean DBs)
+  const runScenario = async (useFallback: boolean) => {
+    const { db: sdb, store: sstore } = makePlug537Db();
+    seedPlug537ConfirmedHistory(sdb, sstore, 10, nowMs);
+    const seeded = seedPlug537FourCases(sdb, sstore, nowMs);
+    const targetStore = useFallback
+      ? (Object.assign(Object.create(sstore), {
+          terminalReleasesNeedingAuditCleanup: undefined,
+          runningChecksForTerminalReleases: undefined,
+        }) as DelegationStore)
+      : sstore;
+    const { deps: sdeps } = makePlug537PumpHarness(targetStore, {
+      nowMs,
+      threadStatuses: new Map([
+        ["t_case_a", "running"],
+        ["t_case_b", "running"],
+      ]),
+      pendingRetries: new Map([["t_case_a", [{ id: "pr-1" }]]]),
+      queuedMsgs: new Map([["t_case_a", [{ id: "qm-1" }]]]),
+    });
+    await pumpReleases(sdeps);
+    await waitForCommandRunStatus(sstore, seeded.runD.run_key, "interrupted");
+    const state = {
+      releases: sdb
+        .prepare(`SELECT task_key, status, worktree_path FROM releases ORDER BY id`)
+        .all(),
+      delegations: sdb
+        .prepare(`SELECT task_key, level, status, setup_errors FROM delegations ORDER BY id`)
+        .all(),
+      commandRuns: sdb
+        .prepare(`SELECT run_key, status FROM command_runs ORDER BY id`)
+        .all(),
+    };
+    sdb.close();
+    return state;
+  };
+
+  assert.deepEqual(await runScenario(false), await runScenario(true));
+  assert.ok(relD.id > 0);
+  db.close();
+});
+
+test("PLUG-537 (A7) pumpReleases fallback when optional store methods are absent (both, checks-only, audit-only, neither)", async () => {
+  const nowMs = Date.now();
+
+  const runMode = async (mode: "neither" | "audit-only" | "checks-only" | "both") => {
+    const { db, store } = makePlug537Db();
+    seedPlug537ConfirmedHistory(db, store, 8, nowMs);
+    const seeded = seedPlug537FourCases(db, store, nowMs);
+
+    let terminalByStatusesCalls = 0;
+    let runningChecksCalls = 0;
+    let fastAuditCalls = 0;
+    let fastChecksCalls = 0;
+
+    const origByStatuses = store.releasesByStatuses.bind(store);
+    const origRunningChecks = store.runningChecksForRelease.bind(store);
+    const origFastAudit = store.terminalReleasesNeedingAuditCleanup!.bind(store);
+    const origFastChecks = store.runningChecksForTerminalReleases!.bind(store);
+
+    const wrapped = Object.create(store) as DelegationStore;
+    wrapped.releasesByStatuses = (statuses: readonly string[]) => {
+      if (statuses.some((s) => s === "failed" || s === "rejected" || s === "published")) {
+        terminalByStatusesCalls++;
+      }
+      return origByStatuses(statuses);
+    };
+    wrapped.runningChecksForRelease = (id: number) => {
+      runningChecksCalls++;
+      return origRunningChecks(id);
+    };
+    wrapped.terminalReleasesNeedingAuditCleanup =
+      mode === "both" || mode === "audit-only"
+        ? () => {
+            fastAuditCalls++;
+            return origFastAudit();
+          }
+        : undefined;
+    wrapped.runningChecksForTerminalReleases =
+      mode === "both" || mode === "checks-only"
+        ? () => {
+            fastChecksCalls++;
+            return origFastChecks();
+          }
+        : undefined;
+
+    const { deps } = makePlug537PumpHarness(wrapped, {
+      nowMs,
+      threadStatuses: new Map([
+        ["t_case_a", "running"],
+        ["t_case_b", "running"],
+      ]),
+    });
+
+    await pumpReleases(deps);
+    await waitForCommandRunStatus(store, seeded.runD.run_key, "interrupted");
+
+    const terminalCount = origByStatuses(["failed", "rejected", "published"]).length;
+    assert.equal(store.get(seeded.delA.id)!.status, "cancelled");
+    assert.equal(store.get(seeded.delB.id)!.status, "stalled");
+    assert.ok(store.get(seeded.delB.id)!.setup_errors.includes('"step":"stop-confirmed"'));
+    assert.equal(store.get(seeded.delC.id)!.status, "cancelled");
+    assert.equal(store.commandRunByKey(seeded.runD.run_key)!.status, "interrupted");
+
+    db.close();
+    return {
+      terminalCount,
+      terminalByStatusesCalls,
+      runningChecksCalls,
+      fastAuditCalls,
+      fastChecksCalls,
+    };
+  };
+
+  // 1) Both methods absent -> releasesByStatuses called once, runningChecksForRelease once per terminal
+  const neither = await runMode("neither");
+  assert.equal(neither.terminalByStatusesCalls, 1);
+  assert.equal(neither.runningChecksCalls, neither.terminalCount);
+  assert.equal(neither.fastAuditCalls, 0);
+  assert.equal(neither.fastChecksCalls, 0);
+
+  // 2) Only audit method present -> audit fast path, checks fallback (releasesByStatuses once)
+  const auditOnly = await runMode("audit-only");
+  assert.equal(auditOnly.fastAuditCalls, 1);
+  assert.equal(auditOnly.fastChecksCalls, 0);
+  assert.equal(auditOnly.terminalByStatusesCalls, 1);
+  assert.equal(auditOnly.runningChecksCalls, auditOnly.terminalCount);
+
+  // 3) Only checks method present -> audit fallback (releasesByStatuses once), checks fast path
+  const checksOnly = await runMode("checks-only");
+  assert.equal(checksOnly.fastAuditCalls, 0);
+  assert.equal(checksOnly.fastChecksCalls, 1);
+  assert.equal(checksOnly.terminalByStatusesCalls, 1);
+  assert.equal(checksOnly.runningChecksCalls, 0);
+
+  // 4) Both methods present -> releasesByStatuses with terminal statuses 0 times, runningChecksForRelease 0 times
+  const both = await runMode("both");
+  assert.equal(both.fastAuditCalls, 1);
+  assert.equal(both.fastChecksCalls, 1);
+  assert.equal(both.terminalByStatusesCalls, 0);
+  assert.equal(both.runningChecksCalls, 0);
 });

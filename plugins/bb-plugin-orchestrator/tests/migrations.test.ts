@@ -892,3 +892,72 @@ test("PLUG-523 (C1) thread facts backfill aggregates non-null projects and exclu
   assert.deepEqual(store.threadFacts("new"), { projectId: "project-a", parentThreadId: "parent" });
   db.close();
 });
+
+test("PLUG-537 (A1) migration 81 adds delegations_task_id_idx and delegations_level_status_idx and query plans use them", () => {
+  assert.equal(MIGRATIONS.length - 1, 81, "migration 81 is appended at the tail of MIGRATIONS");
+  assert.match(
+    MIGRATIONS[81]!,
+    /CREATE INDEX IF NOT EXISTS delegations_task_id_idx ON delegations\(task_key, id DESC\)/,
+    "migration 81 creates delegations_task_id_idx",
+  );
+  assert.match(
+    MIGRATIONS[81]!,
+    /CREATE INDEX IF NOT EXISTS delegations_level_status_idx ON delegations\(level, status\)/,
+    "migration 81 creates delegations_level_status_idx",
+  );
+
+  // Clean upgrade from 0..80 with existing rows in delegations, plus idempotent re-run
+  const db = new Database(":memory:");
+  for (let i = 0; i < 81; i++) db.exec(MIGRATIONS[i]!);
+  const store = new DelegationStore(db);
+  for (let i = 0; i < 10; i++) {
+    const row = store.insert({
+      taskKey: `TASK-${i}`,
+      coordinatorThreadId: "thr_c",
+      level: i % 2 === 0 ? "release-audit" : "simple",
+      route: "r",
+      preset: "p",
+      provider: "p",
+    });
+    store.setStatus(row.id, "done");
+  }
+  db.exec(MIGRATIONS[81]!);
+  // Second application is a no-op (IF NOT EXISTS)
+  db.exec(MIGRATIONS[81]!);
+
+  const indexes = db
+    .prepare(`PRAGMA index_list(delegations)`)
+    .all() as Array<{ name: string; unique: number }>;
+  const taskIdIdx = indexes.find((i) => i.name === "delegations_task_id_idx");
+  const levelStatusIdx = indexes.find((i) => i.name === "delegations_level_status_idx");
+  assert.ok(taskIdIdx && taskIdIdx.unique === 0, "delegations_task_id_idx exists and is non-unique");
+  assert.ok(levelStatusIdx && levelStatusIdx.unique === 0, "delegations_level_status_idx exists and is non-unique");
+
+  const taskPlan = (
+    db
+      .prepare(`EXPLAIN QUERY PLAN SELECT * FROM delegations WHERE task_key = ? ORDER BY id DESC`)
+      .all("TASK-1") as Array<{ detail: string }>
+  )
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(taskPlan, /delegations_task_id_idx/, `expected delegations_task_id_idx in plan: ${taskPlan}`);
+  assert.doesNotMatch(taskPlan, /SCAN delegations/, `unexpected full scan in plan: ${taskPlan}`);
+  assert.doesNotMatch(taskPlan, /USE TEMP B-TREE/, `unexpected temp B-tree in plan: ${taskPlan}`);
+
+  const levelPlan = (
+    db
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT COUNT(*) AS n FROM delegations WHERE level = ? AND status IN ('dispatching','running')`,
+      )
+      .all("release-audit") as Array<{ detail: string }>
+  )
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(
+    levelPlan,
+    /delegations_level_status_idx/,
+    `expected delegations_level_status_idx in activeCountByLevel plan: ${levelPlan}`,
+  );
+
+  db.close();
+});
