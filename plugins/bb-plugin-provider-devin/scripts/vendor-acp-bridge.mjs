@@ -65,6 +65,9 @@ replaceOnce(
     replayedPrevUpdateKind: void 0,
     devinIdleTimer: void 0,
     devinOpenWorkTimer: void 0,
+    devinCompactionTimer: void 0,
+    devinCompacting: false,
+    devinIterProgress: false,
     devinGraceTimer: void 0,
     devinCancelSentAtMs: void 0,
     devinCancelSent: false,`
@@ -175,6 +178,42 @@ replaceOnce(
       sendResult(request.id, { threadId: params.threadId });`
 );
 
+// 10b. handleAgentNotification: compaction signal handling before session/update guard (§7.2.1 п.2–3)
+replaceOnce(
+  `function handleAgentNotification(session, method, params) {\n  if (method !== "session/update") {\n    return;\n  }`,
+  `function handleAgentNotification(session, method, params) {
+  if (
+    session.dialect?.id === "devin" &&
+    !session.stopping &&
+    !session.loading &&
+    session.providerThreadId !== ""
+  ) {
+    const compactionSig = inspectDevinCompactionSignal(method, params);
+    if (
+      compactionSig !== null &&
+      (compactionSig.sessionId === null || compactionSig.sessionId === session.providerThreadId)
+    ) {
+      if (compactionSig.status === "started" || compactionSig.status === "in_progress") {
+        session.devinCompacting = true;
+      } else {
+        session.devinCompacting = false;
+      }
+      if (session.activePromptKind === "turn") {
+        if (!session.devinCancelSent) {
+          session.devinIterProgress = true;
+          clearDevinStallStreak(session.providerThreadId);
+          syncDevinTurnWatchdog(session);
+        } else {
+          armDevinCancelGraceTimer(session);
+        }
+      }
+    }
+  }
+  if (method !== "session/update") {
+    return;
+  }`
+);
+
 // 11. handleAgentNotification: accumulate user_message_chunk during session.loading (§7.4 п.3)
 replaceOnce(
   `  if (session.loading) {\n    if (parsed.data.sessionId === session.loadingSessionId) {\n      session.model.applySessionUpdate(rawUpdate);\n      if (parsed.data.update.sessionUpdate === "usage_update") {\n        const usageUpdate = acpUsageUpdateSchema.safeParse(parsed.data.update);\n        if (usageUpdate.success) {\n          session.pendingLoadUsageUpdate = usageUpdate.data;\n        }\n      }\n    }\n    return;\n  }`,
@@ -224,14 +263,25 @@ replaceOnce(
   emitSessionUpdate(session, parsed.data.update, rawUpdate);`
 );
 
-// 13. emitSessionUpdate: self-healing and watchdog sync (§7.2, §7.4 п.5)
+// 13. emitSessionUpdate: self-healing, compaction exit guard, and watchdog sync (§7.2, §7.2.1 п.4, §7.4 п.1,5)
 replaceOnce(
   `  const events = session.model.applySessionUpdate(rawUpdate);\n  publishSessionStateEvents(session, events);`,
   `  const prevOpenWork = session.dialect?.id === "devin" ? agentTurnHasOpenWork(session) : false;
   const events = session.model.applySessionUpdate(rawUpdate);
   publishSessionStateEvents(session, events);
   if (session.dialect?.id === "devin") {
+    if (session.devinCompacting && !session.devinCancelSent && turnOutput) {
+      const rawCompactionSig = inspectDevinCompactionSignal("session/update", {
+        sessionId: session.providerThreadId || "_",
+        update: rawUpdate
+      });
+      const carriesActiveCompaction = rawCompactionSig !== null && (rawCompactionSig.status === "started" || rawCompactionSig.status === "in_progress");
+      if (!carriesActiveCompaction) {
+        session.devinCompacting = false;
+      }
+    }
     if (session.activePromptKind === "turn" && !session.devinCancelSent && turnOutput) {
+      session.devinIterProgress = true;
       clearDevinStallStreak(session.providerThreadId);
     }
     if (turnOutput || prevOpenWork !== agentTurnHasOpenWork(session)) {
@@ -482,6 +532,7 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
   }
   session.awaitingFirstPrompt = false;
   let turnRecycleCount = 0;
+  let totalTurnRecycles = 0;
   let turnProducedOutput = false;
   let stalledProviderThreadId = null;
   let savedRecoveryQueue = [];
@@ -499,6 +550,7 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
         return;
       }
       let shouldRecoverStall = false;
+      let iterMadeProgress = false;
       let stopReason;
       session.cancelRequested = false;
       try {
@@ -576,6 +628,8 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
         session.turnStartedAtMs ??= Date.now();
         for (; ; ) {
           session.promptRequestPending = true;
+          session.devinIterProgress = false;
+          session.devinCompacting = false;
           if (!session.connection.exited) {
             session.devinCancelSent = false;
             session.devinCancelSentAtMs = void 0;
@@ -621,6 +675,7 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
             continue;
           } finally {
             disarmDevinTurnWatchdog(session);
+            iterMadeProgress = session.devinIterProgress === true;
             if (session.turnOutputCount > iterOutputBaseline) {
               turnProducedOutput = true;
             }
@@ -663,8 +718,12 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
       }
 
       if (shouldRecoverStall) {
+        if (iterMadeProgress) {
+          turnRecycleCount = 0;
+        }
         turnRecycleCount += 1;
-        if (turnRecycleCount > MAX_TURN_RECYCLES) {
+        totalTurnRecycles += 1;
+        if (turnRecycleCount > MAX_TURN_RECYCLES || totalTurnRecycles > getDevinMaxTotalTurnRecycles()) {
           await session.connection.kill();
           dropTurnInput(pending, "ACP turn exceeded max recovery recycles");
           dropQueuedTurnInputs(session, "ACP turn exceeded max recovery recycles");
@@ -681,9 +740,11 @@ const enhancedRunTurn = `function runTurn(session, firstInput, turnAlreadyOpen =
           return;
         }
         const previousProviderThreadId = session.providerThreadId;
-        const streak = noteDevinStallStreak(previousProviderThreadId);
-        if (streak >= 2) {
-          addWedgedDevinSession(previousProviderThreadId);
+        if (!iterMadeProgress) {
+          const streak = noteDevinStallStreak(previousProviderThreadId);
+          if (streak >= 2) {
+            addWedgedDevinSession(previousProviderThreadId);
+          }
         }
         savedRecoveryQueue = session.queuedInputs.splice(0);
         session.promptRequestPending = false;

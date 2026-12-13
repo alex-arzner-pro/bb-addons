@@ -460,7 +460,7 @@ function clearDevinStallStreak(sessionId) {
 }
 
 // -------------------------------------------------------------
-// Phase Watchdog (§7.1, §7.2, §7.3)
+// Phase Watchdog (§7.1, §7.2, §7.2.1, §7.3)
 // -------------------------------------------------------------
 
 function getDevinLlmIdleMs() {
@@ -469,7 +469,7 @@ function getDevinLlmIdleMs() {
     const n = Number(v);
     if (Number.isFinite(n) && n > 0) return n;
   }
-  return 75000;
+  return 300000;
 }
 
 function getDevinOpenWorkMaxMs() {
@@ -490,7 +490,83 @@ function getDevinCancelGraceMs() {
   return 10000;
 }
 
+function getDevinCompactionMaxMs() {
+  const v = process.env.BB_DEVIN_COMPACTION_MAX_MS;
+  if (v) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 600000;
+}
+
 var MAX_TURN_RECYCLES = 2;
+
+function getDevinMaxTotalTurnRecycles() {
+  const v = process.env.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES;
+  if (v) {
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= MAX_TURN_RECYCLES) return n;
+  }
+  return 6;
+}
+
+var DEVIN_COMPACTION_STATUSES = new Set([
+  "started",
+  "in_progress",
+  "completed",
+  "failed",
+  "cancelled"
+]);
+
+function inspectDevinCompactionSignal(method, params) {
+  if (typeof method !== "string" || params === null || typeof params !== "object" || Array.isArray(params)) {
+    return null;
+  }
+  if (/^_[^/]+\/compaction$/u.test(method)) {
+    if (typeof params.status !== "string" || !DEVIN_COMPACTION_STATUSES.has(params.status)) {
+      return null;
+    }
+    return {
+      sessionId: typeof params.sessionId === "string" ? params.sessionId : null,
+      status: params.status
+    };
+  }
+  if (method === "session/update") {
+    if (typeof params.sessionId !== "string" || params.sessionId.length === 0) {
+      return null;
+    }
+    const update = params.update;
+    if (update === null || typeof update !== "object" || Array.isArray(update)) {
+      return null;
+    }
+    if (
+      update.sessionUpdate === "compaction_update" &&
+      typeof update.status === "string" &&
+      DEVIN_COMPACTION_STATUSES.has(update.status)
+    ) {
+      return { sessionId: params.sessionId, status: update.status };
+    }
+    if (update.sessionUpdate === "compaction_summary_chunk") {
+      return { sessionId: params.sessionId, status: "in_progress" };
+    }
+    const meta = update._meta;
+    if (meta !== null && typeof meta === "object" && !Array.isArray(meta)) {
+      for (const [key, value] of Object.entries(meta)) {
+        if (
+          /^[^/]+\/compaction$/u.test(key) &&
+          value !== null &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          typeof value.status === "string" &&
+          DEVIN_COMPACTION_STATUSES.has(value.status)
+        ) {
+          return { sessionId: params.sessionId, status: value.status };
+        }
+      }
+    }
+  }
+  return null;
+}
 
 function disarmDevinTurnWatchdog(session) {
   if (session.devinIdleTimer !== void 0) {
@@ -501,10 +577,15 @@ function disarmDevinTurnWatchdog(session) {
     clearTimeout(session.devinOpenWorkTimer);
     session.devinOpenWorkTimer = void 0;
   }
+  if (session.devinCompactionTimer !== void 0) {
+    clearTimeout(session.devinCompactionTimer);
+    session.devinCompactionTimer = void 0;
+  }
   if (session.devinGraceTimer !== void 0) {
     clearTimeout(session.devinGraceTimer);
     session.devinGraceTimer = void 0;
   }
+  session.devinCompacting = false;
 }
 
 function armDevinCancelGraceTimer(session) {
@@ -539,17 +620,22 @@ function onDevinTurnWatchdogTrigger(session, kind) {
   ) {
     return;
   }
-  if (kind === "llm_idle" && agentTurnHasOpenWork(session)) {
+  if (kind === "llm_idle" && (session.devinCompacting || agentTurnHasOpenWork(session))) {
     syncDevinTurnWatchdog(session);
     return;
   }
-  if (kind === "open_work" && !session.model.hasUnfinishedToolCalls()) {
+  if (kind === "open_work" && (session.devinCompacting || !session.model.hasUnfinishedToolCalls())) {
+    syncDevinTurnWatchdog(session);
+    return;
+  }
+  if (kind === "compaction" && (!session.devinCompacting || session.pendingPermissions.size > 0 || session.pendingElicitations.size > 0)) {
     syncDevinTurnWatchdog(session);
     return;
   }
 
   session.devinCancelSent = true;
   session.devinCancelSentAtMs = Date.now();
+  session.devinCompacting = false;
   if (session.devinIdleTimer !== void 0) {
     clearTimeout(session.devinIdleTimer);
     session.devinIdleTimer = void 0;
@@ -557,6 +643,10 @@ function onDevinTurnWatchdogTrigger(session, kind) {
   if (session.devinOpenWorkTimer !== void 0) {
     clearTimeout(session.devinOpenWorkTimer);
     session.devinOpenWorkTimer = void 0;
+  }
+  if (session.devinCompactionTimer !== void 0) {
+    clearTimeout(session.devinCompactionTimer);
+    session.devinCompactionTimer = void 0;
   }
 
   session.connection.notify("session/cancel", { sessionId: session.providerThreadId });
@@ -584,10 +674,34 @@ function syncDevinTurnWatchdog(session) {
       clearTimeout(session.devinOpenWorkTimer);
       session.devinOpenWorkTimer = void 0;
     }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+      session.devinCompactionTimer = void 0;
+    }
+  } else if (session.devinCompacting) {
+    if (session.devinIdleTimer !== void 0) {
+      clearTimeout(session.devinIdleTimer);
+      session.devinIdleTimer = void 0;
+    }
+    if (session.devinOpenWorkTimer !== void 0) {
+      clearTimeout(session.devinOpenWorkTimer);
+      session.devinOpenWorkTimer = void 0;
+    }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+    }
+    const compactionMaxMs = getDevinCompactionMaxMs();
+    session.devinCompactionTimer = setTimeout(() => {
+      onDevinTurnWatchdogTrigger(session, "compaction");
+    }, compactionMaxMs);
   } else if (session.model.hasUnfinishedToolCalls()) {
     if (session.devinIdleTimer !== void 0) {
       clearTimeout(session.devinIdleTimer);
       session.devinIdleTimer = void 0;
+    }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+      session.devinCompactionTimer = void 0;
     }
     if (session.devinOpenWorkTimer !== void 0) {
       clearTimeout(session.devinOpenWorkTimer);
@@ -600,6 +714,10 @@ function syncDevinTurnWatchdog(session) {
     if (session.devinOpenWorkTimer !== void 0) {
       clearTimeout(session.devinOpenWorkTimer);
       session.devinOpenWorkTimer = void 0;
+    }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+      session.devinCompactionTimer = void 0;
     }
     if (session.devinIdleTimer !== void 0) {
       clearTimeout(session.devinIdleTimer);

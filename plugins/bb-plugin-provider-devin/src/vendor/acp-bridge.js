@@ -14803,7 +14803,7 @@ function clearDevinStallStreak(sessionId) {
 }
 
 // -------------------------------------------------------------
-// Phase Watchdog (§7.1, §7.2, §7.3)
+// Phase Watchdog (§7.1, §7.2, §7.2.1, §7.3)
 // -------------------------------------------------------------
 
 function getDevinLlmIdleMs() {
@@ -14812,7 +14812,7 @@ function getDevinLlmIdleMs() {
     const n = Number(v);
     if (Number.isFinite(n) && n > 0) return n;
   }
-  return 75000;
+  return 300000;
 }
 
 function getDevinOpenWorkMaxMs() {
@@ -14833,7 +14833,83 @@ function getDevinCancelGraceMs() {
   return 10000;
 }
 
+function getDevinCompactionMaxMs() {
+  const v = process.env.BB_DEVIN_COMPACTION_MAX_MS;
+  if (v) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 600000;
+}
+
 var MAX_TURN_RECYCLES = 2;
+
+function getDevinMaxTotalTurnRecycles() {
+  const v = process.env.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES;
+  if (v) {
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= MAX_TURN_RECYCLES) return n;
+  }
+  return 6;
+}
+
+var DEVIN_COMPACTION_STATUSES = new Set([
+  "started",
+  "in_progress",
+  "completed",
+  "failed",
+  "cancelled"
+]);
+
+function inspectDevinCompactionSignal(method, params) {
+  if (typeof method !== "string" || params === null || typeof params !== "object" || Array.isArray(params)) {
+    return null;
+  }
+  if (/^_[^/]+\/compaction$/u.test(method)) {
+    if (typeof params.status !== "string" || !DEVIN_COMPACTION_STATUSES.has(params.status)) {
+      return null;
+    }
+    return {
+      sessionId: typeof params.sessionId === "string" ? params.sessionId : null,
+      status: params.status
+    };
+  }
+  if (method === "session/update") {
+    if (typeof params.sessionId !== "string" || params.sessionId.length === 0) {
+      return null;
+    }
+    const update = params.update;
+    if (update === null || typeof update !== "object" || Array.isArray(update)) {
+      return null;
+    }
+    if (
+      update.sessionUpdate === "compaction_update" &&
+      typeof update.status === "string" &&
+      DEVIN_COMPACTION_STATUSES.has(update.status)
+    ) {
+      return { sessionId: params.sessionId, status: update.status };
+    }
+    if (update.sessionUpdate === "compaction_summary_chunk") {
+      return { sessionId: params.sessionId, status: "in_progress" };
+    }
+    const meta = update._meta;
+    if (meta !== null && typeof meta === "object" && !Array.isArray(meta)) {
+      for (const [key, value] of Object.entries(meta)) {
+        if (
+          /^[^/]+\/compaction$/u.test(key) &&
+          value !== null &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          typeof value.status === "string" &&
+          DEVIN_COMPACTION_STATUSES.has(value.status)
+        ) {
+          return { sessionId: params.sessionId, status: value.status };
+        }
+      }
+    }
+  }
+  return null;
+}
 
 function disarmDevinTurnWatchdog(session) {
   if (session.devinIdleTimer !== void 0) {
@@ -14844,10 +14920,15 @@ function disarmDevinTurnWatchdog(session) {
     clearTimeout(session.devinOpenWorkTimer);
     session.devinOpenWorkTimer = void 0;
   }
+  if (session.devinCompactionTimer !== void 0) {
+    clearTimeout(session.devinCompactionTimer);
+    session.devinCompactionTimer = void 0;
+  }
   if (session.devinGraceTimer !== void 0) {
     clearTimeout(session.devinGraceTimer);
     session.devinGraceTimer = void 0;
   }
+  session.devinCompacting = false;
 }
 
 function armDevinCancelGraceTimer(session) {
@@ -14882,17 +14963,22 @@ function onDevinTurnWatchdogTrigger(session, kind) {
   ) {
     return;
   }
-  if (kind === "llm_idle" && agentTurnHasOpenWork(session)) {
+  if (kind === "llm_idle" && (session.devinCompacting || agentTurnHasOpenWork(session))) {
     syncDevinTurnWatchdog(session);
     return;
   }
-  if (kind === "open_work" && !session.model.hasUnfinishedToolCalls()) {
+  if (kind === "open_work" && (session.devinCompacting || !session.model.hasUnfinishedToolCalls())) {
+    syncDevinTurnWatchdog(session);
+    return;
+  }
+  if (kind === "compaction" && (!session.devinCompacting || session.pendingPermissions.size > 0 || session.pendingElicitations.size > 0)) {
     syncDevinTurnWatchdog(session);
     return;
   }
 
   session.devinCancelSent = true;
   session.devinCancelSentAtMs = Date.now();
+  session.devinCompacting = false;
   if (session.devinIdleTimer !== void 0) {
     clearTimeout(session.devinIdleTimer);
     session.devinIdleTimer = void 0;
@@ -14900,6 +14986,10 @@ function onDevinTurnWatchdogTrigger(session, kind) {
   if (session.devinOpenWorkTimer !== void 0) {
     clearTimeout(session.devinOpenWorkTimer);
     session.devinOpenWorkTimer = void 0;
+  }
+  if (session.devinCompactionTimer !== void 0) {
+    clearTimeout(session.devinCompactionTimer);
+    session.devinCompactionTimer = void 0;
   }
 
   session.connection.notify("session/cancel", { sessionId: session.providerThreadId });
@@ -14927,10 +15017,34 @@ function syncDevinTurnWatchdog(session) {
       clearTimeout(session.devinOpenWorkTimer);
       session.devinOpenWorkTimer = void 0;
     }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+      session.devinCompactionTimer = void 0;
+    }
+  } else if (session.devinCompacting) {
+    if (session.devinIdleTimer !== void 0) {
+      clearTimeout(session.devinIdleTimer);
+      session.devinIdleTimer = void 0;
+    }
+    if (session.devinOpenWorkTimer !== void 0) {
+      clearTimeout(session.devinOpenWorkTimer);
+      session.devinOpenWorkTimer = void 0;
+    }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+    }
+    const compactionMaxMs = getDevinCompactionMaxMs();
+    session.devinCompactionTimer = setTimeout(() => {
+      onDevinTurnWatchdogTrigger(session, "compaction");
+    }, compactionMaxMs);
   } else if (session.model.hasUnfinishedToolCalls()) {
     if (session.devinIdleTimer !== void 0) {
       clearTimeout(session.devinIdleTimer);
       session.devinIdleTimer = void 0;
+    }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+      session.devinCompactionTimer = void 0;
     }
     if (session.devinOpenWorkTimer !== void 0) {
       clearTimeout(session.devinOpenWorkTimer);
@@ -14943,6 +15057,10 @@ function syncDevinTurnWatchdog(session) {
     if (session.devinOpenWorkTimer !== void 0) {
       clearTimeout(session.devinOpenWorkTimer);
       session.devinOpenWorkTimer = void 0;
+    }
+    if (session.devinCompactionTimer !== void 0) {
+      clearTimeout(session.devinCompactionTimer);
+      session.devinCompactionTimer = void 0;
     }
     if (session.devinIdleTimer !== void 0) {
       clearTimeout(session.devinIdleTimer);
@@ -24088,6 +24206,9 @@ async function startAgentSession(request) {
     replayedPrevUpdateKind: void 0,
     devinIdleTimer: void 0,
     devinOpenWorkTimer: void 0,
+    devinCompactionTimer: void 0,
+    devinCompacting: false,
+    devinIterProgress: false,
     devinGraceTimer: void 0,
     devinCancelSentAtMs: void 0,
     devinCancelSent: false,
@@ -24600,7 +24721,18 @@ function emitSessionUpdate(session, update, rawUpdate) {
   const events = session.model.applySessionUpdate(rawUpdate);
   publishSessionStateEvents(session, events);
   if (session.dialect?.id === "devin") {
+    if (session.devinCompacting && !session.devinCancelSent && turnOutput) {
+      const rawCompactionSig = inspectDevinCompactionSignal("session/update", {
+        sessionId: session.providerThreadId || "_",
+        update: rawUpdate
+      });
+      const carriesActiveCompaction = rawCompactionSig !== null && (rawCompactionSig.status === "started" || rawCompactionSig.status === "in_progress");
+      if (!carriesActiveCompaction) {
+        session.devinCompacting = false;
+      }
+    }
     if (session.activePromptKind === "turn" && !session.devinCancelSent && turnOutput) {
+      session.devinIterProgress = true;
       clearDevinStallStreak(session.providerThreadId);
     }
     if (turnOutput || prevOpenWork !== agentTurnHasOpenWork(session)) {
@@ -24727,6 +24859,7 @@ function runTurn(session, firstInput, turnAlreadyOpen = false) {
   }
   session.awaitingFirstPrompt = false;
   let turnRecycleCount = 0;
+  let totalTurnRecycles = 0;
   let turnProducedOutput = false;
   let stalledProviderThreadId = null;
   let savedRecoveryQueue = [];
@@ -24744,6 +24877,7 @@ function runTurn(session, firstInput, turnAlreadyOpen = false) {
         return;
       }
       let shouldRecoverStall = false;
+      let iterMadeProgress = false;
       let stopReason;
       session.cancelRequested = false;
       try {
@@ -24821,6 +24955,8 @@ function runTurn(session, firstInput, turnAlreadyOpen = false) {
         session.turnStartedAtMs ??= Date.now();
         for (; ; ) {
           session.promptRequestPending = true;
+          session.devinIterProgress = false;
+          session.devinCompacting = false;
           if (!session.connection.exited) {
             session.devinCancelSent = false;
             session.devinCancelSentAtMs = void 0;
@@ -24866,6 +25002,7 @@ function runTurn(session, firstInput, turnAlreadyOpen = false) {
             continue;
           } finally {
             disarmDevinTurnWatchdog(session);
+            iterMadeProgress = session.devinIterProgress === true;
             if (session.turnOutputCount > iterOutputBaseline) {
               turnProducedOutput = true;
             }
@@ -24908,8 +25045,12 @@ function runTurn(session, firstInput, turnAlreadyOpen = false) {
       }
 
       if (shouldRecoverStall) {
+        if (iterMadeProgress) {
+          turnRecycleCount = 0;
+        }
         turnRecycleCount += 1;
-        if (turnRecycleCount > MAX_TURN_RECYCLES) {
+        totalTurnRecycles += 1;
+        if (turnRecycleCount > MAX_TURN_RECYCLES || totalTurnRecycles > getDevinMaxTotalTurnRecycles()) {
           await session.connection.kill();
           dropTurnInput(pending, "ACP turn exceeded max recovery recycles");
           dropQueuedTurnInputs(session, "ACP turn exceeded max recovery recycles");
@@ -24926,9 +25067,11 @@ function runTurn(session, firstInput, turnAlreadyOpen = false) {
           return;
         }
         const previousProviderThreadId = session.providerThreadId;
-        const streak = noteDevinStallStreak(previousProviderThreadId);
-        if (streak >= 2) {
-          addWedgedDevinSession(previousProviderThreadId);
+        if (!iterMadeProgress) {
+          const streak = noteDevinStallStreak(previousProviderThreadId);
+          if (streak >= 2) {
+            addWedgedDevinSession(previousProviderThreadId);
+          }
         }
         savedRecoveryQueue = session.queuedInputs.splice(0);
         session.promptRequestPending = false;
@@ -25179,6 +25322,33 @@ function handleDialectRequest(session, method, params, responder) {
   responder.result(outcome.result);
 }
 function handleAgentNotification(session, method, params) {
+  if (
+    session.dialect?.id === "devin" &&
+    !session.stopping &&
+    !session.loading &&
+    session.providerThreadId !== ""
+  ) {
+    const compactionSig = inspectDevinCompactionSignal(method, params);
+    if (
+      compactionSig !== null &&
+      (compactionSig.sessionId === null || compactionSig.sessionId === session.providerThreadId)
+    ) {
+      if (compactionSig.status === "started" || compactionSig.status === "in_progress") {
+        session.devinCompacting = true;
+      } else {
+        session.devinCompacting = false;
+      }
+      if (session.activePromptKind === "turn") {
+        if (!session.devinCancelSent) {
+          session.devinIterProgress = true;
+          clearDevinStallStreak(session.providerThreadId);
+          syncDevinTurnWatchdog(session);
+        } else {
+          armDevinCancelGraceTimer(session);
+        }
+      }
+    }
+  }
   if (method !== "session/update") {
     return;
   }

@@ -35,6 +35,12 @@ const {
   devinRecordAcpState,
   devinSelectAndVerifyNativeModel,
   findDevinAcpThoughtLevelOption,
+  getDevinLlmIdleMs,
+  getDevinCompactionMaxMs,
+  getDevinMaxTotalTurnRecycles,
+  MAX_TURN_RECYCLES,
+  inspectDevinCompactionSignal,
+  disarmDevinTurnWatchdog,
 } = new Function(
   "devinFsSync",
   "devinFsPromises",
@@ -44,7 +50,7 @@ const {
   "readDevinAccount",
   "readDevinUsage",
   "delegationPresentation",
-  `${code}\nreturn { devinClassifyToolCall, DEVIN_ACP_DIALECT, DEVIN_ACP_MAINTENANCE, persistDevinBbInstructions, isBbSystemNotice, applyDevinAcpSessionMode, DEVIN_ACP_MODE_BY_PERMISSION_MODE, devinRecordAcpState, devinSelectAndVerifyNativeModel, findDevinAcpThoughtLevelOption };`,
+  `${code}\nreturn { devinClassifyToolCall, DEVIN_ACP_DIALECT, DEVIN_ACP_MAINTENANCE, persistDevinBbInstructions, isBbSystemNotice, applyDevinAcpSessionMode, DEVIN_ACP_MODE_BY_PERMISSION_MODE, devinRecordAcpState, devinSelectAndVerifyNativeModel, findDevinAcpThoughtLevelOption, getDevinLlmIdleMs, getDevinCompactionMaxMs, getDevinMaxTotalTurnRecycles, MAX_TURN_RECYCLES, inspectDevinCompactionSignal, disarmDevinTurnWatchdog };`,
 )(fsSync, fsPromises, fakeOs, path, () => "devin", stubReadDevinAccount, stubReadDevinUsage, delegationPresentation);
 
 // Реальное событие из bb (<thread> seq 2346), до выключения субагентов.
@@ -342,4 +348,152 @@ test("devinSelectAndVerifyNativeModel re-applies reasoning after session/set_mod
     { method: "session/set_config_option", params: { sessionId: "sess-1", configId: "thought_level", value: "max" } },
   ]);
   assert.equal(findDevinAcpThoughtLevelOption(session.nativeConfig.configOptions).currentValue, "max");
+});
+
+// -------------------------------------------------------------------------------------
+// PLUG-528 (P1, P1.1, P6): watchdog thresholds, compaction signal parser, timer disarm
+// -------------------------------------------------------------------------------------
+
+function withSavedEnv(keys, fn) {
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  try {
+    for (const k of keys) delete process.env[k];
+    return fn();
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
+
+test("PLUG-528 (P1) timeouts and recycle limits defaults and env overrides", () => {
+  const keys = [
+    "BB_DEVIN_LLM_IDLE_MS",
+    "BB_DEVIN_TURN_IDLE_MS",
+    "BB_DEVIN_COMPACTION_MAX_MS",
+    "BB_DEVIN_MAX_TOTAL_TURN_RECYCLES",
+  ];
+  withSavedEnv(keys, () => {
+    assert.equal(MAX_TURN_RECYCLES, 2);
+
+    // getDevinLlmIdleMs
+    assert.equal(getDevinLlmIdleMs(), 300000);
+    process.env.BB_DEVIN_LLM_IDLE_MS = "1234";
+    assert.equal(getDevinLlmIdleMs(), 1234);
+    process.env.BB_DEVIN_TURN_IDLE_MS = "4321";
+    assert.equal(getDevinLlmIdleMs(), 1234);
+    process.env.BB_DEVIN_LLM_IDLE_MS = "";
+    assert.equal(getDevinLlmIdleMs(), 4321);
+    delete process.env.BB_DEVIN_TURN_IDLE_MS;
+    for (const bad of ["abc", "0", "-5"]) {
+      process.env.BB_DEVIN_LLM_IDLE_MS = bad;
+      assert.equal(getDevinLlmIdleMs(), 300000, `invalid BB_DEVIN_LLM_IDLE_MS=${bad}`);
+    }
+    delete process.env.BB_DEVIN_LLM_IDLE_MS;
+
+    // getDevinCompactionMaxMs
+    assert.equal(getDevinCompactionMaxMs(), 600000);
+    process.env.BB_DEVIN_COMPACTION_MAX_MS = "900";
+    assert.equal(getDevinCompactionMaxMs(), 900);
+    for (const bad of ["0", "-10", "abc"]) {
+      process.env.BB_DEVIN_COMPACTION_MAX_MS = bad;
+      assert.equal(getDevinCompactionMaxMs(), 600000, `invalid BB_DEVIN_COMPACTION_MAX_MS=${bad}`);
+    }
+    delete process.env.BB_DEVIN_COMPACTION_MAX_MS;
+
+    // getDevinMaxTotalTurnRecycles
+    assert.equal(getDevinMaxTotalTurnRecycles(), 6);
+    process.env.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES = "3";
+    assert.equal(getDevinMaxTotalTurnRecycles(), 3);
+    process.env.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES = "2";
+    assert.equal(getDevinMaxTotalTurnRecycles(), 2);
+    for (const bad of ["1", "2.5", "abc", "0", "-2"]) {
+      process.env.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES = bad;
+      assert.equal(getDevinMaxTotalTurnRecycles(), 6, `invalid BB_DEVIN_MAX_TOTAL_TURN_RECYCLES=${bad}`);
+    }
+  });
+});
+
+test("PLUG-528 (P1.1) inspectDevinCompactionSignal recognizes both transports and rejects invalid inputs", () => {
+  const validStatuses = ["started", "in_progress", "completed", "failed", "cancelled"];
+
+  for (const status of validStatuses) {
+    assert.deepEqual(
+      inspectDevinCompactionSignal("_cognition.ai/compaction", { sessionId: "sess-1", status }),
+      { sessionId: "sess-1", status },
+      `Transport A with status=${status}`,
+    );
+    assert.deepEqual(
+      inspectDevinCompactionSignal("_cognition.ai/compaction", { status }),
+      { sessionId: null, status },
+      `Transport A without sessionId, status=${status}`,
+    );
+    assert.deepEqual(
+      inspectDevinCompactionSignal("session/update", {
+        sessionId: "sess-1",
+        update: { sessionUpdate: "compaction_update", status },
+      }),
+      { sessionId: "sess-1", status },
+      `Transport B compaction_update status=${status}`,
+    );
+    assert.deepEqual(
+      inspectDevinCompactionSignal("session/update", {
+        sessionId: "sess-1",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 100,
+          _meta: { "cognition.ai/compaction": { status } },
+        },
+      }),
+      { sessionId: "sess-1", status },
+      `Transport B _meta status=${status}`,
+    );
+  }
+
+  assert.deepEqual(
+    inspectDevinCompactionSignal("session/update", {
+      sessionId: "sess-1",
+      update: { sessionUpdate: "compaction_summary_chunk", content: { type: "text", text: "summary" } },
+    }),
+    { sessionId: "sess-1", status: "in_progress" },
+  );
+
+  // Negative cases
+  const invalidCases = [
+    ["unknown status on Transport A", "_cognition.ai/compaction", { sessionId: "sess-1", status: "done" }],
+    ["unknown status on compaction_update", "session/update", { sessionId: "sess-1", update: { sessionUpdate: "compaction_update", status: "done" } }],
+    ["unknown status on _meta", "session/update", { sessionId: "sess-1", update: { sessionUpdate: "usage_update", _meta: { "cognition.ai/compaction": { status: "done" } } } }],
+    ["params is null", "_cognition.ai/compaction", null],
+    ["params is string", "_cognition.ai/compaction", "started"],
+    ["params is array on Transport A", "_cognition.ai/compaction", []],
+    ["params is array on session/update", "session/update", []],
+    ["update is array", "session/update", { sessionId: "sess-1", update: [] }],
+    ["_meta is array", "session/update", { sessionId: "sess-1", update: { sessionUpdate: "usage_update", _meta: [] } }],
+    ["_meta compaction entry is array", "session/update", { sessionId: "sess-1", update: { sessionUpdate: "usage_update", _meta: { "cognition.ai/compaction": [] } } }],
+    ["method without leading underscore", "cognition.ai/compaction", { sessionId: "sess-1", status: "started" }],
+    ["method with extra path segment", "_cognition.ai/compaction/extra", { sessionId: "sess-1", status: "started" }],
+    ["normal agent_message_chunk", "session/update", { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } } }],
+    ["session/update without sessionId", "session/update", { update: { sessionUpdate: "compaction_update", status: "started" } }],
+    ["session/update with empty sessionId", "session/update", { sessionId: "", update: { sessionUpdate: "compaction_summary_chunk" } }],
+  ];
+  for (const [label, method, params] of invalidCases) {
+    assert.equal(inspectDevinCompactionSignal(method, params), null, label);
+  }
+});
+
+test("PLUG-528 (P6) disarmDevinTurnWatchdog clears all four timers and resets devinCompacting", () => {
+  const session = {
+    devinIdleTimer: setTimeout(() => {}, 60000),
+    devinOpenWorkTimer: setTimeout(() => {}, 60000),
+    devinCompactionTimer: setTimeout(() => {}, 60000),
+    devinGraceTimer: setTimeout(() => {}, 60000),
+    devinCompacting: true,
+  };
+  disarmDevinTurnWatchdog(session);
+  assert.equal(session.devinIdleTimer, undefined);
+  assert.equal(session.devinOpenWorkTimer, undefined);
+  assert.equal(session.devinCompactionTimer, undefined);
+  assert.equal(session.devinGraceTimer, undefined);
+  assert.equal(session.devinCompacting, false);
 });

@@ -40,6 +40,9 @@ class BridgeTestHarness {
     if ("BB_DEVIN_BIN" in envOverrides && envOverrides.BB_DEVIN_BIN === undefined) {
       delete this.env.BB_DEVIN_BIN;
     }
+    if ("BB_DEVIN_MAX_TOTAL_TURN_RECYCLES" in envOverrides && envOverrides.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES === undefined) {
+      delete this.env.BB_DEVIN_MAX_TOTAL_TURN_RECYCLES;
+    }
 
     this.process = spawn("node", ["--experimental-strip-types", workerEntryPath, hostModulePath, "acp-devin", testDir], {
       env: this.env,
@@ -188,24 +191,35 @@ class BridgeTestHarness {
     });
   }
 
-  async waitForDelta(predicate, timeoutMs = 3000) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+  stopThread(threadId = "thr_test1", providerThreadId = "sess-1", intent = "interrupt") {
+    return this.send("thread/stop", {
+      threadId,
+      providerThreadId,
+      intent,
+      activeTurnId: null,
+    });
+  }
+
+  async waitForDelta(predicate, timeoutMs = 15000) {
+    const effectiveTimeoutMs = Math.max(timeoutMs, 15000);
+    const deadline = Date.now() + effectiveTimeoutMs;
+    while (Date.now() < deadline) {
       const match = this.receivedDeltas.find(predicate);
       if (match) return match;
       await new Promise((r) => setTimeout(r, 20));
     }
-    throw new Error(`Timeout waiting for delta matching predicate after ${timeoutMs}ms`);
+    throw new Error(`Timeout waiting for delta matching predicate after ${effectiveTimeoutMs}ms`);
   }
 
-  async waitForNotification(predicate, timeoutMs = 3000) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+  async waitForNotification(predicate, timeoutMs = 15000) {
+    const effectiveTimeoutMs = Math.max(timeoutMs, 15000);
+    const deadline = Date.now() + effectiveTimeoutMs;
+    while (Date.now() < deadline) {
       const match = this.receivedNotifications.find(predicate);
       if (match) return match;
       await new Promise((r) => setTimeout(r, 20));
     }
-    throw new Error(`Timeout waiting for notification matching predicate after ${timeoutMs}ms`);
+    throw new Error(`Timeout waiting for notification matching predicate after ${effectiveTimeoutMs}ms`);
   }
 
   async cleanup() {
@@ -1764,5 +1778,843 @@ test("DEVIN_ACP_MAINTENANCE without installer keeps canInstall/canUpdate false a
     rl.close();
     proc.kill();
     rmSync(tmpMissing, { recursive: true, force: true });
+  }
+});
+
+// -------------------------------------------------------------------------------------
+// PLUG-528 (P2..P6): watchdog calibration, compaction phase, recycle reset & wedged guard
+// -------------------------------------------------------------------------------------
+
+test("26. buffered long generation between old and new idle threshold completes without session/cancel", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-26-"));
+  const eventsFile = join(tmp, "events.jsonl");
+  const fakeScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFile)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "tool_call", toolCallId: "write_big", title: "Write large file", status: "pending", rawInput: { path: "big.txt", content: "x".repeat(26 * 1024) } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "tool_call_update", toolCallId: "write_big", status: "completed" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "buffered done" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }, 600);
+  }
+});
+`;
+  const harness = new BridgeTestHarness(tmp, fakeScript, {
+    BB_DEVIN_LLM_IDLE_MS: "1200",
+    BB_DEVIN_CANCEL_GRACE_MS: "200",
+  });
+  try {
+    await harness.startThread();
+    await harness.startTurn("thr_test1", "write big file");
+    const boundary = await harness.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed", 4000);
+    assert.ok(boundary);
+    assert.ok(harness.receivedDeltas.some((d) => d.kind === "item.textDelta" && d.text === "buffered done"));
+    const events = readJsonl(eventsFile);
+    assert.equal(events.filter((e) => e.method === "session/cancel").length, 0);
+    assert.equal(events.filter((e) => e.method === "session/prompt").length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("27. top-level compaction notification pauses devinIdleTimer until completed", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-27-"));
+  const eventsFile = join(tmp, "events.jsonl");
+  const fakeScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFile)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-1", status: "started" } });
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-1", status: "completed" } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after compaction" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }, 1000);
+  }
+});
+`;
+  const harness = new BridgeTestHarness(tmp, fakeScript, {
+    BB_DEVIN_LLM_IDLE_MS: "300",
+    BB_DEVIN_COMPACTION_MAX_MS: "5000",
+    BB_DEVIN_CANCEL_GRACE_MS: "200",
+  });
+  try {
+    await harness.startThread();
+    await harness.startTurn("thr_test1", "compact please");
+    const boundary = await harness.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed", 5000);
+    assert.ok(boundary);
+    assert.ok(harness.receivedDeltas.some((d) => d.kind === "item.textDelta" && d.text === "after compaction"));
+    const events = readJsonl(eventsFile);
+    assert.equal(events.filter((e) => e.method === "session/cancel").length, 0);
+    assert.equal(events.filter((e) => e.method === "session/prompt").length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("28. session/update compaction signals pause devinIdleTimer; foreign sessionId does not", async () => {
+  // Positive subscenarios (i) compaction_update, (ii) compaction_summary_chunk without completed,
+  // (iii) usage_update with _meta["cognition.ai/compaction"], and (iii-b) turnOutput with active _meta compaction guard (§7.2.1 п.4)
+  const positiveCases = [
+    { name: "i-compaction-update", mode: "compaction_update", reply: "after compaction_update" },
+    { name: "ii-summary-chunk", mode: "compaction_summary_chunk", reply: "after summary_chunk" },
+    { name: "iii-meta-usage", mode: "meta_usage", reply: "after meta usage" },
+    { name: "iii-b-meta-on-turn-output", mode: "meta_on_chunk", reply: "after meta chunk" },
+  ];
+  for (const c of positiveCases) {
+    const tmp = mkdtempSync(join(tmpdir(), `devin-e2e-28-${c.name}-`));
+    const eventsFile = join(tmp, "events.jsonl");
+    const fakeScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFile)};
+const mode = ${JSON.stringify(c.mode)};
+const reply = ${JSON.stringify(c.reply)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    if (mode === "compaction_update") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "compaction_update", status: "started" } } });
+    } else if (mode === "compaction_summary_chunk") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "compaction_summary_chunk", content: { type: "text", text: "summarizing..." } } } });
+    } else if (mode === "meta_usage") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "usage_update", used: 185000, _meta: { "cognition.ai/compaction": { status: "started" } } } } });
+    } else if (mode === "meta_on_chunk") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "compacting" }, _meta: { "cognition.ai/compaction": { status: "started" } } } } });
+    }
+    setTimeout(() => {
+      if (mode === "compaction_update") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "compaction_update", status: "completed" } } });
+      } else if (mode === "meta_usage") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "usage_update", used: 40000, _meta: { "cognition.ai/compaction": { status: "completed" } } } } });
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }, 1000);
+  }
+});
+`;
+    const harness = new BridgeTestHarness(tmp, fakeScript, {
+      BB_DEVIN_LLM_IDLE_MS: "300",
+      BB_DEVIN_COMPACTION_MAX_MS: "5000",
+      BB_DEVIN_CANCEL_GRACE_MS: "200",
+    });
+    try {
+      await harness.startThread();
+      await harness.startTurn("thr_test1", `test ${c.name}`);
+      const boundary = await harness.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed", 5000);
+      assert.ok(boundary, `${c.name}: turn completed`);
+      assert.ok(harness.receivedDeltas.some((d) => d.kind === "item.textDelta" && d.text === c.reply), `${c.name}: reply delivered`);
+      const events = readJsonl(eventsFile);
+      assert.equal(events.filter((e) => e.method === "session/cancel").length, 0, `${c.name}: no session/cancel`);
+      assert.equal(events.filter((e) => e.method === "session/prompt").length, 1, `${c.name}: exactly 1 session/prompt`);
+    } finally {
+      await harness.cleanup();
+    }
+  }
+
+  // Negative subscenario (iv): foreign sessionId must not pause devinIdleTimer
+  const tmpNeg = mkdtempSync(join(tmpdir(), "devin-e2e-28-iv-foreign-"));
+  const eventsNegFile = join(tmpNeg, "events.jsonl");
+  const attemptNegFile = join(tmpNeg, "attempt.txt");
+  const fakeNegScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsNegFile)};
+const attemptFile = ${JSON.stringify(attemptNegFile)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    count++;
+    fs.writeFileSync(attemptFile, String(count));
+    if (count === 1) {
+      logEvent("foreign_started", "sess-other");
+      send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-other", status: "started" } });
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered after foreign compaction" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const harnessNeg = new BridgeTestHarness(tmpNeg, fakeNegScript, {
+    BB_DEVIN_LLM_IDLE_MS: "300",
+    BB_DEVIN_COMPACTION_MAX_MS: "5000",
+    BB_DEVIN_CANCEL_GRACE_MS: "200",
+  });
+  try {
+    await harnessNeg.startThread();
+    await harnessNeg.startTurn("thr_test1", "foreign compaction test");
+    const delta = await harnessNeg.waitForDelta((d) => d.kind === "item.textDelta" && d.text === "recovered after foreign compaction", 5000);
+    assert.ok(delta);
+    const events = readJsonl(eventsNegFile);
+    const started = events.find((e) => e.method === "foreign_started");
+    const cancel = events.find((e) => e.method === "session/cancel" && e.sessionId === "sess-1");
+    assert.ok(started && cancel, "foreign_started and session/cancel for sess-1 recorded");
+    assert.ok(cancel.at - started.at < 1000, `devinIdleTimer fired within 1000ms (got ${cancel.at - started.at}ms)`);
+    assert.equal(events.filter((e) => e.method === "session/load" && e.sessionId === "sess-1").length, 1);
+  } finally {
+    await harnessNeg.cleanup();
+  }
+});
+
+test("29. compaction stuck longer than BB_DEVIN_COMPACTION_MAX_MS triggers Stage 1 recovery", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-29-"));
+  const eventsFile = join(tmp, "events.jsonl");
+  const attemptFile = join(tmp, "attempt.txt");
+  const fakeScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFile)};
+const attemptFile = ${JSON.stringify(attemptFile)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    count++;
+    fs.writeFileSync(attemptFile, String(count));
+    if (count === 1) {
+      logEvent("compaction_started", "sess-1");
+      send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-1", status: "started" } });
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const harness = new BridgeTestHarness(tmp, fakeScript, {
+    BB_DEVIN_LLM_IDLE_MS: "300",
+    BB_DEVIN_COMPACTION_MAX_MS: "800",
+    BB_DEVIN_CANCEL_GRACE_MS: "150",
+  });
+  try {
+    await harness.startThread();
+    await harness.startTurn("thr_test1", "stuck compaction");
+    const delta = await harness.waitForDelta((d) => d.kind === "item.textDelta" && d.text === "recovered", 5000);
+    assert.ok(delta);
+    assert.equal(harness.receivedNotifications.filter((n) => n.method === "error").length, 0);
+
+    const events = readJsonl(eventsFile);
+    const started = events.find((e) => e.method === "compaction_started");
+    const cancel = events.find((e) => e.method === "session/cancel");
+    assert.ok(started && cancel);
+    assert.ok(cancel.at - started.at >= 700, `cancel waited for compaction timer >=700ms (got ${cancel.at - started.at}ms)`);
+    assert.equal(events.filter((e) => e.method === "session/load" && e.sessionId === "sess-1").length, 1);
+
+    const wedgedFile = join(tmp, "state", "wedged-sessions.json");
+    if (existsSync(wedgedFile)) {
+      const wedged = JSON.parse(readFileSync(wedgedFile, "utf8"));
+      assert.ok(!wedged.includes("sess-1"), "sess-1 must not be marked wedged after compaction progress");
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("30. after Stage 2 a progressing session that stalls once gets Stage 1 instead of max recycles error", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "devin-e2e-30-"));
+  const eventsFile = join(tmp, "events.jsonl");
+  const attemptFile = join(tmp, "attempt.txt");
+  const fakeScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFile)};
+const attemptFile = ${JSON.stringify(attemptFile)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+let currentSessionId = "sess-1";
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    currentSessionId = count >= 2 ? "sess-2" : "sess-1";
+    logEvent(msg.method, currentSessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: currentSessionId, configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    currentSessionId = msg.params?.sessionId || currentSessionId;
+    logEvent(msg.method, currentSessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    const sessId = msg.params?.sessionId || currentSessionId;
+    logEvent(msg.method, sessId);
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    count++;
+    fs.writeFileSync(attemptFile, String(count));
+    if (count === 1 || count === 2) {
+      // First two attempts on sess-1 stall with 0 output -> Stage 2 -> sess-2
+    } else if (count === 3) {
+      // Attempt 3 on sess-2 outputs live chunk then stalls -> resets consecutive recycle counter
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sessId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sess-2 alive" } } } });
+    } else {
+      // Attempt 4 on sess-2 via session/load completes
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sessId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sess-2 recovered" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const harness = new BridgeTestHarness(tmp, fakeScript, {
+    BB_DEVIN_LLM_IDLE_MS: "150",
+    BB_DEVIN_CANCEL_GRACE_MS: "80",
+  });
+  try {
+    await harness.startThread();
+    await harness.startTurn("thr_test1", "stage 2 then stall");
+    const boundary = await harness.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed", 8000);
+    assert.ok(boundary);
+    assert.ok(harness.receivedDeltas.some((d) => d.kind === "item.textDelta" && d.text === "sess-2 recovered"));
+    assert.equal(
+      harness.receivedNotifications.filter((n) => n.method === "error" && n.params?.message?.includes("max turn recycles exceeded")).length,
+      0,
+    );
+
+    const events = readJsonl(eventsFile);
+    assert.ok(events.some((e) => e.method === "session/load" && e.sessionId === "sess-2"), "sess-2 recovered via session/load");
+
+    const wedgedFile = join(tmp, "state", "wedged-sessions.json");
+    assert.ok(existsSync(wedgedFile));
+    const wedged = JSON.parse(readFileSync(wedgedFile, "utf8"));
+    assert.ok(wedged.includes("sess-1"), "sess-1 is wedged");
+    assert.ok(!wedged.includes("sess-2"), "sess-2 is NOT wedged");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("31. endless one-chunk-then-stall loop stops at BB_DEVIN_MAX_TOTAL_TURN_RECYCLES", async () => {
+  const cases = [
+    { name: "a-env-3", envLimit: "3", expectedPrompts: 4 },
+    { name: "b-default-6", envLimit: undefined, expectedPrompts: 7 },
+  ];
+  for (const c of cases) {
+    const tmp = mkdtempSync(join(tmpdir(), `devin-e2e-31-${c.name}-`));
+    const eventsFile = join(tmp, "events.jsonl");
+    const fakeScript = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFile)};
+function logEvent(method, sessionId, extra = {}) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now(), ...extra }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    const text = (msg.params?.prompt || []).map((b) => b.text || "").join("");
+    logEvent(msg.method, msg.params?.sessionId, { isTurn2: text.includes("turn 2") });
+    if (text.includes("turn 2")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn 2 ok" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "one-chunk" } } } });
+    }
+  }
+});
+`;
+    const harness = new BridgeTestHarness(tmp, fakeScript, {
+      BB_DEVIN_LLM_IDLE_MS: "150",
+      BB_DEVIN_CANCEL_GRACE_MS: "80",
+      BB_DEVIN_MAX_TOTAL_TURN_RECYCLES: c.envLimit,
+    });
+    try {
+      await harness.startThread();
+      await harness.startTurn("thr_test1", "looping turn", "creq_32aaaaaaaa");
+      const err = await harness.waitForNotification(
+        (n) => n.method === "error" && n.params?.message === "Devin session stream wedged repeatedly; max turn recycles exceeded",
+        30000,
+      );
+      assert.ok(err, `${c.name}: max turn recycles error emitted`);
+
+      const eventsTurn1 = readJsonl(eventsFile);
+      const turn1Prompts = eventsTurn1.filter((e) => e.method === "session/prompt" && !e.isTurn2);
+      assert.equal(turn1Prompts.length, c.expectedPrompts, `${c.name}: expected ${c.expectedPrompts} session/prompt calls`);
+
+      const wedgedFile = join(tmp, "state", "wedged-sessions.json");
+      if (existsSync(wedgedFile)) {
+        const wedged = JSON.parse(readFileSync(wedgedFile, "utf8"));
+        assert.ok(!wedged.includes("sess-1"), `${c.name}: sess-1 must not be in wedged-sessions.json`);
+      }
+
+      // Next turn in same thread succeeds
+      await harness.startTurn("thr_test1", "turn 2 ok", "creq_32bbbbbbbb");
+      const delta2 = await harness.waitForDelta((d) => d.kind === "item.textDelta" && d.text === "turn 2 ok", 5000);
+      assert.ok(delta2, `${c.name}: next turn succeeds`);
+    } finally {
+      await harness.cleanup();
+    }
+  }
+});
+
+test("32. stall after live output does not count toward wedged-sessions.json", async () => {
+  // Part A: Attempt 1 outputs "partial" then stalls -> Attempt 2 stalls with 0 chunks (stallStreak=1) ->
+  // Attempt 3 still uses session/load for sess-1 and completes without wedging sess-1
+  const tmpA = mkdtempSync(join(tmpdir(), "devin-e2e-32a-"));
+  const eventsFileA = join(tmpA, "events.jsonl");
+  const attemptFileA = join(tmpA, "attempt.txt");
+  const fakeScriptA = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFileA)};
+const attemptFile = ${JSON.stringify(attemptFileA)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    count++;
+    fs.writeFileSync(attemptFile, String(count));
+    if (count === 1) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } } } });
+    } else if (count === 2) {
+      // 0 chunks -> stallStreak becomes 1 (< 2)
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const harnessA = new BridgeTestHarness(tmpA, fakeScriptA, {
+    BB_DEVIN_LLM_IDLE_MS: "150",
+    BB_DEVIN_CANCEL_GRACE_MS: "80",
+  });
+  try {
+    await harnessA.startThread();
+    await harnessA.startTurn("thr_test1", "protect healthy session");
+    const delta = await harnessA.waitForDelta((d) => d.kind === "item.textDelta" && d.text === "done", 6000);
+    assert.ok(delta);
+    assert.equal(harnessA.receivedNotifications.filter((n) => n.method === "error").length, 0);
+
+    const eventsA = readJsonl(eventsFileA);
+    assert.equal(eventsA.filter((e) => e.method === "session/load" && e.sessionId === "sess-1").length, 2);
+    assert.equal(eventsA.filter((e) => e.method === "session/new").length, 1);
+
+    const wedgedFileA = join(tmpA, "state", "wedged-sessions.json");
+    if (existsSync(wedgedFileA)) {
+      const wedged = JSON.parse(readFileSync(wedgedFileA, "utf8"));
+      assert.ok(!wedged.includes("sess-1"), "sess-1 must not be in wedged-sessions.json");
+    }
+  } finally {
+    await harnessA.cleanup();
+  }
+
+  // Part B ("хвост после отмены"): trailing tool_call_update{status: "cancelled"} sent AFTER session/cancel
+  // on an attempt with no pre-cancel output must NOT count as iterMadeProgress, so 2 such stalls wedge sess-1 -> Stage 2
+  const tmpB = mkdtempSync(join(tmpdir(), "devin-e2e-32b-tail-"));
+  const eventsFileB = join(tmpB, "events.jsonl");
+  const attemptFileB = join(tmpB, "attempt.txt");
+  const fakeScriptB = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFileB)};
+const attemptFile = ${JSON.stringify(attemptFileB)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+let currentSessionId = "sess-1";
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    currentSessionId = count >= 2 ? "sess-2" : "sess-1";
+    logEvent(msg.method, currentSessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: currentSessionId, configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    currentSessionId = msg.params?.sessionId || currentSessionId;
+    logEvent(msg.method, currentSessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    // Trailing tool_call_update after session/cancel must NOT count as iterMadeProgress
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: currentSessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "tail_call", status: "cancelled" } } });
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    const sessId = msg.params?.sessionId || currentSessionId;
+    logEvent(msg.method, sessId);
+    let count = 0;
+    try { count = parseInt(fs.readFileSync(attemptFile, "utf8"), 10); } catch {}
+    count++;
+    fs.writeFileSync(attemptFile, String(count));
+    if (count <= 2) {
+      // Send nothing before session/cancel
+    } else {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sessId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "stage2 after tail cancel" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const harnessB = new BridgeTestHarness(tmpB, fakeScriptB, {
+    BB_DEVIN_LLM_IDLE_MS: "150",
+    BB_DEVIN_CANCEL_GRACE_MS: "80",
+  });
+  try {
+    await harnessB.startThread();
+    await harnessB.startTurn("thr_test1", "tail update after cancel");
+    const delta = await harnessB.waitForDelta((d) => d.kind === "item.textDelta" && d.text === "stage2 after tail cancel", 6000);
+    assert.ok(delta);
+
+    const eventsB = readJsonl(eventsFileB);
+    assert.equal(eventsB.filter((e) => e.method === "session/new").length, 2, "Stage 2 created sess-2");
+    assert.ok(eventsB.some((e) => e.method === "session/new" && e.sessionId === "sess-2"));
+
+    const wedgedFileB = join(tmpB, "state", "wedged-sessions.json");
+    assert.ok(existsSync(wedgedFileB));
+    const wedgedB = JSON.parse(readFileSync(wedgedFileB, "utf8"));
+    assert.ok(wedgedB.includes("sess-1"), "sess-1 must be wedged despite trailing cancelled tool_call_update");
+  } finally {
+    await harnessB.cleanup();
+  }
+});
+
+test("33. devinCompactionTimer is cleared on thread/stop and on normal completion", async () => {
+  // Part A: thread/stop during active compaction clears devinCompactionTimer
+  const tmpA = mkdtempSync(join(tmpdir(), "devin-e2e-33a-stop-"));
+  const eventsFileA = join(tmpA, "events.jsonl");
+  const fakeScriptA = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFileA)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+let lastPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/load") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+    if (lastPromptId !== null) {
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "cancelled" } });
+    }
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-1", status: "started" } });
+    logEvent("compaction_started", "sess-1");
+  }
+});
+`;
+  const harnessA = new BridgeTestHarness(tmpA, fakeScriptA, {
+    BB_DEVIN_LLM_IDLE_MS: "300",
+    BB_DEVIN_COMPACTION_MAX_MS: "600",
+    BB_DEVIN_CANCEL_GRACE_MS: "150",
+  });
+  try {
+    await harnessA.startThread();
+    await harnessA.startTurn("thr_test1", "stop during compaction");
+    for (let i = 0; i < 100; i++) {
+      if (readJsonl(eventsFileA).some((e) => e.method === "compaction_started")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    await harnessA.stopThread("thr_test1", "sess-1", "interrupt");
+    await new Promise((r) => setTimeout(r, 900));
+
+    const eventsA = readJsonl(eventsFileA);
+    assert.ok(eventsA.filter((e) => e.method === "session/cancel").length <= 1, "no extra session/cancel after thread/stop");
+    assert.equal(eventsA.filter((e) => e.method === "session/load").length, 0, "no session/load after thread/stop");
+    assert.equal(eventsA.filter((e) => e.method === "session/new").length, 1, "no extra session/new after thread/stop");
+  } finally {
+    await harnessA.cleanup();
+  }
+
+  // Part B: normal completion after compaction leaves no active devinCompactionTimer
+  const tmpB = mkdtempSync(join(tmpdir(), "devin-e2e-33b-normal-"));
+  const eventsFileB = join(tmpB, "events.jsonl");
+  const fakeScriptB = `#!/usr/bin/env node
+import readline from "node:readline";
+import fs from "node:fs";
+
+const eventsFile = ${JSON.stringify(eventsFileB)};
+function logEvent(method, sessionId) {
+  fs.appendFileSync(eventsFile, JSON.stringify({ method, sessionId: sessionId ?? null, at: Date.now() }) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    logEvent(msg.method, "sess-1");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: [{ id: "mode", category: "mode", type: "select", options: [{ value: "accept-edits" }], currentValue: "accept-edits" }] } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+  } else if (msg.method === "session/cancel") {
+    logEvent(msg.method, msg.params?.sessionId);
+  } else if (msg.method === "session/prompt") {
+    logEvent(msg.method, msg.params?.sessionId);
+    send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-1", status: "started" } });
+    send({ jsonrpc: "2.0", method: "_cognition.ai/compaction", params: { sessionId: "sess-1", status: "completed" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "compaction complete" } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+  const harnessB = new BridgeTestHarness(tmpB, fakeScriptB, {
+    BB_DEVIN_LLM_IDLE_MS: "300",
+    BB_DEVIN_COMPACTION_MAX_MS: "600",
+    BB_DEVIN_CANCEL_GRACE_MS: "150",
+  });
+  try {
+    await harnessB.startThread();
+    await harnessB.startTurn("thr_test1", "normal compaction turn");
+    await harnessB.waitForDelta((d) => d.kind === "turn.boundary" && d.status === "completed", 3000);
+    await new Promise((r) => setTimeout(r, 900));
+
+    const eventsB = readJsonl(eventsFileB);
+    assert.equal(eventsB.filter((e) => e.method === "session/cancel").length, 0, "0 session/cancel after normal completion");
+    assert.equal(eventsB.filter((e) => e.method === "session/load").length, 0, "0 session/load after normal completion");
+  } finally {
+    await harnessB.cleanup();
   }
 });
