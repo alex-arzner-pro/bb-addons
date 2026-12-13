@@ -1796,3 +1796,31 @@ test("PLUG-523 (C1) manual owner role switch preserves handoff inheritance and l
   assert.deepEqual(h2.store.coordinatorLineage(TARGET), [TARGET, SOURCE]);
   assert.equal(h2.store.handoffRoleMark(TARGET)?.listChecked, true);
 });
+
+test("PLUG-534 (H2) architect role includes {handoff} recovery guidance in ru/en within ROLE_INSTRUCTIONS_MAX", () => {
+  const maxHandoff = "/" + "h".repeat(HANDOFF_PATH_MAX - 1);
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    const defText = roleInstructions("architect", { t });
+    assert.ok(defText.includes(DEFAULT_HANDOFF_PATH), `${lang}: default handoff path`);
+    assert.ok(defText.includes("$BB_THREAD_STORAGE"), `${lang}: thread storage mention`);
+    assert.ok(defText.includes("bb thread messages --self --limit 10"), `${lang}: bb thread messages hint`);
+    assert.ok(!defText.includes("{handoff}"), `${lang}: no literal {handoff} placeholder`);
+
+    const customText = roleInstructions("architect", { t, handoffPath: "/x/h.md" });
+    assert.ok(customText.includes("/x/h.md"), `${lang}: custom handoffPath substituted`);
+    assert.ok(!customText.includes("{handoff}"), `${lang}: no literal {handoff} with custom path`);
+
+    const autoMax = roleInstructions("architect", {
+      t,
+      approvalMode: "auto",
+      handoffPath: maxHandoff,
+    });
+    assert.ok(autoMax.includes(maxHandoff), `${lang}: max handoffPath substituted`);
+    assert.ok(!autoMax.includes("{handoff}"), `${lang}: no literal {handoff} with max path`);
+    assert.ok(
+      autoMax.length < ROLE_INSTRUCTIONS_MAX,
+      `${lang}: architect auto + 256-char handoffPath (${autoMax.length}) must be < ${ROLE_INSTRUCTIONS_MAX}`,
+    );
+  }
+});

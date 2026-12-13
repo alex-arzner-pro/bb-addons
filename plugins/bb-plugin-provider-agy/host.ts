@@ -1,7 +1,9 @@
 /**
  * The plugin's single `bb.host` artifact. It exports the provider bridge the
- * daemon's bridge bootstrap imports and drives in its own process. Nothing
- * else lives here — this plugin has no host RPC entry.
+ * daemon's bridge bootstrap imports and drives in its own process, plus the
+ * two static context-recovery prompt templates re-exported for test harnesses
+ * (`contextRecoveryHint`, `HANDOFF_FILES_HINT`) — this plugin has no host RPC
+ * entry.
  *
  * Transport switch: the ACP wrapper (generic `agy acp` bridge + proprietary
  * pool/recovery layer) is the default; `AGY_TRANSPORT=stream-json` pins the
@@ -12,3 +14,5 @@ import { experimental_providerBridge as streamJsonBridge } from "./src/provider-
 
 export const experimental_providerBridge =
   process.env.AGY_TRANSPORT === "stream-json" ? streamJsonBridge : acpBridge;
+
+export { contextRecoveryHint, HANDOFF_FILES_HINT } from "./src/recovery.js";

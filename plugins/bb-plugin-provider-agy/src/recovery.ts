@@ -4,8 +4,10 @@
  * Google's own 5xx), the quota countdown parser, the rotation handoff and
  * compaction-fallback prompt builders, the artifact-write refusal handling,
  * and the cliproxy relay resolution. These functions are transport-agnostic —
- * the stream-json bridge keeps its own copies because it stays a self-
- * contained rollback path behind AGY_TRANSPORT=stream-json.
+ * the stream-json bridge stays a self-contained rollback path behind
+ * AGY_TRANSPORT=stream-json, except it imports the shared static prompt
+ * hint templates (`contextRecoveryHint`, `HANDOFF_FILES_HINT`) from here so
+ * recovery guidance cannot drift between transports.
  */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -269,6 +271,30 @@ export const HANDOFF_STREAMED_TEXT_CAP = 4_000;
 export const HANDOFF_TAG = "[quota-rotation-handoff]";
 
 /**
+ * Shared static pointer to the thread's handoff file and thread storage
+ * directory (provider-agy-recovery §2.1).
+ */
+export const HANDOFF_FILES_HINT =
+  "$BB_THREAD_STORAGE/HANDOFF.md and the other files in $BB_THREAD_STORAGE (when that variable is set)";
+
+/**
+ * Static one-line recovery hint inserted into `[quota-rotation-handoff]`
+ * before `NEXT STEP` (provider-agy-recovery §2.1). Only `threadId` is
+ * interpolated; empty/blank/null falls back to the literal `$BB_THREAD_ID`.
+ */
+export function contextRecoveryHint(threadId?: string | null): string {
+  const trimmed = typeof threadId === "string" ? threadId.trim() : "";
+  const id = trimmed.length > 0 ? trimmed : "$BB_THREAD_ID";
+  return (
+    `CONTEXT RECOVERY: if GOAL is short or WHAT WAS ALREADY DONE does not make ` +
+    `the full context clear, first read ${HANDOFF_FILES_HINT}, ` +
+    `the root AGENTS.md of the working folder (if any) and the thread's latest ` +
+    `messages — \`timeout 60 bb thread messages ${id} --limit 15\` (if \`bb\` is ` +
+    `not on PATH use "$BB_CLI") — as reference only, without redoing completed steps.`
+  );
+}
+
+/**
  * `git diff HEAD --stat` for the handoff, or null when git cannot say (not
  * a repo, no binary, no commits yet, timeout). HEAD (not bare `diff`) so
  * staged changes are included. Stat names only, never content — and capped.
@@ -298,6 +324,7 @@ export function buildQuotaHandoffPrompt(args: {
   recentAssistantText: string;
   cwd: string;
   queuedFollowers: number;
+  threadId?: string | null;
 }): string {
   // A cascaded rotation re-runs a turn whose prompt is already a handoff:
   // strip the previous marker prefix so tags never nest.
@@ -328,6 +355,7 @@ export function buildQuotaHandoffPrompt(args: {
     `GOAL (the interrupted turn's original prompt):\n${goal}\n` +
     `WHAT WAS ALREADY DONE (partial assistant output streamed before the quota hit):\n${streamed}\n` +
     `WORKING-TREE STATE (git diff --stat in ${args.cwd}):\n${tree}\n` +
+    `${contextRecoveryHint(args.threadId)}\n` +
     `NEXT STEP: continue from the state above without redoing completed work.${followers}`
   );
 }
@@ -381,7 +409,7 @@ export function compactSeedPrompt(summary: string, threadId: string): string {
     `not be compacted, so the bridge replaced it. Below is your own summary of ` +
     `everything so far — treat it as your memory and continue from it. Do not ` +
     `call tools in this turn: reply only with "OK". Later, before acting, re-read ` +
-    `the instruction files it names; if you then need a detail the summary leaves ` +
+    `the instruction files it names and ${HANDOFF_FILES_HINT}; if you then need a detail the summary leaves ` +
     `out, look it up in this thread's history — ${threadHistoryHint(threadId)} — as ` +
     `reference only, never as a list of things to redo.\n\n` +
     `${summary.slice(0, COMPACT_SUMMARY_CAP)}`
@@ -409,7 +437,7 @@ export function compactMemoPrompt(args: {
     `${COMPACT_HANDOFF_TAG} This is a fresh conversation: the previous one could ` +
     `not be compacted and the agent could not summarize it either, so the bridge ` +
     `replaced it with NO history. Restore your context NOW, in this turn, before ` +
-    `anything else: read this thread's history — ${threadHistoryHint(args.threadId)} — ` +
+    `anything else: read ${HANDOFF_FILES_HINT}, then this thread's history — ${threadHistoryHint(args.threadId)} — ` +
     `until you know the goal, your standing instructions, what is done and what is ` +
     `next; then re-read the instruction and briefing files it names. This turn is ` +
     `READ-ONLY: only \`bb thread messages\` and reading files — no git, ssh, ` +

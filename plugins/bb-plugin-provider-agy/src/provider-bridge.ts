@@ -96,6 +96,7 @@ import {
   resolveInstall,
   type InstallResolution,
 } from "./installs.js";
+import { contextRecoveryHint, HANDOFF_FILES_HINT } from "./recovery.js";
 
 // ---------------------------------------------------------------------------
 // Wire plumbing. One stdout writer, protocol traffic only — a stray log line
@@ -879,7 +880,7 @@ function compactSeedPrompt(summary: string, session: Session): string {
     `not be compacted, so the bridge replaced it. Below is your own summary of ` +
     `everything so far — treat it as your memory and continue from it. Do not ` +
     `call tools in this turn: reply only with "OK". Later, before acting, re-read ` +
-    `the instruction files it names; if you then need a detail the summary leaves ` +
+    `the instruction files it names and ${HANDOFF_FILES_HINT}; if you then need a detail the summary leaves ` +
     `out, look it up in this thread's history — ${threadHistoryHint(session)} — as ` +
     `reference only, never as a list of things to redo.\n\n` +
     `${summary.slice(0, COMPACT_SUMMARY_CAP)}`
@@ -903,7 +904,7 @@ function compactMemoPrompt(session: Session): string {
     `${COMPACT_HANDOFF_TAG} This is a fresh conversation: the previous one could ` +
     `not be compacted and the agent could not summarize it either, so the bridge ` +
     `replaced it with NO history. Restore your context NOW, in this turn, before ` +
-    `anything else: read this thread's history — ${threadHistoryHint(session)} — ` +
+    `anything else: read ${HANDOFF_FILES_HINT}, then this thread's history — ${threadHistoryHint(session)} — ` +
     `until you know the goal, your standing instructions, what is done and what is ` +
     `next; then re-read the instruction and briefing files it names. This turn is ` +
     `READ-ONLY: only \`bb thread messages\` and reading files — no git, ssh, ` +
@@ -1160,6 +1161,7 @@ function buildQuotaHandoffPrompt(session: Session, failedTurn: Turn): string {
     `GOAL (the interrupted turn's original prompt):\n${goal}\n` +
     `WHAT WAS ALREADY DONE (partial assistant output streamed before the quota hit):\n${streamed}\n` +
     `WORKING-TREE STATE (git diff --stat in ${session.cwd}):\n${tree}\n` +
+    `${contextRecoveryHint(session.threadId)}\n` +
     `NEXT STEP: continue from the state above without redoing completed work.${followers}`
   );
 }

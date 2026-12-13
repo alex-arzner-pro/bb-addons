@@ -4722,6 +4722,7 @@ function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
     recentAssistantText: session.recentAssistantText,
     cwd: session.cwd,
     queuedFollowers: session.queue.length,
+    threadId: session.threadId,
   });
   session.queue.unshift({
     kind: "internal",
@@ -7272,6 +7273,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
                 recentAssistantText: session.recentAssistantText,
                 cwd: session.cwd,
                 queuedFollowers: session.queue.length,
+                threadId: session.threadId,
               });
               held.params.input = [{ type: "text", text }];
             }
@@ -7388,6 +7390,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
       recentAssistantText: session.recentAssistantText,
       cwd: session.cwd,
       queuedFollowers: session.queue.length,
+      threadId: session.threadId,
     });
     params.input = [{ type: "text", text }];
   }

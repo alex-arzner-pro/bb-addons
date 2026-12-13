@@ -94,7 +94,11 @@ process.stdout.write = (chunk) => {
   return true;
 };
 
-const { experimental_providerBridge: bridge } = await import(new URL("./dist/host.js", import.meta.url).href);
+const {
+  experimental_providerBridge: bridge,
+  contextRecoveryHint,
+  HANDOFF_FILES_HINT,
+} = await import(new URL("./dist/host.js", import.meta.url).href);
 bridge.start?.({ pluginId: "provider-agy", dataDir: root, tempDir: root });
 const send = (m) => bridge.handleLine(JSON.stringify(m));
 const options = { model: "fake-model", permissionMode: "full", permissionScope: "full", approvalReviewer: null, permissionEscalation: null };
@@ -173,6 +177,26 @@ check("rotation/one-open-two-boundaries", opens("t1").length === 2 && boundaries
 check("rotation/no-session-reset-inside-open-turn", resetsInOpenTurn("t1") === 0, `leaked=${resetsInOpenTurn("t1")}`);
 check("rotation/session-replaced", replaced("t1").some((m) => m.params.contextLost === true), "");
 check("rotation/handoff-prompt", handoffPrompt.includes("[quota-rotation-handoff]") && handoffPrompt.includes("continue the work"), handoffPrompt.slice(0, 90));
+check("PLUG-534 (H1) dist-host/exports",
+  typeof contextRecoveryHint === "function" &&
+  typeof HANDOFF_FILES_HINT === "string" &&
+  HANDOFF_FILES_HINT.includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+  HANDOFF_FILES_HINT.length <= 600 &&
+  contextRecoveryHint(null).includes("bb thread messages $BB_THREAD_ID --limit 15") &&
+  contextRecoveryHint("  ").includes("bb thread messages $BB_THREAD_ID --limit 15") &&
+  contextRecoveryHint("thr_x").includes("bb thread messages thr_x --limit 15") &&
+  contextRecoveryHint(null).length <= 600 &&
+  contextRecoveryHint("thr_x").length <= 600,
+  `len=${contextRecoveryHint?.("thr_x")?.length}/${HANDOFF_FILES_HINT?.length}`);
+check("PLUG-534 (H1) acp/rotation-context-recovery",
+  handoffPrompt.includes("CONTEXT RECOVERY") &&
+  handoffPrompt.includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+  handoffPrompt.includes("$BB_THREAD_STORAGE") &&
+  handoffPrompt.includes("bb thread messages t1 --limit 15") &&
+  handoffPrompt.indexOf("WORKING-TREE STATE") !== -1 &&
+  handoffPrompt.indexOf("WORKING-TREE STATE") < handoffPrompt.indexOf("CONTEXT RECOVERY") &&
+  handoffPrompt.indexOf("CONTEXT RECOVERY") < handoffPrompt.indexOf("NEXT STEP"),
+  handoffPrompt.slice(Math.max(0, handoffPrompt.indexOf("WORKING-TREE STATE")), handoffPrompt.indexOf("NEXT STEP") + 20));
 check("rotation/cooldown-recorded", (ledger().accounts.a1?.cooldownUntilMs ?? 0) > Date.now(), "");
 check("rotation/new-conv-a2", loads("a2").length === 0 && prompts("a2").length >= 1, `a2 loads=${loads("a2").length}`);
 
@@ -212,7 +236,14 @@ check("resume/sibling-start", news("a4").length >= 1 && loads("a1").length === 0
 check("resume/replaced-announced", replaced("t2").some((m) => m.params.contextLost === true), "");
 turn(11, "t2", "first prompt after resume");
 await waitFor(() => boundaries("t2").length === 1, 20000, "t2 first turn");
-check("resume/handoff-first-turn", ptxt0(prompts("a4")[0]).includes("[quota-rotation-handoff]"), "");
+const resumeHandoffPrompt = ptxt0(prompts("a4")[0]);
+check("resume/handoff-first-turn", resumeHandoffPrompt.includes("[quota-rotation-handoff]"), "");
+check("PLUG-534 (H1) acp/resume-handoff-context-recovery",
+  resumeHandoffPrompt.includes("CONTEXT RECOVERY") &&
+  resumeHandoffPrompt.includes("bb thread messages t2 --limit 15") &&
+  resumeHandoffPrompt.indexOf("WORKING-TREE STATE") < resumeHandoffPrompt.indexOf("CONTEXT RECOVERY") &&
+  resumeHandoffPrompt.indexOf("CONTEXT RECOVERY") < resumeHandoffPrompt.indexOf("NEXT STEP"),
+  resumeHandoffPrompt.slice(Math.max(0, resumeHandoffPrompt.indexOf("WORKING-TREE STATE")), resumeHandoffPrompt.indexOf("NEXT STEP") + 20));
 
 // --- scenario 6: compact fallback 2 stages ---------------------------------
 setControl({ compactMode: "fail" });
@@ -223,6 +254,13 @@ await waitFor(() => prompts("a4").filter((p) => ptxt(p).includes("[compaction-ha
 await waitFor(() => boundaries("t2").length >= 3, 30000, "compact boundaries");
 const seedText = ptxt(prompts("a4").filter((p) => ptxt(p).includes("[compaction-handoff]"))[0]);
 check("compact/summary-then-seed", seedText?.includes("answer to"), seedText?.slice(0, 80));
+check("PLUG-534 (H1) acp/compact-seed-handoff-files",
+  seedText?.includes("[compaction-handoff]") &&
+  seedText.includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+  seedText.includes("$BB_THREAD_STORAGE") &&
+  seedText.includes(HANDOFF_FILES_HINT) &&
+  seedText.includes("timeout 60 bb thread messages t2 --limit 30"),
+  seedText?.slice(0, 420));
 check("compact/fresh-conversation", news("a4").length >= 2, `a4new=${news("a4").length}`);
 setControl({ compactMode: "ok" });
 
@@ -832,6 +870,63 @@ resetAcpPool();
   check("preserve-wait/stop-settles-interrupted",
     boundaries("tpwStop")[1]?.status === "interrupted" && replaced("tpwStop").length === 0,
     `status=${boundaries("tpwStop")[1]?.status}`);
+  resetAcpPool();
+
+  // PLUG-534 (H1): ACP compact memo (summary fails with quota -> sibling memo) + cascaded rotation single HANDOFF_TAG
+  setControl({ compactMode: "fail", summaryMode: "quota", modeByLabel: {}, quotaMsg: "Quota exhausted; retry later. Resets in 48h0m0s." });
+  const a2MemoOffset = prompts("a2").length;
+  threadReqIds.t534memo = 1070;
+  start(1070, "t534memo");
+  await waitFor(() => replies(1070).length === 1, 20000, "t534memo start");
+  turn(1071, "t534memo", "seed before compact memo");
+  await waitFor(() => boundaries("t534memo").length === 1, 20000, "t534memo turn 1");
+  compactTurn(1072, "t534memo");
+  await waitFor(
+    () => prompts("a2").slice(a2MemoOffset).some((p) => ptxt0(p).includes("[compaction-handoff]") && ptxt0(p).includes("could not summarize")),
+    30000,
+    "t534memo compaction memo",
+  );
+  await waitFor(() => boundaries("t534memo").length >= 3, 30000, "t534memo compact boundary");
+  const acpMemoText = ptxt0(prompts("a2").slice(a2MemoOffset).find((p) => ptxt0(p).includes("[compaction-handoff]")));
+  check("PLUG-534 (H1) acp/compact-memo-handoff-files",
+    acpMemoText.includes("[compaction-handoff]") &&
+    acpMemoText.includes("could not summarize") &&
+    acpMemoText.includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+    acpMemoText.includes("$BB_THREAD_STORAGE") &&
+    acpMemoText.includes(HANDOFF_FILES_HINT) &&
+    acpMemoText.includes("timeout 60 bb thread messages t534memo --limit 30") &&
+    acpMemoText.includes("READ-ONLY"),
+    acpMemoText.slice(0, 450));
+  setControl({ compactMode: "ok", summaryMode: "ok" });
+
+  // Cascaded rotation on ACP: a1 quota -> a2 quota -> a3 succeeds with single HANDOFF_TAG
+  resetAcpPool();
+  clearOnceSentinel("a1", "q");
+  clearOnceSentinel("a2", "q");
+  const a3CascOffset = prompts("a3").length;
+  setControl({
+    modeByLabel: { a1: "quota-once", a2: "quota-once" },
+    quotaMsg: "Quota exhausted; retry later. Resets in 48h0m0s.",
+  });
+  threadReqIds.t534casc = 1080;
+  start(1080, "t534casc");
+  await waitFor(() => replies(1080).length === 1, 20000, "t534casc start");
+  turn(1081, "t534casc", "cascaded rotation goal");
+  await waitFor(
+    () => boundaries("t534casc").length >= 1 && boundaries("t534casc").at(-1).status === "completed",
+    30000,
+    "t534casc completes on a3",
+  );
+  setControl({ modeByLabel: {} });
+  const acpCascadePrompt = ptxt0(prompts("a3").slice(a3CascOffset).find((p) => ptxt0(p).includes("[quota-rotation-handoff]")));
+  check("PLUG-534 (H1) acp/cascaded-rotation-single-tag",
+    acpCascadePrompt.includes("[quota-rotation-handoff]") &&
+    acpCascadePrompt.split("[quota-rotation-handoff]").length === 2 &&
+    acpCascadePrompt.includes("CONTEXT RECOVERY") &&
+    acpCascadePrompt.includes("bb thread messages t534casc --limit 15") &&
+    acpCascadePrompt.indexOf("WORKING-TREE STATE") < acpCascadePrompt.indexOf("CONTEXT RECOVERY") &&
+    acpCascadePrompt.indexOf("CONTEXT RECOVERY") < acpCascadePrompt.indexOf("NEXT STEP"),
+    acpCascadePrompt.slice(0, 260));
   resetAcpPool();
 }
 

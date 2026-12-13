@@ -129,9 +129,11 @@ process.stdout.write = (chunk) => {
   return true;
 };
 
-const { experimental_providerBridge: bridge } = await import(
-  new URL("./dist/host.js", import.meta.url).href
-);
+const {
+  experimental_providerBridge: bridge,
+  contextRecoveryHint,
+  HANDOFF_FILES_HINT,
+} = await import(new URL("./dist/host.js", import.meta.url).href);
 bridge.start?.({ pluginId: "provider-agy", dataDir: root, tempDir: root });
 let activeBridge = bridge;
 const send = (m) => activeBridge.handleLine(JSON.stringify(m));
@@ -481,6 +483,21 @@ process.env.AGY_FAKE_ERROR_MODE = "ineligible";
   check("compact-fallback/summary-seed-points-to-thread-history",
     ok.prompts[2]?.includes("timeout 60 bb thread messages t-cf-ok --limit 30") && ok.prompts[2].includes("Do not call tools in this turn") &&
     !ok.prompts[2].includes("Restore your context NOW"), (ok.prompts[2] ?? "").slice(0, 400));
+  check("PLUG-534 (H1) stream-json/compact-seed-handoff-files",
+    ok.prompts[2]?.startsWith("[compaction-handoff]") &&
+    ok.prompts[2].includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+    ok.prompts[2].includes("$BB_THREAD_STORAGE") &&
+    ok.prompts[2].includes(HANDOFF_FILES_HINT) &&
+    ok.prompts[2].includes("timeout 60 bb thread messages t-cf-ok --limit 30"),
+    (ok.prompts[2] ?? "").slice(0, 450));
+  check("PLUG-534 (H1) stream-json/compact-memo-handoff-files",
+    failed.prompts[2]?.startsWith("[compaction-handoff]") &&
+    failed.prompts[2].includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+    failed.prompts[2].includes("$BB_THREAD_STORAGE") &&
+    failed.prompts[2].includes(HANDOFF_FILES_HINT) &&
+    failed.prompts[2].includes("timeout 60 bb thread messages t-cf-fail --limit 30") &&
+    failed.prompts[2].includes("READ-ONLY"),
+    (failed.prompts[2] ?? "").slice(0, 450));
   stop("t-cf-fail");
 
   const empty = await runFallback("t-cf-empty", "empty");
@@ -762,13 +779,22 @@ process.env.AGY_FAKE_MODE_BY_LABEL = JSON.stringify({ a1: "pool-bare-once", a2: 
 delete process.env.AGY_AUTO_RETRY_MAX_WAIT_MS; // quota leg needs its normal rotation cap
 process.env.AGY_FAKE_ONCE_FILE = join(root, ".review-cascade-quota");
 spawnOffset = spawns().length;
+const cascadePromptOffset = userPrompts().length;
 const cascadeLogOffset = bridgeLog().length;
 await startThread("t-review-cascade");
 await turn("t-review-cascade", "quota then eligibility", 3);
+const cascadePrompts = userPrompts().slice(cascadePromptOffset);
+const cascadeFinalPrompt = cascadePrompts.at(-1) ?? "";
 const cascadeLedger = readLedger();
 check("cascade/quota-then-ineligible-then-success",
   statuses("t-review-cascade") === "failed,failed,completed" &&
   spawns().slice(spawnOffset).map((s) => homeLabel(s.__env.HOME)).join(",") === "a1,a2,a3");
+check("PLUG-534 (H1) stream-json/cascaded-rotation-single-tag",
+  cascadeFinalPrompt.startsWith(HANDOFF_TAG) &&
+  cascadeFinalPrompt.split(HANDOFF_TAG).length === 2 &&
+  cascadeFinalPrompt.includes("CONTEXT RECOVERY") &&
+  cascadeFinalPrompt.includes("bb thread messages t-review-cascade --limit 15"),
+  cascadeFinalPrompt.slice(0, 260));
 check("cascade/second-account-validation-not-quota",
   cascadeLedger.accounts.a2.parkedReason === "validation-required" &&
   cascadeLedger.accounts.a2.lastError.includes(VERIFY_URL) && !cascadeLedger.accounts.a2.lastError.includes("429") &&
@@ -2498,6 +2524,37 @@ const checks = [
       handoffA.includes("file.txt") &&
       handoffA.length < 8000,
     `${handoffA.length} chars: ${handoffA.slice(0, 80)}…`,
+  ],
+  [
+    "PLUG-534 (H1) dist-host/contextRecoveryHint-and-HANDOFF_FILES_HINT",
+    typeof contextRecoveryHint === "function" &&
+      typeof HANDOFF_FILES_HINT === "string" &&
+      HANDOFF_FILES_HINT.includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+      HANDOFF_FILES_HINT.includes("$BB_THREAD_STORAGE") &&
+      HANDOFF_FILES_HINT.length <= 600 &&
+      contextRecoveryHint(null).includes("bb thread messages $BB_THREAD_ID --limit 15") &&
+      contextRecoveryHint("  ").includes("bb thread messages $BB_THREAD_ID --limit 15") &&
+      contextRecoveryHint("thr_x").includes("bb thread messages thr_x --limit 15") &&
+      contextRecoveryHint("  thr_x  ").includes("bb thread messages thr_x --limit 15") &&
+      contextRecoveryHint(null).length <= 600 &&
+      contextRecoveryHint("  ").length <= 600 &&
+      contextRecoveryHint("thr_x").length <= 600,
+    `nullLen=${contextRecoveryHint?.(null)?.length} filesLen=${HANDOFF_FILES_HINT?.length}`,
+  ],
+  [
+    "PLUG-534 (H1) stream-json/rotation-context-recovery",
+    handoffA.includes(HANDOFF_TAG) &&
+      handoffA.includes("CONTEXT RECOVERY") &&
+      handoffA.includes("$BB_THREAD_STORAGE/HANDOFF.md") &&
+      handoffA.includes("$BB_THREAD_STORAGE") &&
+      handoffA.includes("bb thread messages t-bare --limit 15") &&
+      handoffA.indexOf("WORKING-TREE STATE") !== -1 &&
+      handoffA.indexOf("WORKING-TREE STATE") < handoffA.indexOf("CONTEXT RECOVERY") &&
+      handoffA.indexOf("CONTEXT RECOVERY") < handoffA.indexOf("NEXT STEP") &&
+      handoffC.includes("bb thread messages t-rebuild --limit 15") &&
+      handoffC.indexOf("WORKING-TREE STATE") < handoffC.indexOf("CONTEXT RECOVERY") &&
+      handoffC.indexOf("CONTEXT RECOVERY") < handoffC.indexOf("NEXT STEP"),
+    `${handoffA.slice(Math.max(0, handoffA.indexOf("WORKING-TREE STATE")), handoffA.indexOf("NEXT STEP") + 20)}`,
   ],
   [
     "bare/replaced-context-lost",

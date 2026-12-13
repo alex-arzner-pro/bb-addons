@@ -8333,3 +8333,38 @@ test("§5.4: decisionInFlight — a reconcile pass running concurrently with a l
     .map((s) => JSON.stringify(s.input));
   assert.equal(new Set(texts).size, texts.length);
 });
+
+test("PLUG-534 (H2) §16.5 compaction reminder includes recovery hint in ru and en once per compaction", async () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    const h = makeHarness({ t, handoffPath: "/x/h.md" });
+    h.insertActive({ threadId: "thr_e1" });
+    h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_coord", [ev(9, "thread/compacted", T0)]);
+    await h.wd.reconcile(); // seeds cursor
+    h.eventLog.set("thr_coord", [
+      ev(9, "thread/compacted", T0),
+      ev(10, "thread/compacted", T0 + 60_000),
+    ]);
+    await h.wd.reconcile();
+    const matchRe = lang === "ru" ? /сжат/ : /compacted/;
+    const msgs = h.sends.filter(
+      (x) => x.threadId === "thr_coord" && matchRe.test(JSON.stringify(x.input)),
+    );
+    assert.equal(msgs.length, 1, `${lang}: one reminder per compaction`);
+    const body = JSON.stringify(msgs[0]!.input);
+    assert.ok(body.includes("/x/h.md"), `${lang}: includes configured handoff path`);
+    assert.ok(body.includes("$BB_THREAD_STORAGE"), `${lang}: includes $BB_THREAD_STORAGE`);
+    assert.ok(
+      body.includes("bb thread messages --self --limit 10"),
+      `${lang}: includes bb thread messages --self --limit 10`,
+    );
+    await h.wd.reconcile(); // dedup: still 1
+    assert.equal(
+      h.sends.filter((x) => x.threadId === "thr_coord" && matchRe.test(JSON.stringify(x.input))).length,
+      1,
+      `${lang}: no duplicate reminder on second pass`,
+    );
+  }
+});

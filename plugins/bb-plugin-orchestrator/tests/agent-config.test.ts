@@ -441,3 +441,15 @@ test("§17.1 r26 (PLUG-215 Б1): a none row on a non-plugin thread stands", () =
   assert.deepEqual(config.tools, []);
   assert.deepEqual(writes, []);
 });
+
+test("PLUG-534 (H3) buildAgentConfiguration is pure and deterministic across repeated calls", () => {
+  const input = ctx({});
+  const architectDeps = {
+    ...deps,
+    probes: { ...noProbes, roleByThreadId: () => "architect" },
+  };
+  const first = buildAgentConfiguration(input, architectDeps);
+  const second = buildAgentConfiguration(input, architectDeps);
+  assert.deepEqual(first, second);
+  assert.equal(first.instructions, second.instructions);
+});
