@@ -8057,6 +8057,15 @@ async function runPostPublishGuarded(
 }
 
 /**
+ * §22.3 шаг (2.5) (r34.51, PLUG-525, ADR-0077): предикат отслеживаемого
+ * артефакта сборки (каталог `dist/` на любой глубине или файл `build-info.json`).
+ */
+export function isBuildArtifactPath(filePath: string): boolean {
+  const parts = filePath.split("/");
+  return parts.includes("dist") || parts.at(-1) === "build-info.json";
+}
+
+/**
  * §6 r11 (PLUG-245): послевыкладочные шаги — обновление настроенной
  * копии (опционально), произвольные команды через общий запускатель
  * (журнал command_runs, событие ORCH_EVENT), перезагрузка плагинов по
@@ -8481,18 +8490,29 @@ export async function runPostPublish(
                   target: row.target_branch,
                 });
               } else {
-                // (2.5) §24.1 п.5: для живой копии — точечный сброс
-                // отслеживаемых артефактов сборки (`**/dist/**`,
-                // `**/build-info.json`): локальная сборка меняет их до
-                // ff, остальные отслеживаемые правки остаются грязью.
+                // Входящий дифф вычисляется один раз сразу после проверки (2),
+                // до шага (2.5), и служит и сбросу артефактов, и проверке
+                // `untrackedOverlap` (§22.3 шаг (2.5) п.2, r34.51).
+                const incomingRes = await deps.cmd
+                  .run(
+                    "git",
+                    ["-C", co, "diff", "--name-only", `HEAD..${origin}`],
+                    {
+                      timeoutMs: 120_000,
+                      ...(liveEnv ? { env: liveEnv } : {}),
+                    },
+                  )
+                  .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+                const incomingOk = incomingRes.exitCode === 0;
+                const incoming = new Set(
+                  incomingOk
+                    ? incomingRes.stdout.trim().split("\n").filter(Boolean)
+                    : [],
+                );
+                // (2.5) §22.3 шаг (2.5) (r34.51, PLUG-525, ADR-0077) и
+                // §24.1 п.5/п.7.5: точечный сброс отслеживаемых артефактов
+                // сборки (`**/dist/**`, `**/build-info.json`) до проверки (3).
                 if (isLive) {
-                  const isArtifact = (path: string): boolean => {
-                    const parts = path.split("/");
-                    return (
-                      parts.includes("dist") ||
-                      parts.at(-1) === "build-info.json"
-                    );
-                  };
                   const modified = (
                     await gitOut(["diff", "--name-only", "HEAD"]).catch(
                       () => "",
@@ -8500,7 +8520,7 @@ export async function runPostPublish(
                   )
                     .split("\n")
                     .filter(Boolean);
-                  const artifacts = modified.filter(isArtifact);
+                  const artifacts = modified.filter(isBuildArtifactPath);
                   if (artifacts.length) {
                     deps.log?.info?.(
                       `orchestrator: postPublish ${row.task_key}: сброс артефактов сборки (${artifacts.length}): ${artifacts.join(", ")}`,
@@ -8520,28 +8540,65 @@ export async function runPostPublish(
                       { timeoutMs: 60_000, ...(liveEnv ? { env: liveEnv } : {}) },
                     );
                   }
+                } else if (incomingOk && incoming.size > 0) {
+                  const modified = (
+                    await gitOut(["diff", "--name-only", "HEAD"]).catch(
+                      () => "",
+                    )
+                  )
+                    .split("\n")
+                    .filter(Boolean);
+                  const overlappingArtifacts = modified.filter(
+                    (p) => isBuildArtifactPath(p) && incoming.has(p),
+                  );
+                  if (overlappingArtifacts.length) {
+                    deps.log?.info?.(
+                      `orchestrator: postPublish ${row.task_key}: сброс артефактов сборки (${overlappingArtifacts.length}): ${overlappingArtifacts.join(", ")}`,
+                    );
+                    await deps.cmd.run(
+                      "git",
+                      [
+                        "-C",
+                        co,
+                        "restore",
+                        "--source=HEAD",
+                        "--staged",
+                        "--worktree",
+                        "--",
+                        ...overlappingArtifacts,
+                      ],
+                      { timeoutMs: 60_000 },
+                    );
+                  }
                 }
                 // (3) грязная: правки в отслеживаемых файлах или
                 // неотслеживаемые файлы, пересекающиеся с входящим диффом
                 // `HEAD..origin/<цель>` (прочие untracked не мешают).
-                const trackedDirty = (
-                  await gitOut(["status", "--porcelain", "-uno"]).catch(
-                    () => "",
-                  )
-                )
-                  .split("\n")
-                  .filter(Boolean).length;
-                const incoming = new Set(
-                  (
-                    await gitOut([
-                      "diff",
-                      "--name-only",
-                      `HEAD..${origin}`,
-                    ]).catch(() => "")
-                  )
-                    .split("\n")
-                    .filter(Boolean),
-                );
+                // Разбираем сырой stdout без `.trim()` по всему выводу,
+                // чтобы не съесть ведущий пробел статуса первой строки ` M <path>`.
+                const trackedStatusRes = await deps.cmd
+                  .run("git", ["-C", co, "status", "--porcelain", "-uno"], {
+                    timeoutMs: 120_000,
+                    ...(liveEnv ? { env: liveEnv } : {}),
+                  })
+                  .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+                const trackedLines = trackedStatusRes.stdout
+                  .replace(/[\r\n]+$/, "")
+                  .split(/\r?\n/)
+                  .filter(Boolean);
+                const trackedDirty = isLive
+                  ? trackedLines.length
+                  : trackedLines.filter((line) => {
+                      if (!incomingOk) return true;
+                      if (!line.startsWith(" M ")) return true;
+                      const rawPath = line.slice(3);
+                      if (rawPath.startsWith('"') || rawPath.endsWith('"')) {
+                        return true;
+                      }
+                      if (!isBuildArtifactPath(rawPath)) return true;
+                      if (incoming.has(rawPath)) return true;
+                      return false;
+                    }).length;
                 const untrackedOverlap = (
                   await gitOut(["status", "--porcelain"]).catch(() => "")
                 )

@@ -39,6 +39,7 @@ import {
   runRelease,
   pumpReleases,
   runPostPublish,
+  isBuildArtifactPath,
   releaseAllPostPublishLocks,
   POSTPUBLISH_MAX_MS,
   writePushToken,
@@ -8271,6 +8272,267 @@ test("§22.3: ff упал после проверок — «не удалось�
   assert.ok(!/merge exploded/.test(line));
   assert.ok(warned.some((m) => /merge exploded/.test(m)));
   assert.ok(noReload(calls));
+});
+
+// ── PLUG-525 (§22.3 шаг (2.5), r34.51): артефакты сборки в обычной копии ─
+
+function makePlug525Repo(): { repo: string; remote: string; seed: string } {
+  const base = makeTempDir("rel-plug525-");
+  const remote = join(base, "remote.git");
+  const seed = join(base, "seed");
+  const repo = join(base, "wt");
+  execFileSync("git", ["init", "--bare", remote]);
+  execFileSync("git", ["init", seed]);
+  gitR(seed, ["config", "user.name", "Agent"]);
+  gitR(seed, ["config", "user.email", "agent@x.io"]);
+  gitR(seed, ["checkout", "-b", "main"]);
+  mkdirSync(join(seed, "plugins", "plug-a", "src"), { recursive: true });
+  mkdirSync(join(seed, "plugins", "plug-a", "dist"), { recursive: true });
+  mkdirSync(join(seed, "plugins", "plug-b", "src"), { recursive: true });
+  mkdirSync(join(seed, "plugins", "plug-b", "dist"), { recursive: true });
+  writeFileSync(
+    join(seed, "plugins", "plug-a", "plugin.json"),
+    JSON.stringify({ id: "plug-a", app: "./dist/app.js" }) + "\n",
+  );
+  writeFileSync(join(seed, "plugins", "plug-a", "src", "app.tsx"), "export const a = 1;\n");
+  writeFileSync(join(seed, "plugins", "plug-a", "dist", "app.js"), "/* plug-a v1 */\n");
+  writeFileSync(
+    join(seed, "plugins", "plug-a", "dist", "app.meta.json"),
+    '{"builtWith":{"bbVersion":"1.0.0"}}\n',
+  );
+  writeFileSync(
+    join(seed, "plugins", "plug-b", "plugin.json"),
+    JSON.stringify({ id: "plug-b" }) + "\n",
+  );
+  writeFileSync(join(seed, "plugins", "plug-b", "src", "index.ts"), "export const b = 1;\n");
+  writeFileSync(join(seed, "plugins", "plug-b", "dist", "server.js"), "/* plug-b v1 */\n");
+  writeFileSync(
+    join(seed, "plugins", "plug-b", "dist", "app.meta.json"),
+    '{"builtWith":{"bbVersion":"1.0.0"}}\n',
+  );
+  writeFileSync(
+    join(seed, "plugins", "plug-b", "dist", "build-info.json"),
+    '{"sha":"v1"}\n',
+  );
+  gitR(seed, ["add", "."]);
+  gitR(seed, ["commit", "-m", "chore: base plugins"]);
+  gitR(seed, ["remote", "add", "origin", remote]);
+  gitR(seed, ["push", "origin", "main"]);
+  execFileSync("git", ["clone", "-q", "-b", "main", remote, repo]);
+  gitR(repo, ["config", "user.name", "Agent"]);
+  gitR(repo, ["config", "user.email", "agent@x.io"]);
+  gitR(repo, ["checkout", "-b", "feat-x"]);
+  return { repo, remote, seed };
+}
+
+test("PLUG-525: isBuildArtifactPath распознаёт dist/ и build-info.json, не трогает исходники", () => {
+  assert.equal(isBuildArtifactPath("plugins/plug-a/dist/app.js"), true);
+  assert.equal(isBuildArtifactPath("plugins/plug-a/dist/app.meta.json"), true);
+  assert.equal(isBuildArtifactPath("plugins/plug-b/dist/build-info.json"), true);
+  assert.equal(isBuildArtifactPath("plugins/plug-b/build-info.json"), true);
+  assert.equal(isBuildArtifactPath("dist/index.js"), true);
+  assert.equal(isBuildArtifactPath("build-info.json"), true);
+  assert.equal(isBuildArtifactPath("plugins/plug-a/src/app.tsx"), false);
+  assert.equal(isBuildArtifactPath("plugins/plug-a/src/distribution.ts"), false);
+  assert.equal(isBuildArtifactPath("plugins/plug-a/dist-backup/app.js"), false);
+  assert.equal(isBuildArtifactPath("plugins/plug-a/my-build-info.json"), false);
+  assert.equal(isBuildArtifactPath(""), false);
+});
+
+test("PLUG-525 (M1): непересекающиеся артефакты соседнего плагина в обычной копии — ff проходит, локальный app.js сохранён", async () => {
+  const { repo, seed } = makePlug525Repo();
+  // Релиз меняет только plug-b (src + dist/server.js).
+  writeFileSync(join(repo, "plugins", "plug-b", "src", "index.ts"), "export const b = 2;\n");
+  writeFileSync(join(repo, "plugins", "plug-b", "dist", "server.js"), "/* plug-b v2 */\n");
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "feat(plug-b): v2"]);
+  const expectedHead = gitR(repo, ["rev-parse", "HEAD"]);
+
+  // В обычной копии без .bb-live-checkout хост пересобрал соседний plug-a (статус ` M ` на первой строке stdout).
+  const localAppJs = "/* host-rebuilt plug-a sdk2 */\n";
+  const localAppMeta = '{"builtWith":{"bbVersion":"1.1.0","sdkVersion":"2.0.0"}}\n';
+  writeFileSync(join(seed, "plugins", "plug-a", "dist", "app.js"), localAppJs);
+  writeFileSync(join(seed, "plugins", "plug-a", "dist", "app.meta.json"), localAppMeta);
+  const preStatus = execFileSync("git", ["-C", seed, "status", "--porcelain", "-uno"], {
+    encoding: "utf8",
+  });
+  assert.ok(
+    preStatus.startsWith(" M plugins/plug-a/dist/app.js\n"),
+    `первая строка должна начинаться с ведущего пробела ' M ': ${JSON.stringify(preStatus)}`,
+  );
+
+  const { deps, store, sent, calls } = makeDeps(repo, {
+    auditVerdict: APPROVE,
+    pluginList: () => [
+      { id: "plug-a", rootDir: join(seed, "plugins", "plug-a") },
+      { id: "plug-b", rootDir: join(seed, "plugins", "plug-b") },
+    ],
+    releaseText: ppCfg(seed),
+  });
+  const infos: string[] = [];
+  deps.log = { info: (m: string) => infos.push(m), warn: (m: string) => infos.push(m) };
+  let restoreCalled = false;
+  const realRun = deps.cmd.run.bind(deps.cmd);
+  deps.cmd = {
+    run: async (file: string, args: string[], o?: never) => {
+      if (file === "git" && args[1] === seed && args.includes("restore")) {
+        restoreCalled = true;
+      }
+      return realRun(file, args, o);
+    },
+  };
+
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  await auditDone(deps, store);
+
+  const line = ppLine(sent);
+  assert.ok(!/незакоммиченные правки/.test(line), `неожиданный copyDirty: ${line}`);
+  assert.match(line, /postPublish: копия обновлена/);
+  assert.match(line, /перезагружено: plug-b/);
+  assert.ok(
+    calls.some((c) => c[0] === "plugin" && c[1] === "reload" && c[2] === "plug-b"),
+    "перезагрузка plug-b должна быть вызвана",
+  );
+  assert.equal(gitR(seed, ["rev-parse", "HEAD"]), expectedHead);
+  assert.equal(readFileSync(join(seed, "plugins", "plug-a", "dist", "app.js"), "utf8"), localAppJs);
+  assert.equal(
+    readFileSync(join(seed, "plugins", "plug-a", "dist", "app.meta.json"), "utf8"),
+    localAppMeta,
+  );
+  const postStatus = execFileSync("git", ["-C", seed, "status", "--porcelain", "-uno"], {
+    encoding: "utf8",
+  });
+  assert.match(postStatus, /^ M plugins\/plug-a\/dist\/app\.js$/m);
+  assert.match(postStatus, /^ M plugins\/plug-a\/dist\/app\.meta\.json$/m);
+  assert.equal(restoreCalled, false, "git restore не должен вызываться без пересечения");
+  assert.ok(
+    !infos.some((m) => m.includes("сброс артефактов сборки")),
+    `лишняя строка сброса в журнале: ${infos.join(" | ")}`,
+  );
+});
+
+test("PLUG-525 (M2): пересекающийся артефакт сбрасывается к релизу, непересекающийся build-info.json остаётся на диске", async () => {
+  const { repo, seed } = makePlug525Repo();
+  const releaseMeta = '{"builtWith":{"bbVersion":"1.2.0-release"}}\n';
+  writeFileSync(join(repo, "plugins", "plug-b", "dist", "app.meta.json"), releaseMeta);
+  gitR(repo, ["add", "."]);
+  gitR(repo, ["commit", "-m", "chore(plug-b): release meta"]);
+  const expectedHead = gitR(repo, ["rev-parse", "HEAD"]);
+
+  // В обычной копии локально изменены и пересекающийся app.meta.json, и непересекающийся build-info.json.
+  const localBuildInfo = '{"sha":"local-host-build"}\n';
+  writeFileSync(
+    join(seed, "plugins", "plug-b", "dist", "app.meta.json"),
+    '{"builtWith":{"bbVersion":"1.1.0-local"}}\n',
+  );
+  writeFileSync(join(seed, "plugins", "plug-b", "dist", "build-info.json"), localBuildInfo);
+
+  const { deps, store, sent } = makeDeps(repo, {
+    auditVerdict: APPROVE,
+    pluginList: () => [{ id: "plug-b", rootDir: join(seed, "plugins", "plug-b") }],
+    releaseText: ppCfg(seed),
+  });
+  const infos: string[] = [];
+  deps.log = { info: (m: string) => infos.push(m), warn: (m: string) => infos.push(m) };
+
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  await auditDone(deps, store);
+
+  const line = ppLine(sent);
+  assert.ok(!/незакоммиченные правки/.test(line), `неожиданный copyDirty: ${line}`);
+  assert.match(line, /postPublish: копия обновлена/);
+  assert.equal(gitR(seed, ["rev-parse", "HEAD"]), expectedHead);
+  assert.ok(
+    infos.some(
+      (m) =>
+        m.includes("сброс артефактов сборки (1):") &&
+        m.includes("plugins/plug-b/dist/app.meta.json") &&
+        !m.includes("build-info.json"),
+    ),
+    `ожидали лог сброса ровно 1 пересекающегося артефакта: ${infos.join(" | ")}`,
+  );
+  assert.equal(
+    readFileSync(join(seed, "plugins", "plug-b", "dist", "app.meta.json"), "utf8"),
+    releaseMeta,
+  );
+  assert.equal(
+    readFileSync(join(seed, "plugins", "plug-b", "dist", "build-info.json"), "utf8"),
+    localBuildInfo,
+  );
+  const postStatus = execFileSync("git", ["-C", seed, "status", "--porcelain", "-uno"], {
+    encoding: "utf8",
+  });
+  assert.equal(postStatus, " M plugins/plug-b/dist/build-info.json\n");
+});
+
+test("PLUG-525 (M3): fail-closed на исходнике, индексированном и удалённом dist/, смешанном случае и сбое git diff", async () => {
+  const runDirtyCase = async (
+    mutateSeed: (seed: string) => void,
+    opts?: { failIncomingDiff?: boolean },
+  ) => {
+    const { repo, seed } = makePlug525Repo();
+    writeFileSync(join(repo, "plugins", "plug-b", "src", "index.ts"), "export const b = 2;\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-m", "feat(plug-b): v2"]);
+    const beforeHead = gitR(seed, ["rev-parse", "HEAD"]);
+    mutateSeed(seed);
+    const { deps, store, sent, calls } = makeDeps(repo, {
+      auditVerdict: APPROVE,
+      pluginList: () => [{ id: "plug-b", rootDir: join(seed, "plugins", "plug-b") }],
+      releaseText: ppCfg(seed),
+    });
+    if (opts?.failIncomingDiff) {
+      const realRun = deps.cmd.run.bind(deps.cmd);
+      deps.cmd = {
+        run: async (file: string, args: string[], o?: never) =>
+          file === "git" &&
+          args[1] === seed &&
+          args[2] === "diff" &&
+          args[3] === "--name-only" &&
+          args[4]?.startsWith("HEAD..origin/")
+            ? { exitCode: 128, stdout: "", stderr: "fatal: diff failed" }
+            : realRun(file, args, o),
+      };
+    }
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    await auditDone(deps, store);
+    assert.match(
+      ppLine(sent),
+      /в копии незакоммиченные правки \(1 файлов\) — новая версия не загружена/,
+    );
+    assert.equal(gitR(seed, ["rev-parse", "HEAD"]), beforeHead, "HEAD копии не должен сдвигаться");
+    assert.ok(noReload(calls), "перезагрузок быть не должно");
+  };
+
+  // (а) изменён исходник plugins/plug-a/src/app.tsx вне релиза
+  await runDirtyCase((seed) => {
+    writeFileSync(join(seed, "plugins", "plug-a", "src", "app.tsx"), "export const a = 99;\n");
+  });
+
+  // (б) git add изменённого plugins/plug-a/dist/app.js вне релиза (статус `M `)
+  await runDirtyCase((seed) => {
+    writeFileSync(join(seed, "plugins", "plug-a", "dist", "app.js"), "/* staged */\n");
+    gitR(seed, ["add", "plugins/plug-a/dist/app.js"]);
+  });
+
+  // (в) удалён без индекса plugins/plug-a/dist/app.meta.json вне релиза (статус ` D`)
+  await runDirtyCase((seed) => {
+    rmSync(join(seed, "plugins", "plug-a", "dist", "app.meta.json"));
+  });
+
+  // (г) исходник + неиндексированный dist/app.js → отказ с числом 1 (артефакт не входит в подсчёт)
+  await runDirtyCase((seed) => {
+    writeFileSync(join(seed, "plugins", "plug-a", "src", "app.tsx"), "export const a = 99;\n");
+    writeFileSync(join(seed, "plugins", "plug-a", "dist", "app.js"), "/* host-rebuilt */\n");
+  });
+
+  // (д) сбой `git diff --name-only HEAD..origin/<target>` → fail-closed, артефакт в dist/ блокирует ff
+  await runDirtyCase(
+    (seed) => {
+      writeFileSync(join(seed, "plugins", "plug-a", "dist", "app.js"), "/* host-rebuilt */\n");
+    },
+    { failIncomingDiff: true },
+  );
 });
 
 // ── §22.4 (r33.1): хвост «обнови страницу BB» для плагинов с app ──────
