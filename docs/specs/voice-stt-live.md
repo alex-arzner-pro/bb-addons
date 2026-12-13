@@ -1,6 +1,6 @@
 # voice-stt-live — живой голосовой ввод (стриминг) через плагин-UI
 
-Статус: реализовано (плагин `0.1.29`; отображаемое имя «Gemini STT Live Voice», id `voice-stt`). Решения: UI — ADR-0014, захват микрофона — ADR-0016, нулевая потеря диктовки — [ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md) [new].
+Статус: реализовано (плагин `0.1.29`; отображаемое имя «Gemini STT Live Voice», id `voice-stt`); изменения PLUG-536 (§4.3в, §8.0, §9, §10 п. 9) утверждены, реализация — `0.1.30`. Решения: UI — ADR-0014, захват микрофона — ADR-0016, нулевая потеря диктовки — [ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md) [new] (дополнение от 2026-12-13 — изоляция сессии в `worker_threads`, длинный стриминг `MediaRecorder`). Договор приёмки PLUG-536 — [acceptance/PLUG-536.md](acceptance/PLUG-536.md) [new].
 База: `bb-plugin-voice-stt` (файловый путь, в main).
 Связано: `docs/specs/voice-stt.md` — остаётся контрактом файлового пайплайна;
 настоящая спека добавляет второй режим и перекрывает §12 («UI не трогаем»)
@@ -267,6 +267,11 @@
 3. `end` → drain буфера → `audioStreamEnd` → ждать финал по §4.4 →
    `{"type":"final"}`. Таймаут/провал → фоллбэк §4.5.
 4. `cancel`/закрытие сокета → Gemini-сессия завершается, буфер выбрасывается.
+5. Сессия Gemini (`LiveVoiceSessionLike`) исполняется в отдельном потоке
+   `node:worker_threads` — `WorkerLiveGeminiSession` [new] (§4.3в,
+   `0.1.30`). Оркестрация `createLiveVoiceHandler` в `src/live-ws.ts`
+   (токены, hello, буфер PCM, ротация ключей, финиш, WAV-фоллбэк) остаётся
+   на главном потоке сервера и не меняется.
 
 ### 4.3а. Обрыв сокета, деградация в локальный буфер и сохранность речи
 
@@ -476,6 +481,164 @@
    вкладки, убийство процесса браузера и перезагрузка страницы — вне
    гарантии `0.1.29` (граница гарантии `pagehide`, §3.3).
 
+### 4.3в. Изоляция Gemini-сессии в `worker_threads` (PLUG-536, `0.1.30`)
+
+Решение и причины — дополнение от 2026-12-13 к
+[ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md) [new]. Без новых
+npm-зависимостей: только встроенные в Node 22 `node:worker_threads`,
+глобальные `WebSocket`, `Buffer`, `TextDecoder`.
+
+**Модуль** `src/live-session-worker.ts` [new] экспортирует:
+
+- `WORKER_SOURCE` [new] — строка с самодостаточным CommonJS-скриптом воркера
+  (без `import`, без путей к файлам, без npm-пакетов; внутри — только
+  `require("node:worker_threads")`). Значения, у которых есть источник в
+  TypeScript, подставляются в шаблон строки при загрузке модуля через
+  `JSON.stringify`, а не копируются руками: `LIVE_FINISH_MIN_WAIT_MS`,
+  `LIVE_FINISH_SETTLE_MS`, `LIVE_FINISH_CAP_MS` и интервал опроса финиша
+  `LIVE_FINISH_POLL_MS` [new] (сейчас приватная `FINISH_POLL_MS` = 80 в
+  `src/live-session.ts`, становится экспортом с тем же значением) — из
+  `src/live-session.ts`; `AUDIO_STREAM_END_MESSAGE` и
+  `PRE_SETUP_FAILURE_MESSAGE` — из `src/gemini-live.ts`. Разбор кадров
+  (порт `parseServerFrame`), накопитель (порт `LiveTranscriptAccumulator`) и
+  кадр аудио (тот же JSON, что `audioMessage`:
+  `{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"<base64>"}}}`)
+  написаны в скрипте и закреплены тестами паритета (§9).
+- `LiveSessionWorkerHost` [new] — владелец одного тёплого
+  мультиплексированного воркера на экземпляр плагина. Опции
+  `LiveSessionWorkerHostOptions` [new]: `log?: (message: string) => void`,
+  `source?: string` (по умолчанию `WORKER_SOURCE`; переопределяют только
+  тесты). Методы:
+  - `warm(): void` [new] — запустить воркер, если его нет; идемпотентно, не
+    блокирует;
+  - `dispose(): void` [new] — финальная остановка (см. «Жизненный цикл»).
+- `WorkerLiveGeminiSession` [new] — реализует `LiveVoiceSessionLike`
+  (`open()`, `push(chunk)`, `end()`, `cancel()`). Опции
+  `WorkerLiveGeminiSessionOptions` [new] — поля `LiveGeminiSessionOptions`
+  без `wsFactory` (`apiKey`, `model`, `language`, `transcriptionMode`,
+  `vocabulary`, `setupTimeoutMs`, `log`, `onInterim`, `onSetupComplete`,
+  `onFailure`) плюс `host: LiveSessionWorkerHost` и `wsUrl?: string` [new]
+  (по умолчанию `socketUrl(apiKey)`; другой адрес передают только тесты —
+  локальный тестовый WS-сервер).
+- `server.ts` реэкспортирует `LiveSessionWorkerHost` и `WORKER_SOURCE` [new]
+  — для проверки воркера из собранного `dist/server.js` (§9).
+
+**Запуск воркера.** `new Worker(source, { eval: true })`, сразу
+`worker.unref()`: бандлер `bb plugin build .` собирает `server.ts` в один
+`dist/server.js` и файлы воркеров в `dist/` не копирует. `unref()` не даёт
+воркеру держать процесс сервера и процесс `vitest`.
+
+**Жизненный цикл воркера.**
+
+1. Ленивый старт: первый `warm()` — его вызывает RPC `liveToken` до выдачи
+   токена (прогрев к моменту `hello`, без 50–80 мс холодного старта
+   isolate на нажатии) — или первый `open()` сессии. Один воркер
+   обслуживает все сессии экземпляра плагина (по `sessionId`); второй
+   воркер при живом первом не создаётся.
+2. Внезапный `error`, `exit` или `messageerror` воркера: хост забывает
+   воркер и **немедленно** завершает все его активные сессии сбоем
+   `new AiServiceFailure("service_unavailable", "gemini_live_worker_exit", maskSecretValue("Gemini live worker exited: <причина>", apiKey))`
+   (код `gemini_live_worker_exit` [new]) — вызов `onFailure` (ровно один раз на сессию) и отклонение ожидающего
+   `end()` тем же сбоем. Лог хоста: `live-worker: exited (<причина>),
+   failing N session(s)`.
+3. Автовосстановление: следующий `warm()` или `open()` запускает новый
+   воркер (лог `live-worker: started`). Цикла немедленных перезапусков без
+   спроса нет — воркер, падающий на старте, не крутится в петле.
+4. `bb.onDispose` в `server.ts` вызывает `dispose()`: хост помечается
+   остановленным, активные сессии завершаются тем же
+   `gemini_live_worker_exit` (причина `plugin disposed`), подписки на
+   события воркера снимаются, воркер останавливается `terminate()` (лог
+   `live-worker: disposed`). `warm()` после `dispose()` — no-op, `open()`
+   после `dispose()` сразу завершает сессию сбоем `gemini_live_worker_exit`.
+
+**Реакция `live-ws.ts` на `gemini_live_worker_exit`** — штатная, код
+`src/live-ws.ts` не меняется: до `ready` — ротация на следующий ключ (новая
+сессия поднимает новый воркер, буфер PCM переливается); во время `end` —
+`end()` отклоняется и сервер уходит в WAV-фоллбэк §4.5; между `ready` и
+`end` — `error` клиенту и закрытие сокета, дальше клиент действует по
+§4.3а (реплей или файловый путь) без потери речи (ADR-0063).
+
+**Протокол сообщений** (`postMessage`, порядок внутри одного направления
+сохраняется; типы `WorkerInbound` [new] / `WorkerOutbound` [new]):
+
+| Направление | Сообщение | Поля | Смысл |
+|---|---|---|---|
+| в воркер | `open` | `sessionId`, `url`, `apiKey`, `setupFrame`, `setupTimeoutMs` | открыть WebSocket по `url`, на `open` сокета отправить `setupFrame`, взвести `setupTimer` |
+| в воркер | `push` | `sessionId`, `pcm: ArrayBuffer` | очередной чанк PCM16 16 кГц |
+| в воркер | `end` | `sessionId` | дослать буфер, `audioStreamEnd`, ждать финал §4.4 |
+| в воркер | `cancel` | `sessionId` | закрыть сокет, снять таймеры, забыть сессию |
+| из воркера | `setupComplete` | `sessionId` | `setupComplete` от Gemini |
+| из воркера | `interim` | `sessionId`, `text` | полный текст накопителя после кадра транскрипт-активности |
+| из воркера | `endResolve` | `sessionId`, `text` | финал §4.4 (пустая строка валидна) |
+| из воркера | `failure` | `sessionId`, `code: FailureCode \| null`, `detailCode`, `message` | фатальный сбой сессии |
+| из воркера | `log` | `sessionId: string \| null`, `message` | строка лога, уже маскированная |
+
+- `sessionId` — уникальная строка на сессию (счётчик хоста). Сообщения с
+  неизвестным `sessionId` (поздние кадры отменённой или завершённой сессии)
+  обе стороны молча отбрасывают. После `endResolve`, `failure` или `cancel`
+  сессия удаляется из реестров обеих сторон.
+- Главный поток готовит дешёвое один раз на сессию: `url` =
+  `wsUrl ?? socketUrl(apiKey)`, `setupFrame` = `setupMessage({ model,
+  vocabularyTerms: vocabulary, languageCodes, mode: transcriptionMode })`,
+  `setupTimeoutMs` = `options.setupTimeoutMs ?? 5_000` (как
+  `DEFAULT_SETUP_TIMEOUT_MS` `LiveGeminiSession`).
+- `push`: в `pcm` уходит **копия ровно байт чанка** (новый `ArrayBuffer`
+  длины `chunk.byteLength`), передаваемая в списке transfer. Сам `chunk`
+  главный поток не отдаёт: он остаётся в `state.pcm` для WAV-фоллбэка и
+  RMS, а `Buffer` из пула или кадра WS при клонировании потянул бы чужие
+  байты.
+- `failure`: `code === null` только для кадра ошибки Gemini
+  (`detailCode` = `gemini_live_error`) — класс определяет главный поток
+  через `classifyGeminiError(message)`, регулярные выражения в воркер не
+  копируются. Главный поток собирает
+  `new AiServiceFailure(code ?? classifyGeminiError(message), detailCode, maskSecretValue(message, apiKey))`.
+
+**Поведение сессии в воркере** — как у `LiveGeminiSession` (§4.4, §9):
+
+- кадры `push` до `setupComplete` буферятся и доливаются по порядку сразу
+  после него; `audioStreamEnd` уходит строго после последнего аудио-кадра;
+- `setupTimer` (`setupTimeoutMs`) → `failure` `timeout` /
+  `gemini_live_setup_timeout`; финиш §4.4 тем же опросом
+  `LIVE_FINISH_POLL_MS` [new]: settle `LIVE_FINISH_MIN_WAIT_MS` /
+  `LIVE_FINISH_SETTLE_MS` → `endResolve`, cap `LIVE_FINISH_CAP_MS` →
+  `failure` `timeout` / `gemini_live_finish_timeout`; `turnComplete` после
+  `audioStreamEnd` → `endResolve`; settle армится от `setupComplete`;
+- `error` / `close` сокета до `setupComplete` → `failure`
+  `service_unavailable` / `gemini_live_socket` с `PRE_SETUP_FAILURE_MESSAGE`;
+  после — `Gemini live socket closed before the final transcript: <деталь>`;
+  исключение `send` или фабрики сокета → `failure` `request_failed` /
+  `gemini_live_error`;
+- `ws.binaryType = "arraybuffer"`: бинарные кадры Gemini декодируются
+  синхронно `TextDecoder`, порядок кадров сохраняется;
+- ключ: воркер маскирует значение `apiKey` и параметр `?key=` в `message`
+  кадров `failure` и `log` до `postMessage`; главный поток повторно
+  применяет `maskSecretValue(…, apiKey)` к каждому сообщению перед
+  `AiServiceFailure` и перед `log`. Ни одно сообщение и ни одна строка лога
+  не содержат значения ключа.
+
+**Главный поток (`WorkerLiveGeminiSession`)** повторяет внешнюю семантику
+`LiveGeminiSession`: `open()` идемпотентен (регистрирует сессию в хосте и
+шлёт `open`); `push()` после `end()` или завершения игнорируется; `end()`
+идемпотентен (тот же промис), легален до `open()` (сначала откроет сессию),
+после завершения сессии отклоняется сохранённым сбоем (или
+`gemini_live_socket`, если сохранённого нет); `cancel()` синхронно
+отклоняет ожидающий `end()` сбоем `request_failed` /
+`live_session_cancelled` и шлёт `cancel`; `onFailure` — не более одного
+раза; `onSetupComplete` / `onInterim` вызываются по сообщениям воркера.
+
+**`server.ts`:** один `LiveSessionWorkerHost` на экземпляр плагина с
+`log: liveLog`; `createSession` в `createLiveVoiceHandler` создаёт
+`WorkerLiveGeminiSession` с этим хостом; RPC `liveToken` вызывает
+`warm()` после проверки `liveInput`; `bb.onDispose(() => host.dispose())`.
+Для существующего теста WS-финиша (`server-fallback-retry.test.ts`, P9
+PLUG-491) `server.ts` экспортирует шов `__setLiveSessionFactoryForTests`
+[new] (`null` — вернуть фабрику по умолчанию): тест подставляет
+`LiveGeminiSession` с `FakeWebSocket.factory`, его проверки не меняются.
+
+`LiveGeminiSession` в `src/live-session.ts` остаётся экспортируемым, его
+юнит-тесты не меняются: это эталон поведения для тестов паритета и
+запасная реализация `LiveVoiceSessionLike`.
+
 ### 4.4. Финиш живого стрима (отличается от файлового §6.6!)
 
 В стриме сервер **не отстаёт**: аудио шло реальным темпом, интеримы уже шли.
@@ -558,6 +721,10 @@ codex/groq multipart.
   проброс интеримов/финала.
 - `src/wav.ts` — `pcmToWav`.
 - `src/live-token.ts` — одноразовые токены (TTL 30 c).
+- `src/live-session-worker.ts` [new] (PLUG-536, `0.1.30`) —
+  `WorkerLiveGeminiSession` [new], `LiveSessionWorkerHost` [new],
+  `WORKER_SOURCE` [new]: та же сессия в тёплом мультиплексированном потоке
+  `node:worker_threads` (§4.3в); `server.ts` создаёт сессии через неё.
 - `app.tsx`/`app.css` + `src/ui/*` — кнопка, оверлей, singleton записи,
   AudioWorklet-захват (адаптировать подход live-call `src/ui/engine`:
   worklet 16 кГц, fallback ScriptProcessor, iOS-разблокировка AudioContext
@@ -714,10 +881,57 @@ WebKit оставляет AudioContext «running», но граф не ренд�
     4. устаревший результат (сменилось поколение захвата или
        `streaming === false`) состояние не меняет.
   - При `decodeFails >= STREAM_MAX_DECODE_FAILS` (3) или превышении
-    суммарного размера `owned` порога `STREAM_MAX_BLOB_BYTES` = 512 * 1024
-    [new] потоковый режим отключается (`this.streaming = false`) и
+    суммарного размера `owned` порога `STREAM_MAX_BLOB_BYTES` [new]
+    потоковый режим отключается (`this.streaming = false`) и
     генерируется `{ kind: "fallback", info }`: по концу записи в `liveFallback`
-    уходит полный файл (`owned`) целиком без потери начала.
+    уходит полный файл (`owned`) целиком без потери начала. Значение порога:
+    `0.1.29` — 512 * 1024 (≈ 20–25 с речи `audio/mp4`); с `0.1.30`
+    (PLUG-536) — **`STREAM_MAX_BLOB_BYTES` = 4 * 1024 * 1024** (4 МБ,
+    ≈ 160–200 с речи). Обе проверки порога (в `ondataavailable` и в
+    нефинальном `decodeOnce(false)`) остаются на своих местах.
+  - **Адаптивный троттлинг нефинального декода** (PLUG-536, `0.1.30`):
+    каждый `decodeOnce(false)` перекодирует весь `Blob(owned)`, поэтому
+    минимальный интервал между **стартами** нефинальных декодов зависит от
+    текущего суммарного размера `owned` (`totalBytes`) — чистая функция
+    `streamDecodeMinIntervalMs(totalBytes): number` [new]:
+
+    | `totalBytes` | Минимальный интервал |
+    |---|---|
+    | `< STREAM_DECODE_THROTTLE_MID_BYTES` [new] (512 * 1024) | 0 — каждый кусок `STREAM_SLICE_MS` (400 мс) |
+    | от 512 * 1024 до `STREAM_DECODE_THROTTLE_HIGH_BYTES` [new] (1536 * 1024) включительно | `STREAM_DECODE_MID_INTERVAL_MS` [new] = 1 000 мс |
+    | `> 1536 * 1024` | `STREAM_DECODE_HIGH_INTERVAL_MS` [new] = 2 000 мс |
+
+    - Состояние на один `mr`: `lastDecodeStartedAt` [new] (момент старта
+      последнего нефинального декода, `performance.now()`; 0 — декодов не
+      было) и `decodeThrottleTimer` [new]; оба сбрасываются в
+      `startRecorder()`.
+    - `scheduleDecode(false)`: если `decodeBusy !== null` — как сейчас
+      `decodeDirty = true`. Иначе `wait = lastDecodeStartedAt +
+      streamDecodeMinIntervalMs(totalBytes) − now`; при `wait > 0` декод не
+      запускается, а взводится (если ещё не взведён) один
+      `decodeThrottleTimer` на `wait` мс; по таймеру — сброс таймера и
+      повторный `scheduleDecode(false)` при неизменном поколении захвата и
+      `streaming === true`. Перезапуск по `decodeDirty` из `.finally()` идёт
+      через тот же `scheduleDecode(false)` и тоже троттлится. Куски,
+      пришедшие во время окна, докодирует этот таймер или `flushStream()` —
+      декод всегда собирает весь `owned`.
+    - Пропуск из-за троттлинга — не неудача: `decodeFails`,
+      `decodedChunkCount`, `lastDecodedSamples` и `finalDecodeFailed` он не
+      трогает.
+    - `flushStream()` перед `runFinal` очищает `decodeThrottleTimer`;
+      финальный `decodeOnce(true)` запускается **немедленно**, без
+      троттлинга (порядок «сброс `decodeDirty` → ожидание `decodeBusy` →
+      `decodeOnce(true)`» и предел `FLUSH_TOTAL_TIMEOUT_MS` не меняются).
+    - `stop()` и `discardRecorder()` очищают `decodeThrottleTimer`
+      (`clearDecodeThrottle()` [new]); поздний таймер после смены поколения
+      или `streaming === false` декод не запускает.
+    - Защиты ADR-0063 не меняются: `DECODE_TIMEOUT_MS`,
+      `FLUSH_TOTAL_TIMEOUT_MS`, `STREAM_MAX_DECODE_FAILS`,
+      `hasUndecodedTail()`, `takeRecording()`, `RetryPayload`, автомат
+      прогресса выше. Если WebKit на длинной записи не укладывается в
+      `DECODE_TIMEOUT_MS`, срабатывает действующий фоллбэк на полный файл.
+    - Следствие: на длинной записи живой PCM уходит на сервер пачками раз
+      в 1–2 с, интеримы обновляются с той же частотой.
   - В `MicCapture` / `MicCaptureLike` добавлен метод `hasUndecodedTail(): boolean`
     [new]: `mode === "recorder" && (owned.length > decodedChunkCount ||
     finalDecodeFailed)` [new].
@@ -798,6 +1012,75 @@ skipped: phase X`). Сервер логирует итог файлового р
 - Цепочка: `degraded:true` при фоллбэке, engine пробрасывается.
 - Маскировка: ни один кадр/лог не содержит ключей и токенов.
 
+Добавляются в PLUG-536 (`0.1.30`; договор —
+[acceptance/PLUG-536.md](acceptance/PLUG-536.md) [new]). Тесты воркера
+работают с настоящим потоком `node:worker_threads` и локальным тестовым
+WS-сервером на `node:http` (`upgrade` + кадрирование RFC 6455 в
+`tests/ws-test-server.ts` [new], без npm-пакетов) через опцию `wsUrl` [new];
+сеть наружу не используется, таймеры реальные, короткие `setupTimeoutMs`.
+- `live-session-worker` (`tests/live-session-worker.test.ts` [new]):
+  - полный цикл `open → push → interim → end` на `WorkerLiveGeminiSession`;
+  - паритет с `LiveGeminiSession`: одна и та же последовательность серверных
+    кадров даёт одинаковые отправленные кадры (`setup`, аудио, затем
+    `audioStreamEnd`), интеримы и финал (включая сегменты `voiceActivity`,
+    `turnComplete` после `audioStreamEnd`, settle на тишине);
+  - буферизация `push` до `setupComplete` с сохранением порядка; `push`
+    после `end` — игнор; `end` до `open` и повторный `end` — тот же промис;
+  - `cancel` → `end()` отклонён `live_session_cancelled`, тестовый сервер
+    видит закрытие сокета, поздние кадры сессии отброшены;
+  - сбои: кадр ошибки Gemini (класс считает главный поток через
+    `classifyGeminiError`), `gemini_live_setup_timeout`, закрытие сокета до
+    `setupComplete` (`PRE_SETUP_FAILURE_MESSAGE`); значение `apiKey` не
+    встречается ни в `message`, ни в логах;
+  - падение воркера посреди сессии (тестовая обёртка над `WORKER_SOURCE`
+    через опцию хоста `source`) → все активные сессии получают `onFailure`
+    и отклонённый `end()` с `service_unavailable` /
+    `gemini_live_worker_exit` [new] без ключа в тексте; следующая сессия на
+    том же хосте поднимает новый воркер и проходит полный цикл;
+  - один воркер на хост: две сессии подряд и `warm()` повторно не плодят
+    воркеров; `dispose()` останавливает воркер, `open()` после него сразу
+    даёт `gemini_live_worker_exit`; прогон `vitest` завершается без висящих
+    хендлов (`worker.unref()`).
+- Воркер из сборки (`tests/live-session-worker-dist.test.ts` [new]):
+  импорт собранного `dist/server.js`, `LiveSessionWorkerHost` и
+  `WORKER_SOURCE` из него, полный цикл сессии на тестовом WS-сервере.
+  Без `dist/server.js` тест пропускается; с переменной окружения
+  `VOICE_STT_REQUIRE_DIST=1` [new] отсутствие сборки — провал (режим
+  приёмки после `bb plugin build .`).
+- `server` (`tests/server-fallback-retry.test.ts` или рядом): RPC
+  `liveToken` прогревает воркер (лог `live-worker: started`), `bb.onDispose`
+  зарегистрирован и останавливает воркер (лог `live-worker: disposed`);
+  тест P9 PLUG-491 подставляет `LiveGeminiSession` через
+  `__setLiveSessionFactoryForTests` [new], его проверки не ослабляются.
+- `capture` (`tests/capture-flush.test.ts` или `tests/capture-throttle.test.ts`
+  [new]):
+  - `STREAM_MAX_BLOB_BYTES === 4 * 1024 * 1024`; поток с `owned` от 600 КБ
+    до 3 МБ не уходит в `fallback`, превышение 4 МБ по-прежнему чисто
+    переводит в файловый `fallback` без потери кусков;
+  - `streamDecodeMinIntervalMs` на границах: 0 при `512 * 1024 − 1`,
+    1 000 при `512 * 1024` и `1536 * 1024`, 2 000 при `1536 * 1024 + 1`;
+  - фейковые таймеры: при `< 512 КБ` декод на каждом куске 400 мс, в зоне
+    512–1536 КБ стартов не чаще раза в 1 000 мс, сверх 1536 КБ — раза в
+    2 000 мс; куски, пришедшие в окне, докодирует отложенный таймер;
+  - `flushStream()` внутри окна троттлинга сразу запускает
+    `decodeOnce(true)` и докодирует хвост (все куски `owned` в декоде,
+    `hasUndecodedTail() === false`);
+  - `stop()` и `discardRecorder()` (через `park()`) очищают таймер
+    троттлинга — после них декод не стартует;
+  - существующие тесты `capture-flush.test.ts` (ADR-0063, P3/P4/P11)
+    зелёные без ослабления проверок.
+- `contract`: `FFMPEG_TIMEOUT_MS === 10_000` (спека voice-stt.md §5).
+
+Матрица обязательных проверок PLUG-536 (все — код 0):
+
+| Где | Команда | Что подтверждает |
+|---|---|---|
+| `plugins/bb-plugin-voice-stt` | `npm test` (`vitest run`) | все существующие тесты и новые тесты воркера, `capture`, `contract`, `server` |
+| `plugins/bb-plugin-voice-stt` | `npm run typecheck` (`tsc --noEmit`) | типы, включая `WorkerInbound` / `WorkerOutbound` |
+| `plugins/bb-plugin-voice-stt` | `bb plugin build .` | сборка `dist/server.js` с `WORKER_SOURCE` внутри, без отдельных файлов воркера |
+| `plugins/bb-plugin-voice-stt` | `VOICE_STT_REQUIRE_DIST=1 npx vitest run tests/live-session-worker-dist.test.ts` (после сборки) | воркер стартует и проходит цикл из собранного `dist/server.js`; тест не пропущен |
+| корень репозитория | `NODE_ENV=test bash scripts/check-changed-plugins.sh` | проверка изменённых плагинов против `origin/main`; `git status` после неё чист |
+
 ## 10. Ручная проверка (acceptance)
 
 1. Desktop/web: FAB у правого края; клик → запись (кнопка красная, плашка
@@ -823,6 +1106,13 @@ skipped: phase X`). Сервер логирует итог файлового р
 8. Телефон, плашка ошибки с «Запись сохранена…» (`canRetry`): перенос FAB
    закрывает плашку и сбрасывает запись (повтора больше нет), тап по
    плашке повторяет отправку; десктоп — `Esc` закрывает со сбросом.
+9. (PLUG-536, `0.1.30`) iPhone или macOS в режиме `MediaRecorder`
+   (плашка «запасной захват звука»): диктовка 60–150 с — интеримы идут всю
+   запись, в логе сервера нет `stream size … KB > … KB` до 4 МБ, финал
+   `gemini-live` ~1–2 с после отпускания (без 12–13 с ожидания файлового
+   пути). После выкладки плагин `voice-stt` пересобран и перезагружен,
+   `bb plugin list` показывает `running`, при прогреве в логе есть
+   `live-worker: started`.
 
 Проверено 07.11 (WebKit, эмуляция iPhone 15 и окно 1440×900, touch- и
 mouse-события): п. 1–4, 7; плюс реальные диктовки владельца с телефона
@@ -841,6 +1131,10 @@ UI живого режима менялся по обратной связи в�
 нативном микрофоне в строке ввода. Итог и отвергнутые варианты — ADR-0014.
 В `0.1.29` закреплён инвариант нулевой потери диктовки с телефона —
 [ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md) [new].
+В `0.1.30` (PLUG-536) живая сессия Gemini вынесена в тёплый поток
+`node:worker_threads`, живой стриминг `MediaRecorder` продлён до 4 МБ с
+адаптивным троттлингом декода, бюджет `ffmpeg` поднят до 10 с —
+дополнение от 2026-12-13 к ADR-0063.
 
 ## Новые сущности / New Entities
 
@@ -851,3 +1145,13 @@ UI живого режима менялся по обратной связи в�
 - `plugins/bb-plugin-voice-stt/src/ui/rpc.ts`: `RPC_SHORT_TIMEOUT_MS` [new], `RPC_FALLBACK_TIMEOUT_MS` [new]
 - `plugins/bb-plugin-voice-stt/server.ts`: `HOST_RETRY_DELAY_MS` [new], `withHostRetry` [new]
 - `plugins/bb-plugin-voice-stt/tests/server-fallback-retry.test.ts` [new] (P8, P9)
+
+PLUG-536 (`0.1.30`):
+
+- `docs/specs/acceptance/PLUG-536.md` [new]
+- `plugins/bb-plugin-voice-stt/src/live-session-worker.ts` [new]: `WORKER_SOURCE` [new], `LiveSessionWorkerHost` [new], `LiveSessionWorkerHostOptions` [new] (поле `source` [new]), `warm` [new], `dispose` [new], `WorkerLiveGeminiSession` [new], `WorkerLiveGeminiSessionOptions` [new], `wsUrl` [new], `WorkerInbound` [new], `WorkerOutbound` [new]; код сбоя `gemini_live_worker_exit` [new]
+- `plugins/bb-plugin-voice-stt/src/live-session.ts`: экспорт `LIVE_FINISH_POLL_MS` [new] (бывшая приватная `FINISH_POLL_MS`, значение 80)
+- `plugins/bb-plugin-voice-stt/server.ts`: реэкспорт `LiveSessionWorkerHost` и `WORKER_SOURCE` [new], `__setLiveSessionFactoryForTests` [new]
+- `plugins/bb-plugin-voice-stt/src/ui/capture.ts`: `streamDecodeMinIntervalMs` [new], `STREAM_DECODE_THROTTLE_MID_BYTES` [new], `STREAM_DECODE_THROTTLE_HIGH_BYTES` [new], `STREAM_DECODE_MID_INTERVAL_MS` [new], `STREAM_DECODE_HIGH_INTERVAL_MS` [new], `lastDecodeStartedAt` [new], `decodeThrottleTimer` [new], `clearDecodeThrottle` [new]; новое значение `STREAM_MAX_BLOB_BYTES` = 4 * 1024 * 1024
+- `plugins/bb-plugin-voice-stt/src/contract.ts`: новое значение `FFMPEG_TIMEOUT_MS` = 10_000
+- `plugins/bb-plugin-voice-stt/tests/live-session-worker.test.ts` [new], `plugins/bb-plugin-voice-stt/tests/live-session-worker-dist.test.ts` [new], `plugins/bb-plugin-voice-stt/tests/ws-test-server.ts` [new], `plugins/bb-plugin-voice-stt/tests/capture-throttle.test.ts` [new] (если тесты троттлинга не в `capture-flush.test.ts`); переменная окружения `VOICE_STT_REQUIRE_DIST` [new]
