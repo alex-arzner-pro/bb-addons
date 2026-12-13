@@ -2,7 +2,8 @@
 title: Провайдер Devin (bb-plugin-provider-devin)
 status: implemented
 date: 2026-12-10
-revision: 1.14 (2026-12-10, PLUG-524, ADR-0073 — §11: белый список пар (`model`, `reasoning`) для субагентов `acp-devin` в оркестраторе и скрытом ревьюере `advisor` расширен по решению владельца — к `swe-2-1-medium` + `max` добавлена `claude-opus-5-5-medium` + `high` | `xhigh` | `max`; таблица «Кто что проверяет», п. 4–5 и п. 7 раздела «Скрытый ревьюер `advisor`» (`followPrimaryModel`, `setHostModel`, `selectionIssue`, селектор модели и уровней в `app.tsx`), §11.2 п. 2 и строки приёмки §11.4; Live Call остаётся на `swe-2-1-medium` + `max`, стартовый `--model swe-2-1-medium` и проверка «применено == запрошено» (§11.2 п. 1, п. 3) не меняются; синхронно [orchestrator.md](orchestrator.md) §2.3 r34.48); 1.13 (2026-12-07 — §12.4 и «Новые сущности»: фильтр listResources для отключённых хостов без успешных наблюдений в этом процессе (entry.hostStatus === "connected" || lastObservedAt.has(entry.resourceId)), ошибка "Usage resource no longer exists." в getResource для неопубликованного ресурса, осознанный сброс in-memory карт наблюдений при перезагрузке плагина и подтверждение отсутствия дублирующего источника Devin в bb-plugin-usage-pro, PLUG-502, уточнение ADR-0067; 1.12 — §12.1, §12.2, §12.4 и «Новые сущности»: исходящий GetUserStatus всегда в бинарном application/proto без JSON/415-фолбэка, заголовок Authorization: Basic <apiKey> без base64 и маскирование Basic|Bearer в санитайзере, 7 полей exa.codeium_common_pb.Metadata с ide_name/extension_name = "chisel", диагностика JSON-ошибок Connect, PLUG-499, уточнение ADR-0067; 1.11 — §12.1, §12.2, §12.4 и «Новые сущности»: поддержка ключа windsurf_api_key в credentials.toml с приоритетом api_key → windsurf_api_key и защитой обоих имён секрета, PLUG-497, уточнение ADR-0067; 1.10 — §12: трекинг подписки и лимитов Devin через provider/usage и provider-usage.v1, PLUG-496, ADR-0067; 1.9 — вводная: модель субагентов описана как действующая с PLUG-438, а не как целевая, по аудиту выкладки; 1.8 — §11 — статус implemented: описание поведения до PLUG-438 переведено в прошедшее время по аудиту выкладки; вводная §11 — контракт реализован в PLUG-438; §11.1 — external-compact и скрытый ревьюер advisor описаны как реализованные, интерфейс настроек advisor сохраняет max для acp-devin / swe-2-1-medium сразу при выборе; §11.2 п. 1 — подтверждённый стартовый ID --model swe-2-1-medium без условия; §11.2 п. 5 — шаг 0 выполнен, ACP подтверждает оба поля; фикстура теста 13 — замена на model-a / model-b выполнена; 1.7 — §11.2 п. 4 — итог шага 0: ACP подтверждает оба поля, SDK 0.6.132 не даёт доступа к ответам вне моста; решение координатора — проверка внутри моста расширением генератора scripts/vendor-acp-bridge.mjs; 1.6 — §11.1 и §11.4 — гейт ревьюера advisor на acp-devin проверяет и модель swe-2-1-medium, а не только max; единая серверная проверка пригодности и поле selectionIssue в modelConfiguration; явный уровень advisorReasoning сверяется с каталогом провайдера ревьюера; свежее чтение reasoning в общем пути runReview; 1.5 — §11.1 и §11.4 — reasoning основного треда для ревьюера advisor читается свежим при каждом обзоре, не из кэша; наследование и гейт max только для acp-devin, остальные провайдеры без изменений; модель ревьюера хоста acp-devin без пары swe-2-1-medium + max отклоняется при сохранении, запись до миграции помечается непригодной; 1.4 — §11.1 и §11.4 — скрытый ревьюер advisor на acp-devin только с max, иначе unavailable; отказ external-compact до выгрузки истории и Gemini; голосовые start_thread/handoff_thread Live Call — интерактивные треды; 1.3 — §11.1–§11.4 — мост сверяет «применено == запрошено» для всех тредов, max обеспечивают вызывающие, фикстура теста 13; 1.2 — §11 контракт миграции Devin-субагентов, PLUG-438)
+updated: 2026-12-13
+revision: 1.15 (2026-12-13, PLUG-528, ADR-0075 — вводная §7, §7.1–§7.5 и §10: вотчдог хода acp-devin перекалиброван под SWE-2.1 (max) и Claude Opus 5.5 по форензике ложных обрывов — порог тишины модели BB_DEVIN_LLM_IDLE_MS по умолчанию 300000 мс вместо 75000; новая фаза активной компакции контекста (сигналы _cognition.ai/compaction, compaction_update, compaction_summary_chunk, _meta[<ns>/compaction]) с потолком BB_DEVIN_COMPACTION_MAX_MS [new] 600000 мс и четырёхфазный syncDevinTurnWatchdog; сброс подряд идущих рециклов хода при прогрессе итерации и суммарный потолок BB_DEVIN_MAX_TOTAL_TURN_RECYCLES [new] = 6; страйк stallStreak и запись в wedged-sessions.json только для итерации без до-отменного вывода и без сигнала компакции, прогресс попытки iterMadeProgress [new] учитывается строго отдельно от turnProducedOutput; обновление README плагина — на этапе реализации; договор приёмки acceptance/PLUG-528.md); 1.14 (2026-12-10, PLUG-524, ADR-0073 — §11: белый список пар (`model`, `reasoning`) для субагентов `acp-devin` в оркестраторе и скрытом ревьюере `advisor` расширен по решению владельца — к `swe-2-1-medium` + `max` добавлена `claude-opus-5-5-medium` + `high` | `xhigh` | `max`; таблица «Кто что проверяет», п. 4–5 и п. 7 раздела «Скрытый ревьюер `advisor`» (`followPrimaryModel`, `setHostModel`, `selectionIssue`, селектор модели и уровней в `app.tsx`), §11.2 п. 2 и строки приёмки §11.4; Live Call остаётся на `swe-2-1-medium` + `max`, стартовый `--model swe-2-1-medium` и проверка «применено == запрошено» (§11.2 п. 1, п. 3) не меняются; синхронно [orchestrator.md](orchestrator.md) §2.3 r34.48); 1.13 (2026-12-07 — §12.4 и «Новые сущности»: фильтр listResources для отключённых хостов без успешных наблюдений в этом процессе (entry.hostStatus === "connected" || lastObservedAt.has(entry.resourceId)), ошибка "Usage resource no longer exists." в getResource для неопубликованного ресурса, осознанный сброс in-memory карт наблюдений при перезагрузке плагина и подтверждение отсутствия дублирующего источника Devin в bb-plugin-usage-pro, PLUG-502, уточнение ADR-0067; 1.12 — §12.1, §12.2, §12.4 и «Новые сущности»: исходящий GetUserStatus всегда в бинарном application/proto без JSON/415-фолбэка, заголовок Authorization: Basic <apiKey> без base64 и маскирование Basic|Bearer в санитайзере, 7 полей exa.codeium_common_pb.Metadata с ide_name/extension_name = "chisel", диагностика JSON-ошибок Connect, PLUG-499, уточнение ADR-0067; 1.11 — §12.1, §12.2, §12.4 и «Новые сущности»: поддержка ключа windsurf_api_key в credentials.toml с приоритетом api_key → windsurf_api_key и защитой обоих имён секрета, PLUG-497, уточнение ADR-0067; 1.10 — §12: трекинг подписки и лимитов Devin через provider/usage и provider-usage.v1, PLUG-496, ADR-0067; 1.9 — вводная: модель субагентов описана как действующая с PLUG-438, а не как целевая, по аудиту выкладки; 1.8 — §11 — статус implemented: описание поведения до PLUG-438 переведено в прошедшее время по аудиту выкладки; вводная §11 — контракт реализован в PLUG-438; §11.1 — external-compact и скрытый ревьюер advisor описаны как реализованные, интерфейс настроек advisor сохраняет max для acp-devin / swe-2-1-medium сразу при выборе; §11.2 п. 1 — подтверждённый стартовый ID --model swe-2-1-medium без условия; §11.2 п. 5 — шаг 0 выполнен, ACP подтверждает оба поля; фикстура теста 13 — замена на model-a / model-b выполнена; 1.7 — §11.2 п. 4 — итог шага 0: ACP подтверждает оба поля, SDK 0.6.132 не даёт доступа к ответам вне моста; решение координатора — проверка внутри моста расширением генератора scripts/vendor-acp-bridge.mjs; 1.6 — §11.1 и §11.4 — гейт ревьюера advisor на acp-devin проверяет и модель swe-2-1-medium, а не только max; единая серверная проверка пригодности и поле selectionIssue в modelConfiguration; явный уровень advisorReasoning сверяется с каталогом провайдера ревьюера; свежее чтение reasoning в общем пути runReview; 1.5 — §11.1 и §11.4 — reasoning основного треда для ревьюера advisor читается свежим при каждом обзоре, не из кэша; наследование и гейт max только для acp-devin, остальные провайдеры без изменений; модель ревьюера хоста acp-devin без пары swe-2-1-medium + max отклоняется при сохранении, запись до миграции помечается непригодной; 1.4 — §11.1 и §11.4 — скрытый ревьюер advisor на acp-devin только с max, иначе unavailable; отказ external-compact до выгрузки истории и Gemini; голосовые start_thread/handoff_thread Live Call — интерактивные треды; 1.3 — §11.1–§11.4 — мост сверяет «применено == запрошено» для всех тредов, max обеспечивают вызывающие, фикстура теста 13; 1.2 — §11 контракт миграции Devin-субагентов, PLUG-438)
 plugin: bb-plugin-provider-devin
 ---
 
@@ -110,13 +111,35 @@ plugin: bb-plugin-provider-devin
 
 В `devin acp` случаются зависания стрима `GetChatMessage`, когда `session/prompt` остаётся незавершённым бесконечно. При этом агент штатно не шлёт чанки во время выполнения инструментов (`exec`, MCP `advisor_review`) и ожидания разрешений пользователя.
 
+Долгая тишина в ACP бывает и без зависания (PLUG-528, [ADR-0075](../adr/0075-devin-swe21-watchdog-compaction-and-recovery.md) [new]):
+- `devin acp` буферизует аргументы вызова инструмента (`write`, `edit`, `apply_patch`, `exec`) до конца JSON-блока без промежуточных `session/update`: запись файла больше 25 КБ даёт 80–250 с тишины;
+- холодный первый токен SWE-2.1 (`max`) на контексте 170k–220k токенов приходит через 67–75 с, на холодном `session/load` — через 75 с и больше;
+- авто-сжатие контекста внутри `devin acp` идёт без чанков вывода и сообщается отдельными сигналами компакции (§7.2.1).
+
+Поэтому порог тишины модели — 5 мин, компакция — отдельная фаза вотчдога со своим потолком, а восстановление различает попытки с прогрессом и без него (§7.4).
+
 ### 7.1. Область действия, таймеры, флаги сессии и поведение `onExit`
 
 Вотчдог активен **только** при `session.dialect.id === "devin"` и `session.activePromptKind === "turn"`. Для `activePromptKind === "compaction"` и `"agent"` вотчдог никогда не взводится.
 
-На объекте `session` при создании инициализируются:
-- `devinIdleTimer: void 0` — ожидание ответа модели (`BB_DEVIN_LLM_IDLE_MS`, резервный алиас `BB_DEVIN_TURN_IDLE_MS`, по умолчанию `75_000` мс);
+Таймауты и лимиты читаются функциями `plugins/bb-plugin-provider-devin/src/devin-dialect.js` при каждом взведении; некорректное значение переменной окружения молча заменяется значением по умолчанию:
+
+| Функция | Переменная окружения и валидация | По умолчанию |
+| --- | --- | --- |
+| `getDevinLlmIdleMs()` | `BB_DEVIN_LLM_IDLE_MS`, если она не задана или пуста — резервный алиас `BB_DEVIN_TURN_IDLE_MS` (порядок приоритета не меняется); конечное число `> 0` | **`300_000` мс** (5 мин; до PLUG-528 — `75_000` мс) |
+| `getDevinOpenWorkMaxMs()` | `BB_DEVIN_OPEN_WORK_MAX_MS`; конечное число `> 0` | `3_600_000` мс |
+| `getDevinCancelGraceMs()` | `BB_DEVIN_CANCEL_GRACE_MS`; конечное число `> 0` | `10_000` мс |
+| `getDevinCompactionMaxMs()` [new] | `BB_DEVIN_COMPACTION_MAX_MS` [new]; конечное число `> 0` | **`600_000` мс** (10 мин) |
+| `getDevinMaxTotalTurnRecycles()` [new] | `BB_DEVIN_MAX_TOTAL_TURN_RECYCLES` [new]; принимается только `n = Number(v)` при `Number.isInteger(n) && n >= MAX_TURN_RECYCLES` | **`6`** |
+
+Константа `MAX_TURN_RECYCLES = 2` сохраняется и означает число рециклов **подряд без прогресса** (§7.4 п. 1).
+
+На объекте `session` при создании (`startAgentSession`) инициализируются:
+- `devinIdleTimer: void 0` — ожидание ответа модели (`BB_DEVIN_LLM_IDLE_MS`, резервный алиас `BB_DEVIN_TURN_IDLE_MS`, по умолчанию `300_000` мс);
 - `devinOpenWorkTimer: void 0` — страховочный верхний потолок для зависшего незакрытого `tool_call` без ожидания человека (`BB_DEVIN_OPEN_WORK_MAX_MS`, по умолчанию `3_600_000` мс = 60 мин, чтобы не прерывать длительные сборки, прогоны тестов и `advisor_review`; принятый компромисс: действительно повисший `tool_call` обнаруживается через этот интервал);
+- `devinCompactionTimer: void 0` [new] — страховочный потолок фазы активного сжатия контекста внутри хода (`BB_DEVIN_COMPACTION_MAX_MS` [new], по умолчанию `600_000` мс = 10 мин; §7.2.1);
+- `devinCompacting: false` [new] — агент сейчас сжимает контекст (последний сигнал компакции своей сессии имел статус `"started"` или `"in_progress"`, §7.2.1);
+- `devinIterProgress: false` [new] — текущая попытка `session/prompt` уже дала живой прогресс (чанк вывода хода или сигнал компакции до отправки `session/cancel`); сбрасывается перед каждой отправкой `session/prompt` (§7.4 п. 1);
 - `devinGraceTimer: void 0` и `devinCancelSentAtMs: void 0` — ожидание завершения `session/prompt` после отправки вотчдогом `session/cancel` (`BB_DEVIN_CANCEL_GRACE_MS`, по умолчанию `10_000` мс; жёсткий абсолютный потолок от момента `devinCancelSentAtMs` — `3 * BB_DEVIN_CANCEL_GRACE_MS`);
 - `devinCancelSent: false` — монотонный булев флаг вызова `session/prompt`: выставляется в `true` в момент отправки вотчдогом `session/cancel`. На объекте сессии, чей процесс завершается или пересобирается после срабатывания вотчдога, `devinCancelSent` **не сбрасывается никогда** (новый объект сессии создаётся со значением `false`; сброс в `false` допустим только на живом невышедшем процессе `!session.connection.exited`, когда `session/prompt` штатно завершился с любым `stopReason !== "cancelled"`);
 - `replayedLastUserTurnText: ""` и `replayedPrevUpdateKind: void 0` — явно инициализированные поля для накопления полного текста последнего пользовательского сообщения при `session.loading === true`.
@@ -132,39 +155,70 @@ if (session.devinCancelSent) {
 1. падение CLI во время `devinGraceTimer` или принудительный `kill()` не вызывают ложный `emitSessionError` и не сбрасывают `activePromptKind` до пересборки (`session.reset` не отправляется);
 2. сессия остаётся в `sessionsByBbThreadId` с `session.connection.exited === true` — поэтому `thread/stop` находит сессию во время восстановления, а после остановки по `MAX_TURN_RECYCLES` следующий пользовательский `turn/start` штатно находит сессию через `liveSessionForThread` и пересобирает её через `reconcileExecutionSettings`.
 
-Функция **`disarmDevinTurnWatchdog(session)`** синхронно очищает все три таймера (`devinIdleTimer`, `devinOpenWorkTimer`, `devinGraceTimer`) и вызывается безусловно:
+Функция **`disarmDevinTurnWatchdog(session)`** синхронно очищает **все четыре** таймера (`devinIdleTimer`, `devinOpenWorkTimer`, `devinCompactionTimer` [new], `devinGraceTimer`), сбрасывает `session.devinCompacting = false` [new] и вызывается безусловно:
 1. в `setActivePromptKind(session, null)`;
-2. в `stopSession(session)` и `releaseSession(session)`;
+2. в `stopSession(session)` (в том числе по `thread/stop`) и `releaseSession(session)`;
 3. в `finally` вокруг `await promptResult` в `runTurn`.
+
+Поэтому ни при штатном завершении хода, ни при `thread/stop`, ни при выходе из `runTurn` по ошибке `devinCompactionTimer` [new] не остаётся взведённым.
 
 ### 7.2. Фазовая синхронизация (`syncDevinTurnWatchdog(session)`)
 
 Признаком прогресса модели считается `isTurnOutputUpdate(update) === true` (множество `TURN_OUTPUT_UPDATE_KINDS` SDK: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`). Служебные события (`usage_update`, `available_commands_update`, `current_mode_update`) таймеры не перезапускают.
 
+Сигнал компакции своей сессии (§7.2.1) тоже считается прогрессом агента для вотчдога и восстановления, но не является выводом хода: множество `TURN_OUTPUT_UPDATE_KINDS` и счётчик `session.turnOutputCount` его не учитывают.
+
 Точки вызова `syncDevinTurnWatchdog(session)`:
 1. сразу после `session.promptRequestPending = true` (и при `!session.connection.exited`: `session.devinCancelSent = false; session.devinCancelSentAtMs = void 0`) перед отправкой `session/prompt` в `runTurn`;
 2. в `emitSessionUpdate(session, update, rawUpdate)` **после** `session.model.applySessionUpdate(rawUpdate)` (при `isTurnOutputUpdate(update) === true` или изменении `agentTurnHasOpenWork(session)`);
 3. при добавлении и удалении записи в `session.pendingPermissions` (`handlePermissionRequest`, `cancelPendingPermissions`);
-4. при добавлении и удалении записи в `session.pendingElicitations`.
+4. при добавлении и удалении записи в `session.pendingElicitations`;
+5. в `handleAgentNotification` при сигнале компакции своей сессии до отправки `session/cancel` (§7.2.1 п. 3) [new].
 
-Правила `syncDevinTurnWatchdog(session)` (при `activePromptKind === "turn"`, `promptRequestPending === true`, `!session.stopping`, `!session.devinCancelSent`):
+Правила четырёхфазного `syncDevinTurnWatchdog(session)` (при `activePromptKind === "turn"`, `promptRequestPending === true`, `!session.stopping`, `!session.devinCancelSent`, `!session.connection.exited`); фазы проверяются сверху вниз, срабатывает первая подходящая:
 
-| Состояние открытой работы | `devinIdleTimer` | `devinOpenWorkTimer` |
-| --- | --- | --- |
-| `pendingPermissions.size > 0` или `pendingElicitations.size > 0` (ждём человека) | **Снят** | **Снят** |
-| `model.hasUnfinishedToolCalls() === true` (идёт `exec` / MCP-вызов без ожидания человека) | **Снят** | **Взведён** на `BB_DEVIN_OPEN_WORK_MAX_MS` (перезапускается на `isTurnOutputUpdate`) |
-| `agentTurnHasOpenWork(session) === false` (ждём `GetChatMessage` от модели) | **Взведён** на `BB_DEVIN_LLM_IDLE_MS` (перезапускается на `isTurnOutputUpdate`) | **Снят** |
+| Фаза (условие) | `devinIdleTimer` | `devinOpenWorkTimer` | `devinCompactionTimer` [new] |
+| --- | --- | --- | --- |
+| 1. `pendingPermissions.size > 0` или `pendingElicitations.size > 0` (ждём человека) | **Снят** | **Снят** | **Снят** |
+| 2. `session.devinCompacting === true` [new] (агент сжимает контекст) | **Снят** | **Снят** | **Перевзведён** на `getDevinCompactionMaxMs()` [new] → `onDevinTurnWatchdogTrigger(session, "compaction")` |
+| 3. `model.hasUnfinishedToolCalls() === true` (идёт `exec` / MCP-вызов без ожидания человека) | **Снят** | **Перевзведён** на `getDevinOpenWorkMaxMs()` → `"open_work"` | **Снят** |
+| 4. иначе (ждём GetChatMessage от модели) | **Перевзведён** на `getDevinLlmIdleMs()` → `"llm_idle"` | **Снят** | **Снят** |
+
+Каждый вызов `syncDevinTurnWatchdog(session)` в фазах 2–4 перезапускает таймер своей фазы с полным интервалом: в фазах 3–4 — на каждом `isTurnOutputUpdate`, в фазе 2 — на каждом сигнале компакции `"started"` или `"in_progress"`.
+
+В `onDevinTurnWatchdogTrigger(session, kind)` к существующим проверкам фазы (`"llm_idle"` при `agentTurnHasOpenWork(session)`, `"open_work"` при `!session.model.hasUnfinishedToolCalls()`) добавляется защита `if (kind === "compaction" && !session.devinCompacting) { syncDevinTurnWatchdog(session); return; }` [new]: устаревший таймер компакции не отменяет ход, а лишь пересинхронизирует фазу.
+
+#### 7.2.1. Сигналы компакции (`inspectDevinCompactionSignal`) [new]
+
+Авто-сжатие контекста внутри `devin acp` (на 184k–210k токенах) идёт без чанков вывода. В мосте `0.6.132` функция `handleAgentNotification` до PLUG-528 отбрасывала все уведомления с `method !== "session/update"`, а сигналы компакции внутри `session/update` не входят в `TURN_OUTPUT_UPDATE_KINDS` — `devinIdleTimer` убивал сессию посреди компакции.
+
+1. **Чистая функция `inspectDevinCompactionSignal(method, params)` [new]** в `src/devin-dialect.js` (не затрагивает другие диалекты). Допустимые статусы — ровно пять строк: `"started"`, `"in_progress"`, `"completed"`, `"failed"`, `"cancelled"`. Возвращает `{ sessionId, status }` или `null`:
+   - **Транспорт А (top-level vendor notification):** `typeof method === "string" && /^_[^/]+\/compaction$/u.test(method)` (в том числе `_cognition.ai/compaction`), `params` — объект, `params.status` — строка из допустимых; результат `{ sessionId: typeof params.sessionId === "string" ? params.sessionId : null, status }`.
+   - **Транспорт Б (`method === "session/update"`):** при строковом `params.sessionId` и объекте `update = params.update` [new] сигналом считается любой из вариантов (результат `{ sessionId: params.sessionId, status }`):
+     - `update.sessionUpdate === "compaction_update"` со строковым `update.status` из допустимых [new];
+     - `update.sessionUpdate === "compaction_summary_chunk"` — трактуется как `status: "in_progress"` [new];
+     - `update._meta` — объект с ключом, подходящим под `/^[^/]+\/compaction$/u` (например, `"cognition.ai/compaction"`), чьё значение — объект со строковым `status` из допустимых [new].
+   - Во всех остальных случаях (другой `method`, не-объектные `params` или `update`, неизвестный или нестроковый статус, отсутствие `params.sessionId` в транспорте Б) — `null`.
+2. **Точка встраивания в `handleAgentNotification(session, method, params)`** (`scripts/vendor-acp-bridge.mjs`): **до** раннего выхода `if (method !== "session/update") { return; }` при `session.dialect?.id === "devin" && !session.stopping && !session.loading && session.providerThreadId !== ""` вычисляется `const compactionSig = inspectDevinCompactionSignal(method, params)` [new]. Сигнал принимается, если `compactionSig !== null` и `(compactionSig.sessionId === null || compactionSig.sessionId === session.providerThreadId)` [new]; сигнал чужой сессии игнорируется.
+3. **Обработка принятого сигнала:**
+   - `status === "started"` или `"in_progress"` → `session.devinCompacting = true` [new]; `"completed"`, `"failed"` или `"cancelled"` → `session.devinCompacting = false` [new];
+   - если `session.activePromptKind === "turn"` и `!session.devinCancelSent`: сигнал считается живым прогрессом агента — `session.devinIterProgress = true` [new], `clearDevinStallStreak(session.providerThreadId)`, `syncDevinTurnWatchdog(session)`;
+   - если `session.activePromptKind === "turn"` и `session.devinCancelSent`: перезапускается `armDevinCancelGraceTimer(session)` с тем же абсолютным потолком `3 * graceMs` (§7.3 п. 4);
+   - при `method !== "session/update"` после этого выполняется прежний `return;` (top-level `_cognition.ai/compaction` дальше не идёт), а `session/update` штатно продолжает разбор и публикацию по существующей ветке.
+4. **Выход из компакции без `"completed"`:** любой обычный вывод хода в `emitSessionUpdate` (`turnOutput === true`: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`) при `session.devinCompacting === true` и `!session.devinCancelSent` означает, что агент уже вернулся к основной генерации: `session.devinCompacting = false` [new] выставляется **перед** `syncDevinTurnWatchdog(session)` — **только если сам этот `rawUpdate` не несёт активного сигнала компакции** (статус `"started"` или `"in_progress"` по п. 1). Так `session/update` из `TURN_OUTPUT_UPDATE_KINDS` с `_meta["<ns>/compaction"]` в статусе `"started"` / `"in_progress"` не сбрасывает в том же пакете только что выставленный по п. 3 `devinCompacting = true`.
+5. **Зависшая компакция:** если после последнего сигнала `"started"` или `"in_progress"` прошло `getDevinCompactionMaxMs()` [new] без сигналов и вывода, срабатывает `devinCompactionTimer` [new] и ход идёт по общей процедуре §7.3–§7.4.
 
 ### 7.3. Срабатывание вотчдога и перезапуск `devinGraceTimer` с жёстким потолком
 
-При истечении `devinIdleTimer` или `devinOpenWorkTimer` (после повторной проверки условий своей фазы и `!session.stopping`):
+При истечении `devinIdleTimer`, `devinOpenWorkTimer` или `devinCompactionTimer` [new] (после повторной проверки условий своей фазы в `onDevinTurnWatchdogTrigger(session, kind)` с `kind` из `"llm_idle"`, `"open_work"`, `"compaction"` [new] и `!session.stopping`):
 
-1. Выставляются `session.devinCancelSent = true` и `session.devinCancelSentAtMs = Date.now()`, очищаются `devinIdleTimer` и `devinOpenWorkTimer`.
+1. Выставляются `session.devinCancelSent = true` и `session.devinCancelSentAtMs = Date.now()`, очищаются `devinIdleTimer`, `devinOpenWorkTimer` и `devinCompactionTimer` [new], сбрасывается `session.devinCompacting = false` [new].
 2. Мост отправляет `session.connection.notify("session/cancel", { sessionId: session.providerThreadId })` (не трогая `session.cancelRequested`).
 3. Функция `armDevinCancelGraceTimer(session)` проверяет, что вызов `session/prompt` всё ещё активен (`session.activePromptKind === "turn" && session.promptRequestPending === true && !session.stopping && !session.connection.exited`), и взводит `devinGraceTimer` на `Math.max(0, Math.min(graceMs, session.devinCancelSentAtMs + 3 * graceMs - Date.now()))`, где `graceMs = BB_DEVIN_CANCEL_GRACE_MS` (`10_000` мс) — тем самым хвостовые уведомления после `finally` или выхода процесса никогда не перевзводят таймер на отброшенной сессии.
 4. **Обработка `session/update` при `session.devinCancelSent === true`:**
    - служебные апдейты (`usage_update`, `available_commands_update`, `current_mode_update`) и `tool_call_update` со `status === "cancelled"` проходят штатно в `emitSessionUpdate`, но **не перезапускают** `devinGraceTimer`;
    - прочие события из `TURN_OUTPUT_UPDATE_KINDS` (например, `tool_call_update{status: "completed" | "failed"}` от завершённого `exec` или финальный `agent_message_chunk`) **не снимают `devinGraceTimer` насовсем и не сбрасывают `session.devinCancelSent`**, а вызывают `armDevinCancelGraceTimer(session)` — **перезапуская** `devinGraceTimer` с зажимом по абсолютному потолку `session.devinCancelSentAtMs + 3 * graceMs`. Благодаря этому если CLI проигнорировал `session/cancel`, доделал `exec` и затем завис в `GetChatMessage` (или не прислал ответ на `session/prompt`), процесс гарантированно будет убит через `graceMs` тишины и не позднее `3 * graceMs` от момента отправки `session/cancel`.
+   - сигналы компакции своей сессии на обоих транспортах (§7.2.1) при `session.devinCancelSent === true` также вызывают `armDevinCancelGraceTimer(session)` — перезапуск с тем же зажимом по абсолютному потолку, без сброса `session.devinCancelSent` и без установки `session.devinIterProgress` [new].
 5. При срабатывании `devinGraceTimer` мост вызывает `void session.connection.kill()`, отклоняя зависший `session/prompt`.
 
 ### 7.4. Точка встраивания в `runTurn` и двухступенчатое восстановление
@@ -177,12 +231,19 @@ if (session.devinCancelSent) {
 
 Единая процедура восстановления в `runTurn`:
 
-1. **Лимит ретраев на ход (`MAX_TURN_RECYCLES = 2`) и учёт вывода (`turnProducedOutput`):**
-   - на входе `runTurn` заводятся `let turnRecycleCount = 0`, `let turnProducedOutput = false`, `let stalledProviderThreadId = null` и `let savedRecoveryQueue = []`;
-   - в каждой итерации `for (;;)` база счётчика `const iterOutputBaseline = session.turnOutputCount` снимается **после** `reconcileExecutionSettings` (на новом объекте сессии), а в `finally` вокруг `await promptResult` обновляется `if (session.turnOutputCount > iterOutputBaseline) { turnProducedOutput = true; }`; финальная проверка `"ended without replying"` опирается на `!turnProducedOutput`;
-   - при каждом входе в восстановление `turnRecycleCount += 1`; если `turnRecycleCount > MAX_TURN_RECYCLES`, выполняется штатная очистка с ошибкой (`await session.connection.kill()`, `dropTurnInput`, `dropQueuedTurnInputs`, `emitSessionError`, `setActivePromptKind(session, null)`), причём `session` остаётся в `sessionsByBbThreadId` с `connection.exited === true` для будущих ходов.
-2. **Учёт `stallStreak` и `wedged-sessions.json`:**
-   - в памяти процесса моста ведётся `Map<providerThreadId, number>` (`stallStreakByProviderSession`, LRU до 200 записей); для `previousProviderThreadId = session.providerThreadId` счётчик увеличивается на `1`;
+1. **Лимиты рециклов на ход, учёт прогресса попытки (`iterMadeProgress`) и вывода (`turnProducedOutput`) [new]:**
+   - на входе `runTurn` заводятся `let turnRecycleCount = 0` (рециклы подряд без прогресса, лимит `MAX_TURN_RECYCLES = 2`), `let totalTurnRecycles = 0` [new] (рециклы за весь ход, лимит `getDevinMaxTotalTurnRecycles()` [new], по умолчанию `6`), `let turnProducedOutput = false`, `let stalledProviderThreadId = null` и `let savedRecoveryQueue = []`;
+   - в каждой итерации `for (;;)` рядом с `let shouldRecoverStall = false` заводится `let iterMadeProgress = false` [new] (объявление на уровне итерации, чтобы значение из `finally` было видно в ветке `if (shouldRecoverStall)`); база счётчика `const iterOutputBaseline = session.turnOutputCount` снимается **после** `reconcileExecutionSettings` (на новом объекте сессии);
+   - перед каждой отправкой `session/prompt` (рядом с `session.promptRequestPending = true`, в том числе при повторе после `isSessionBusyError`) сбрасываются `session.devinIterProgress = false` и `session.devinCompacting = false` [new];
+   - в `emitSessionUpdate` при `session.dialect?.id === "devin" && session.activePromptKind === "turn" && !session.devinCancelSent && turnOutput` вместе с уже существующим `clearDevinStallStreak(session.providerThreadId)` выставляется `session.devinIterProgress = true` [new]; сигнал компакции ставит тот же флаг по §7.2.1 п. 3;
+   - в `finally` вокруг `await promptResult` прогресс попытки и вывод хода фиксируются **строго раздельно**:
+     - `iterMadeProgress = session.devinIterProgress === true;` [new] — прогресс текущей попытки строго до `session.devinCancelSent`: любой до-отменный `turnOutput` в `emitSessionUpdate` при `!session.devinCancelSent` либо принятый сигнал компакции своей сессии при `!session.devinCancelSent` (§7.2.1 п. 3). Хвостовые апдейты после `session/cancel` (включая `tool_call_update{status: "cancelled" | "failed"}`) `iterMadeProgress` не выставляют: при `session.devinCancelSent === true` флаг `session.devinIterProgress` не меняется (§7.3 п. 4);
+     - для проверки пустого ответа — отдельно: `if (session.turnOutputCount > iterOutputBaseline) { turnProducedOutput = true; }`, **без опоры на `iterMadeProgress`**, чтобы сигнал компакции без ответа модели не подавлял предупреждение `"The agent ended the turn without replying"`; финальная проверка `"ended without replying"` опирается на `!turnProducedOutput`;
+   - при каждом входе в восстановление (`shouldRecoverStall === true`): если `iterMadeProgress === true`, сначала `turnRecycleCount = 0` [new] (попытка доказала живую работу модели, и этот срыв — первый подряд после прогресса); затем увеличиваются оба счётчика `turnRecycleCount += 1; totalTurnRecycles += 1;` [new];
+   - если `turnRecycleCount > MAX_TURN_RECYCLES || totalTurnRecycles > getDevinMaxTotalTurnRecycles()` [new], выполняется штатная очистка с ошибкой (`await session.connection.kill()`, `dropTurnInput`, `dropQueuedTurnInputs`, `emitSessionError`, `setActivePromptKind(session, null)`), причём текст ошибки прежний — `"Devin session stream wedged repeatedly; max turn recycles exceeded"` (обратная совместимость логов и тестов), а `session` остаётся в `sessionsByBbThreadId` с `connection.exited === true` для будущих ходов.
+2. **Учёт `stallStreak` и `wedged-sessions.json` — только для попытки без прогресса:**
+   - в памяти процесса моста ведётся `Map<providerThreadId, number>` (`stallStreakByProviderSession`, LRU до 200 записей); для `previousProviderThreadId = session.providerThreadId` счётчик увеличивается на `1` (`noteDevinStallStreak`) **только при `!iterMadeProgress`** [new] — когда от старта `session/prompt` до срабатывания вотчдога не пришло ни одного чанка вывода и ни одного сигнала компакции;
+   - при `iterMadeProgress === true` [new] сессия в базе Devin заведомо жива: `noteDevinStallStreak` и `addWedgedDevinSession` не вызываются, страйк не начисляется, и выполняется Ступень 1 (`session/load` + выбор входа по п. 4, в том числе `[bb recovery]`);
    - **Ступень 1 (`stallStreak === 1`):** `previousProviderThreadId` **не записывается** в `wedged-sessions.json`;
    - **Ступень 2 (`stallStreak >= 2`):** `previousProviderThreadId` атомарно дописывается в `~/.local/state/bb-devin/wedged-sessions.json` (LRU до 200 записей; редкая гонка параллельного чтения-модификации-записи между несколькими воркерами принята как безопасная).
 3. **Читатель `wedged-sessions.json` и накопление последнего сообщения при реплее (`startAgentSession`):**
@@ -199,7 +260,17 @@ if (session.devinCancelSent) {
        - иначе вычисляется текст отправленного пользовательского ввода по точной сигнатуре SDK `0.6.132` `buildPromptContentBlocks(session, pending.input)` с сохранением `session.pendingInstructions` (`const savedPendingInstructions = session.pendingInstructions; session.pendingInstructions = void 0; try { blocks = buildPromptContentBlocks(session, pending.input); } finally { session.pendingInstructions = savedPendingInstructions; }`), склеивается `sentText = blocks.filter((b) => b.type === "text").map((b) => b.text).join("").trim()`, а из накопленного реплея срезается возможный ведущий блок системных инструкций первого хода `replayedNormalized = (session.replayedLastUserTurnText ?? "").replace(/^\s*<system_instructions>[\s\S]*?<\/system_instructions>\s*/, "").trim()`. При строгом совпадении `sentText.length > 0 && replayedNormalized === sentText` используется `{ ...pending, input: [{ type: "text", text: "[bb recovery] Предыдущий ответ прервался из-за зависания стрима CLI. Продолжи выполнение последнего запроса без повторения уже завершённых шагов.", mentions: [] }], requestId: null, alreadyAccepted: true }`; иначе (включая пустой реплей без `user_message_chunk`) повторяется `{ ...pending, requestId: null, alreadyAccepted: true }` с полным исходным `pending.input`;
        - **Правило формы входа (PLUG-311):** синтетический вход восстановления (`[bb recovery] …`) обязан иметь ту же форму, что вход, прошедший `promptInputSchema`, включая `mentions: []`; без него `textWithBbSkillCommandsSpelledOut` падает с TypeError и ход завершается «Provider error»;
      - если `contextLost === true` (новая пустая сессия `session/new`): повторяется `{ ...pending, requestId: null, alreadyAccepted: true }` с полным исходным `pending.input`, а вся очередь `session.queuedInputs` сохраняется следом.
-5. **Самоисцеление:** строго внутри `emitSessionUpdate(session, update, rawUpdate)` при `session.activePromptKind === "turn"`, `!session.devinCancelSent` и `isTurnOutputUpdate(update) === true` счётчик `stallStreak` для `session.providerThreadId` сбрасывается в `0`, а при наличии этого `sessionId` в `wedged-sessions.json` он удаляется оттуда.
+5. **Самоисцеление:** строго внутри `emitSessionUpdate(session, update, rawUpdate)` при `session.activePromptKind === "turn"`, `!session.devinCancelSent` и `isTurnOutputUpdate(update) === true` счётчик `stallStreak` для `session.providerThreadId` сбрасывается в `0`, а при наличии этого `sessionId` в `wedged-sessions.json` он удаляется оттуда. То же делает принятый сигнал компакции своей сессии до `session/cancel` (§7.2.1 п. 3) [new].
+6. **Совместимость с действующими сценариями (PLUG-528) [new]:** в сценариях «повторный срыв подряд → Ступень 2» и «третий срыв подряд → `MAX_TURN_RECYCLES`» (E2E-тесты 9 и 10, §10 п. 3) зависшие попытки не дают ни одного чанка (`iterMadeProgress === false`) [new], поэтому `turnRecycleCount`, `stallStreak` и запись в `wedged-sessions.json` работают в них ровно как до PLUG-528. Потолок `totalTurnRecycles` [new] достижим только циклом попыток с прогрессом («1 чанк → зависание»), который иначе никогда не упёрся бы в `MAX_TURN_RECYCLES`.
+
+### 7.5. Новые символы и файлы PLUG-528
+
+- `plugins/bb-plugin-provider-devin/src/devin-dialect.js`: `getDevinCompactionMaxMs` [new], `getDevinMaxTotalTurnRecycles` [new], `inspectDevinCompactionSignal` [new]; новое значение по умолчанию `getDevinLlmIdleMs()` — `300000`.
+- Поля сессии: `devinCompactionTimer` [new], `devinCompacting` [new], `devinIterProgress` [new]; локальные переменные `runTurn`: `totalTurnRecycles` [new], `iterMadeProgress` [new]; вид срабатывания вотчдога `"compaction"` [new].
+- Переменные окружения: `BB_DEVIN_COMPACTION_MAX_MS` [new], `BB_DEVIN_MAX_TOTAL_TURN_RECYCLES` [new].
+- Внешний wire-контракт Devin ACP: `_cognition.ai/compaction` [new], `compaction_update` [new], `compaction_summary_chunk` [new], ключ `_meta["cognition.ai/compaction"]` [new].
+- Документы: `docs/adr/0075-devin-swe21-watchdog-compaction-and-recovery.md` [new], `docs/specs/acceptance/PLUG-528.md` [new].
+- Внедрение: `plugins/bb-plugin-provider-devin/scripts/vendor-acp-bridge.mjs` с пересборкой `plugins/bb-plugin-provider-devin/src/vendor/acp-bridge.js` (`npm run vendor`), тесты — §10, таблица переменных окружения `plugins/bb-plugin-provider-devin/README.md` — §10 п. 7; зависимости `package.json` не меняются (`@get-bb/plugin-sdk` остаётся `0.6.132`).
 
 ## 8. Права доступа и атомарность локального состояния
 
@@ -256,7 +327,10 @@ if (session.devinCancelSent) {
    - классификация субагентов Devin в `delegation`;
    - сохранение инструкций треда с правами `0600` и каталогом `0700` при уникальных временных файлах;
    - `applyDevinAcpSessionMode` (включая защитные строки `"workspace-write"` и `"auto"`, обновление `configOptions` и fail-open);
-   - мягкая очередь `[bb system]` / `[orchestrator]` без `requestSteerCancel`.
+   - мягкая очередь `[bb system]` / `[orchestrator]` без `requestSteerCancel`;
+   - **(PLUG-528, P1) [new]** дефолты и переопределения таймаутов: `getDevinLlmIdleMs()` без env — `300000`, `BB_DEVIN_LLM_IDLE_MS` переопределяет, `BB_DEVIN_TURN_IDLE_MS` — резерв при пустой `BB_DEVIN_LLM_IDLE_MS`, нечисловые, нулевые и отрицательные значения дают дефолт; `getDevinCompactionMaxMs()` [new] — `600000` и переопределение `BB_DEVIN_COMPACTION_MAX_MS` [new]; `getDevinMaxTotalTurnRecycles()` [new] — `6`, целое `>= MAX_TURN_RECYCLES` из `BB_DEVIN_MAX_TOTAL_TURN_RECYCLES` [new] принимается, дробное, нечисловое или меньшее `MAX_TURN_RECYCLES` — дефолт;
+   - **(PLUG-528) [new]** матрица `inspectDevinCompactionSignal` [new] по §7.2.1 п. 1: транспорт А для каждого из пяти статусов и без `sessionId` (→ `sessionId: null`), транспорт Б для `compaction_update` [new], `compaction_summary_chunk` [new] (→ `"in_progress"`) и `_meta["cognition.ai/compaction"]` [new]; `null` для неизвестного статуса, не-объектных `params`, метода без ведущего `_` или с лишним сегментом пути, обычного `agent_message_chunk` и `session/update` без `sessionId`;
+   - **(PLUG-528, P6) [new]** `disarmDevinTurnWatchdog` очищает все четыре таймера включая `devinCompactionTimer` [new] и сбрасывает `devinCompacting` [new].
 3. **`scripts/acp-bridge-e2e.test.mjs` (реальный спавн `host.ts` / вендорного моста поверх дочернего фейкового ACP-агента по stdio JSON-RPC):**
    - длинный открытый `tool_call` дольше `BB_DEVIN_LLM_IDLE_MS` успешно завершается без срабатывания `devinIdleTimer`;
    - зависший открытый `tool_call` без ожидания человека срабатывает по `BB_DEVIN_OPEN_WORK_MAX_MS`;
@@ -268,7 +342,16 @@ if (session.devinCancelSent) {
    - сбой спавна нового процесса при пересборке внутри восстановления: однократная штатная ошибка без повторного цикла и с корректным отклонением элементов очереди через `dropTurnInput`;
    - повторный срыв подряд переводит сессию на Ступень 2 (`wedged-sessions.json` + `session/new` + `contextLost: true` + переигрывание исходного ввода), а последующий `thread/resume` этого `providerThreadId` сразу обходит `session/load`;
    - третий срыв подряд в одном ходе останавливается по `MAX_TURN_RECYCLES = 2` со штатной ошибкой, после чего следующий пользовательский `turn/start` в том же треде штатно проходит и пересобирает сессию;
-   - после нормального завершения хода ни один таймер вотчдога не остаётся активным.
+   - после нормального завершения хода ни один таймер вотчдога не остаётся активным;
+   - **новые сценарии PLUG-528 [new]** (нумерация продолжает существующие тесты; таймауты масштабированы через env, точные условия — в [договоре приёмки PLUG-528](acceptance/PLUG-528.md) [new]):
+     - длинная буферизованная генерация (тишина длиннее прежнего порога в масштабе, но короче `BB_DEVIN_LLM_IDLE_MS`, затем большой `tool_call` записи) завершается без `session/cancel` (P2);
+     - top-level `_cognition.ai/compaction` [new] `started` → тишина длиннее `BB_DEVIN_LLM_IDLE_MS` → `completed` → ответ модели без `session/cancel` (P3а);
+     - то же на транспорте `session/update` для `compaction_update` [new], `compaction_summary_chunk` [new] и `_meta["cognition.ai/compaction"]` [new]; сигнал с чужим `sessionId` не останавливает `devinIdleTimer` (P3б);
+     - зависшая компакция дольше `BB_DEVIN_COMPACTION_MAX_MS` [new] даёт `session/cancel` и Ступень 1 без записи в `wedged-sessions.json` (P3в);
+     - после Ступени 2 новая сессия выдаёт вывод и один раз зависает: Ступень 1 для новой сессии вместо ошибки `MAX_TURN_RECYCLES` (P4а);
+     - цикл «1 чанк → зависание» останавливается на `BB_DEVIN_MAX_TOTAL_TURN_RECYCLES` [new] с прежним текстом ошибки (P4б);
+     - попытка 1 с выводом и зависанием, попытка 2 (`session/load`) без вывода: сессия не попадает в `wedged-sessions.json`, попытка 3 снова идёт через `session/load` (P5); хвостовой `tool_call_update{status: "cancelled"}`, присланный агентом уже после `session/cancel` на попытке без до-отменного вывода, не даёт `iterMadeProgress === true` [new] и штатно начисляет страйк `stallStreak` (P5);
+     - `thread/stop` во время активной компакции и штатное завершение хода после компакции не оставляют взведённый `devinCompactionTimer` [new] (P6).
 4. **`scripts/subagent-gate.test.mjs`:**
    - JSONC с начальными `//` и `/* { } */` комментариями, отсутствующий конфиг, симлинкованный `config.json`, сохранение прав и атомарный round-trip.
 5. **Python-тесты (`devin-hooks/*.test.py`):**
@@ -276,7 +359,8 @@ if (session.devinCancelSent) {
    - `bb_instructions.test.py`: инжекция после компакции, права `0700`/`0600`, запрет `chmod` на внешний каталог при `DEVIN_BB_LOG=/tmp/...`;
    - `no_blocking_wait.test.py`: блокировка `sleep >= 5` / `poll` и устойчивость к строковому `tool_input`;
    - `install.test.py`: `--check` без `subagents_enabled` и при отсутствующем `config.json`, чтение JSONC с комментариями и создание `.bak`, сохранение симлинка и прав файла, единый `matcher`.
-6. **Сборка и типизация:** `npx tsc --noEmit`, `npm run vendor`, `bb plugin build`, `scripts/check-changed-plugins.sh`.
+6. **Сборка и типизация:** `npx tsc --noEmit`, `npm run vendor`, `bb plugin build`, `scripts/check-changed-plugins.sh`. После `npm run vendor` вендорный файл синхронен с генератором: `git diff --exit-code -- src/vendor/acp-bridge.js` пуст (PLUG-528, P6) [new].
+7. **Документация плагина (PLUG-528, этап реализации) [new]:** в таблице переменных окружения `plugins/bb-plugin-provider-devin/README.md` для `BB_DEVIN_LLM_IDLE_MS` / `BB_DEVIN_TURN_IDLE_MS` указан дефолт `300000`, добавлены строки `BB_DEVIN_COMPACTION_MAX_MS` [new] (`600000`, потолок фазы компакции) и `BB_DEVIN_MAX_TOTAL_TURN_RECYCLES` [new] (`6`, суммарный потолок рециклов хода, целое не меньше `2`).
 
 ## 11. Миграция субагентов на SWE-2.1 (PLUG-438)
 
