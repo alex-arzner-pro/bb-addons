@@ -1873,7 +1873,7 @@ test("PLUG-504 (P1) L2 size compaction fires strictly in [due, cold) without har
   }
 });
 
-test("PLUG-504 (P2) visible root Class B threads compact once before sleep without pings or L3 and wake on next owner turn", async () => {
+test("PLUG-504 (P2) visible root Class B threads without human turn compact once before sleep, ignore L3, and enter Phase 1 warm pings after waking on owner turn", async () => {
   const variants: Array<{ id: string; role?: string; source?: "owner" | "hook"; expectedRole: string }> = [
     { id: "root-exec", role: "executor", source: "owner", expectedRole: "executor" },
     { id: "root-aud", role: "auditor", source: "hook", expectedRole: "auditor" },
@@ -1882,7 +1882,8 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     { id: "root-no-row", expectedRole: "none" },
   ];
 
-  // Part 1: [due, cold) warm compaction before sleep + wake on next owner turn + second cycle
+  // Part 1: without human turn -> [due, cold) warm compaction before sleep;
+  // wake on next owner turn -> records last_human_turn_at and gets warm ping (Phase 1, PLUG-529) on next [due, cold)
   for (const v of variants) {
     const ctx = createCtx();
     if (v.role && v.source) ctx.store.setThreadRole(v.id, v.role, v.source);
@@ -1903,12 +1904,13 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     fresh.contexts.set(v.id, 800000);
     fresh.addEvents(v.id, [ev(1, "turn/completed", T0, { status: "completed" }, "t-1")]);
 
-    // (b) onThreadIdle registers Class B in keepalive_state as warm
+    // (b) onThreadIdle registers Class B in keepalive_state as warm (no human request -> last_human_turn_at is null)
     await fresh.service.onThreadIdle({ id: v.id });
     const reg = fresh.store.keepAliveGet(v.id);
     assert.ok(reg, `${v.id}: registered after onThreadIdle`);
     assert.equal(reg.mode, "warm");
     assert.equal(reg.role, v.expectedRole);
+    assert.equal(reg.last_human_turn_at, null, `${v.id}: no human request in journal -> last_human_turn_at is null`);
 
     // (c) Before due (even at 800k tokens): 0 compacts, 0 sends
     fresh.advance(54 * MIN);
@@ -1916,11 +1918,11 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     assert.equal(fresh.compacts.length, 0, `${v.id}: 0 compacts before due`);
     assert.equal(fresh.sends.length, 0, `${v.id}: 0 sends before due`);
 
-    // (d) In [due, cold): 1 warm compact (no-open-work), mode = asleep, 0 sends
+    // (d) In [due, cold) without human turn: 1 warm compact (no-open-work), mode = asleep, 0 sends
     fresh.advance(MIN);
     await fresh.service.keepAlivePass();
     assert.equal(fresh.compacts.length, 1, `${v.id}: 1 warm compact at due`);
-    assert.equal(fresh.sends.length, 0, `${v.id}: 0 pings ever`);
+    assert.equal(fresh.sends.length, 0, `${v.id}: 0 pings without human turn`);
     const asleepState = fresh.store.keepAliveGet(v.id)!;
     assert.equal(asleepState.mode, "asleep");
     assert.equal(asleepState.sleep_reason, "no-open-work");
@@ -1938,7 +1940,9 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     await fresh.service.onThreadIdle({ id: v.id });
     assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "asleep", `${v.id}: compact turn does not wake`);
 
-    // (f) Next real owner turn wakes back to warm, then next [due, cold) compacts once again
+    // (f) Next real owner turn wakes back to warm, records last_human_turn_at,
+    // and in next [due, cold) receives a warm ping (Phase 1, PLUG-529), not compaction
+    fresh.contexts.set(v.id, 150_000);
     fresh.advance(10 * MIN);
     const ownerReqAt = fresh.now();
     const ownerEndAt = ownerReqAt + 2000;
@@ -1952,13 +1956,16 @@ test("PLUG-504 (P2) visible root Class B threads compact once before sleep witho
     const woken = fresh.store.keepAliveGet(v.id)!;
     assert.equal(woken.mode, "warm", `${v.id}: wakes on next owner turn`);
     assert.equal(woken.turn_end_at, ownerEndAt);
+    assert.equal(woken.last_human_turn_at, ownerReqAt, `${v.id}: owner wake updates last_human_turn_at`);
     assert.ok(fresh.store.eventsForSummary(0).some((e) => e.kind === "keepalive.wake" && e.payload.includes('"reason":"turn"')));
 
     fresh.advance(55 * MIN);
     await fresh.service.keepAlivePass();
-    assert.equal(fresh.compacts.length, 2, `${v.id}: compacts again in next [due, cold)`);
-    assert.equal(fresh.sends.length, 0, `${v.id}: still 0 sends`);
-    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "asleep");
+    assert.equal(fresh.compacts.length, 1, `${v.id}: no sleep compaction in Phase 1 after owner wake`);
+    assert.equal(fresh.sends.length, 1, `${v.id}: warm ping in next [due, cold) after owner wake`);
+    assert.equal(fresh.sends[0]!.threadId, v.id);
+    assert.ok(fresh.sends[0]!.text.startsWith("[orchestrator:keepalive]"));
+    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "warm");
   }
 
   // Part 2 (d + e): L1 stage 1 at 88% fires strictly inside [due, cold) -> 1 compact (reason: limit), asleep;
@@ -2420,7 +2427,7 @@ test("PLUG-509 (P4) Class A threads with fresh human turn keep warm pings up to 
   assert.equal(pureSt.mode, "asleep");
   assert.equal(pureSt.sleep_reason, "max-warm");
 
-  // Class B unchanged: 0 pings, sleeps with no-open-work on first due even with fresh human turn
+  // Class B with fresh human turn (PLUG-529): enters Phase 1 warm ping instead of premature sleep
   const ctxB = createCtx({ profiles: profile45 });
   ctxB.store.setThreadRole("t-class-b", "executor", "owner");
   ctxB.addThread("t-class-b", { providerId: "prov-alpha" });
@@ -2431,12 +2438,29 @@ test("PLUG-509 (P4) Class A threads with fresh human turn keep warm pings up to 
     ev(3, "turn/completed", T0 + 2, { status: "completed" }, "turn-b1"),
   ]);
   await ctxB.service.onThreadIdle({ id: "t-class-b" });
+  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.last_human_turn_at, T0);
   ctxB.advance(40 * MIN + 2);
   await ctxB.service.keepAlivePass();
-  assert.equal(ctxB.sends.length, 0, "Class B gets 0 pings");
-  assert.equal(ctxB.compacts.length, 1, "Class B compacts on first due");
-  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.mode, "asleep");
-  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.sleep_reason, "no-open-work");
+  assert.equal(ctxB.sends.length, 1, "Class B with fresh human turn gets Phase 1 warm ping");
+  assert.equal(ctxB.compacts.length, 0, "Class B with fresh human turn does not compact on first due");
+  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.mode, "warm");
+
+  // Class B without human turn after keepalive_installed_at: still sleeps with no-open-work on first due
+  const ctxBNoHuman = createCtx({ profiles: profile45 });
+  ctxBNoHuman.store.setThreadRole("t-class-b-nh", "executor", "owner");
+  ctxBNoHuman.addThread("t-class-b-nh", { providerId: "prov-alpha" });
+  ctxBNoHuman.contexts.set("t-class-b-nh", 150_000);
+  ctxBNoHuman.addEvents("t-class-b-nh", [
+    ev(1, "turn/completed", T0 + 2, { status: "completed" }, "turn-b-nh"),
+  ]);
+  await ctxBNoHuman.service.onThreadIdle({ id: "t-class-b-nh" });
+  assert.equal(ctxBNoHuman.store.keepAliveGet("t-class-b-nh")?.last_human_turn_at, null);
+  ctxBNoHuman.advance(40 * MIN + 2);
+  await ctxBNoHuman.service.keepAlivePass();
+  assert.equal(ctxBNoHuman.sends.length, 0, "Class B without human turn gets 0 pings");
+  assert.equal(ctxBNoHuman.compacts.length, 1, "Class B without human turn compacts on first due");
+  assert.equal(ctxBNoHuman.store.keepAliveGet("t-class-b-nh")?.mode, "asleep");
+  assert.equal(ctxBNoHuman.store.keepAliveGet("t-class-b-nh")?.sleep_reason, "no-open-work");
 });
 
 test("PLUG-509 (P5) compactAtTokens null with compactOnSleep false guarantees zero threads.compact calls across all Class A and Class B scenarios", async () => {
@@ -2487,6 +2511,44 @@ test("PLUG-509 (P5) compactAtTokens null with compactOnSleep false guarantees ze
   assert.equal(ctxA.store.keepAliveGet("a-warm")?.mode, "asleep");
   assert.equal(ctxA.store.keepAliveGet("a-warm")?.sleep_reason, "max-warm");
   assert.equal(ctxA.compacts.length, 0);
+
+  // Scenario 1b (PLUG-529): Class B — active dialog (< due), Phase 1 warm pings on due, max-warm sleep (all with 900k tokens)
+  const ctxBWarm = createCtx({ profiles: noCompactProfiles });
+  ctxBWarm.store.setThreadRole("b-warm", "none", "hook");
+  ctxBWarm.addThread("b-warm", { providerId: "prov-alpha" });
+  ctxBWarm.contexts.set("b-warm", 900_000);
+  let seqB = 1;
+  ctxBWarm.addEvents("b-warm", [
+    request(seqB++, T0, "owner start in class B", "req-p5-b"),
+    ev(seqB++, "turn/input/accepted", T0 + 1, { clientRequestId: "req-p5-b" }, "t-p5-b"),
+    ev(seqB++, "turn/completed", T0 + 2, { status: "completed" }, "t-p5-b"),
+  ]);
+  await ctxBWarm.service.onThreadIdle({ id: "b-warm" });
+  ctxBWarm.advance(10 * MIN);
+  await ctxBWarm.service.keepAlivePass(); // < due
+  assert.equal(ctxBWarm.compacts.length, 0);
+
+  for (let i = 1; i <= 2; i++) {
+    const due = T0 + 2 + i * 40 * MIN;
+    ctxBWarm.advance(due - ctxBWarm.now());
+    await ctxBWarm.service.keepAlivePass();
+    assert.equal(ctxBWarm.sends.length, i, `Class B warm ping #${i} under compactAtTokens:null + compactOnSleep:false`);
+    assert.equal(ctxBWarm.compacts.length, 0);
+    ctxBWarm.addEvents("b-warm", [
+      request(seqB++, due - 5, "[orchestrator:keepalive] ping", `req-p5-b-ping-${i}`),
+      ev(seqB++, "turn/input/accepted", due - 2, { clientRequestId: `req-p5-b-ping-${i}` }, `t-p5-bp-${i}`),
+      ev(seqB++, "turn/completed", due, { status: "completed" }, `t-p5-bp-${i}`),
+    ]);
+    await ctxBWarm.service.onThreadIdle({ id: "b-warm" });
+  }
+  ctxBWarm.advance(40 * MIN); // 120m >= maxWarmHours (2h)
+  await ctxBWarm.service.keepAlivePass();
+  assert.equal(ctxBWarm.store.keepAliveGet("b-warm")?.mode, "asleep");
+  assert.equal(ctxBWarm.store.keepAliveGet("b-warm")?.sleep_reason, "max-warm");
+  assert.equal(ctxBWarm.compacts.length, 0);
+  assert.ok(ctxBWarm.store.eventsForSummary(0).some((e) =>
+    e.kind === "keepalive.sleep" && e.payload.includes('"reason":"max-warm"') && e.payload.includes('"compactRequested":false'),
+  ));
 
   // Scenario 2: Class A no-open-work sleep (no human turn, no tasks) + Class B no-open-work sleep
   const ctxNoWork = createCtx({ profiles: noCompactProfiles });
@@ -2659,4 +2721,509 @@ test("PLUG-523 (C1) KeepAlive registers only the marked handoff successor", asyn
   ctx.store.metaSet("handoff_role:handoff-root", JSON.stringify({ via: "attachment", source: "source", at: T0 }));
   await ctx.service.onThreadIdle({ id: "handoff-root" });
   assert.ok(ctx.store.keepAliveGet("handoff-root"));
+});
+
+// ---------------------------------------------------------------------------
+// PLUG-529 acceptance tests (K1, K2, K3, K4; §36.12 test 50)
+// ---------------------------------------------------------------------------
+
+test("PLUG-529 (K1) Phase 1 warms all 5 Class B visible root variants within maxWarmHours with auto-markRead and ping_in_flight guards", async () => {
+  const variants: Array<{ id: string; role?: string; source?: "owner" | "hook"; expectedRole: string }> = [
+    { id: "k1-exec", role: "executor", source: "owner", expectedRole: "executor" },
+    { id: "k1-aud", role: "auditor", source: "hook", expectedRole: "auditor" },
+    { id: "k1-res", role: "researcher", source: "hook", expectedRole: "researcher" },
+    { id: "k1-none", role: "none", source: "hook", expectedRole: "none" },
+    { id: "k1-no-row", expectedRole: "none" },
+  ];
+  const profile45 = {
+    "prov-alpha": {
+      ttlMinutes: 45,
+      marginMinutes: 5,
+      minContextTokens: 1000,
+      maxWarmHours: 3,
+      compactAtTokens: 700_000,
+      compactOnSleep: true,
+    },
+  };
+
+  for (const v of variants) {
+    const ctx = createCtx({ profiles: profile45 });
+    if (v.role && v.source) ctx.store.setThreadRole(v.id, v.role, v.source);
+    ctx.addThread(v.id, { providerId: "prov-alpha", lastReadAt: T0 + 10, latestAttentionAt: T0 + 2 });
+    ctx.contexts.set(v.id, 150_000);
+
+    let seq = 1;
+    const humanReqAt = T0;
+    const humanEndAt = T0 + 2;
+    ctx.addEvents(v.id, [
+      ev(seq++, "client/turn/requested", humanReqAt, {
+        requestId: `req-h1-${v.id}`,
+        initiator: "user",
+        input: [{ type: "text", text: "let us review this feature", mentions: [] }],
+      }),
+      ev(seq++, "turn/input/accepted", T0 + 1, { clientRequestId: `req-h1-${v.id}` }, "turn-h1"),
+      ev(seq++, "turn/completed", humanEndAt, { status: "completed" }, "turn-h1"),
+    ]);
+
+    // First lazy registration (!state) records last_human_turn_at immediately
+    await ctx.service.onThreadIdle({ id: v.id });
+    const reg = ctx.store.keepAliveGet(v.id)!;
+    assert.ok(reg, `${v.id}: registered on first onThreadIdle`);
+    assert.equal(reg.role, v.expectedRole);
+    assert.equal(reg.mode, "warm");
+    assert.equal(reg.last_human_turn_at, humanReqAt, `${v.id}: ensureState sets last_human_turn_at`);
+    const initialLastEventAt = reg.last_event_at;
+
+    // Before due (+39m): 0 pings, 0 compacts
+    ctx.advance(39 * MIN);
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.sends.length, 0, `${v.id}: 0 pings before due`);
+    assert.equal(ctx.compacts.length, 0, `${v.id}: 0 compacts before due`);
+
+    // Series of [due, cold) windows at 40m, 80m, 120m, 160m (< 3h = 180m)
+    for (let pingIdx = 1; pingIdx <= 4; pingIdx++) {
+      const targetDue = humanEndAt + pingIdx * 40 * MIN;
+      const isUnread = pingIdx === 4;
+      const dto = ctx.threads.get(v.id)!;
+      if (isUnread) {
+        dto.lastReadAt = targetDue - 10_000;
+        dto.latestAttentionAt = targetDue - 1_000;
+      } else {
+        dto.lastReadAt = targetDue;
+        dto.latestAttentionAt = targetDue - 1_000;
+      }
+
+      ctx.advance(targetDue - ctx.now());
+      await ctx.service.keepAlivePass();
+      assert.equal(ctx.sends.length, pingIdx, `${v.id}: warm ping #${pingIdx} at +${pingIdx * 40}m`);
+      assert.equal(ctx.compacts.length, 0, `${v.id}: 0 compacts in Phase 1 at ping #${pingIdx}`);
+      const sentText = ctx.sends[pingIdx - 1]!.text;
+      assert.ok(sentText.startsWith("[orchestrator:keepalive]"), `${v.id}: ping starts with keepalive prefix`);
+      assert.ok(sentText.includes(t("keepalive.noChanges")), `${v.id}: Class B summary is noChanges`);
+
+      const inFlight = ctx.store.keepAliveGet(v.id)!;
+      assert.equal(inFlight.mode, "warm");
+      assert.equal(inFlight.ping_in_flight, 1, `${v.id}: ping_in_flight set during ping #${pingIdx}`);
+
+      // While ping_in_flight is set, another pass sends 0 duplicate pings (rules 5 & 15)
+      await ctx.service.keepAlivePass();
+      assert.equal(ctx.sends.length, pingIdx, `${v.id}: no duplicate ping while ping_in_flight=1`);
+
+      // Ping turn finishes -> onThreadIdle resets flags, calls markRead iff read before ping, preserves timestamps
+      const markReadsBefore = ctx.markReads.length;
+      const pingEnd = targetDue;
+      ctx.addEvents(v.id, [
+        request(seq++, pingEnd - 5, sentText, `req-ping-${pingIdx}`),
+        ev(seq++, "turn/input/accepted", pingEnd - 2, { clientRequestId: `req-ping-${pingIdx}` }, `turn-p-${pingIdx}`),
+        ev(seq++, "turn/completed", pingEnd, { status: "completed" }, `turn-p-${pingIdx}`),
+      ]);
+      await ctx.service.onThreadIdle({ id: v.id });
+
+      assert.equal(
+        ctx.markReads.length,
+        isUnread ? markReadsBefore : markReadsBefore + 1,
+        `${v.id}: ping #${pingIdx} markRead=${!isUnread}`,
+      );
+      const afterIdle = ctx.store.keepAliveGet(v.id)!;
+      assert.equal(afterIdle.ping_in_flight, 0, `${v.id}: ping_in_flight cleared after ping #${pingIdx}`);
+      assert.equal(afterIdle.was_read, 0, `${v.id}: was_read cleared`);
+      assert.equal(afterIdle.ping_changed, 0, `${v.id}: ping_changed cleared`);
+      assert.equal(ctx.store.metaGet(`keepalive_ping_trigger:${v.id}`), "", `${v.id}: trigger cleared`);
+      assert.equal(afterIdle.last_human_turn_at, humanReqAt, `${v.id}: ping does not shift last_human_turn_at`);
+      assert.equal(afterIdle.last_event_at, initialLastEventAt, `${v.id}: ping does not shift last_event_at`);
+      assert.equal(afterIdle.turn_end_at, pingEnd, `${v.id}: turn_end_at updated to ping completion`);
+    }
+  }
+
+  // Also verify 60/5 profile with maxWarmHours: 12 on 55m and 110m boundaries
+  const ctx60 = createCtx({
+    profiles: {
+      "prov-alpha": {
+        ttlMinutes: 60,
+        marginMinutes: 5,
+        minContextTokens: 1000,
+        maxWarmHours: 12,
+        compactAtTokens: 700_000,
+        compactOnSleep: true,
+      },
+    },
+  });
+  ctx60.store.setThreadRole("k1-60-none", "none", "hook");
+  ctx60.addThread("k1-60-none", { providerId: "prov-alpha" });
+  ctx60.contexts.set("k1-60-none", 150_000);
+  let seq60 = 1;
+  ctx60.addEvents("k1-60-none", [
+    request(seq60++, T0, "regular chat", "req-60-1"),
+    ev(seq60++, "turn/input/accepted", T0 + 1, { clientRequestId: "req-60-1" }, "t-60-1"),
+    ev(seq60++, "turn/completed", T0 + 2, { status: "completed" }, "t-60-1"),
+  ]);
+  await ctx60.service.onThreadIdle({ id: "k1-60-none" });
+  ctx60.advance(54 * MIN);
+  await ctx60.service.keepAlivePass();
+  assert.equal(ctx60.sends.length, 0);
+  for (let i = 1; i <= 2; i++) {
+    const due = T0 + 2 + i * 55 * MIN;
+    ctx60.advance(due - ctx60.now());
+    await ctx60.service.keepAlivePass();
+    assert.equal(ctx60.sends.length, i, `60/5 ping #${i} at +${i * 55}m`);
+    assert.equal(ctx60.compacts.length, 0);
+    ctx60.addEvents("k1-60-none", [
+      request(seq60++, due - 5, ctx60.sends[i - 1]!.text, `req-60-p-${i}`),
+      ev(seq60++, "turn/input/accepted", due - 2, { clientRequestId: `req-60-p-${i}` }, `t-60-p-${i}`),
+      ev(seq60++, "turn/completed", due, { status: "completed" }, `t-60-p-${i}`),
+    ]);
+    await ctx60.service.onThreadIdle({ id: "k1-60-none" });
+  }
+  assert.equal(ctx60.store.keepAliveGet("k1-60-none")?.mode, "warm");
+});
+
+test("PLUG-529 (K2) Phase 2 compacts once and sleeps with max-warm strictly after maxWarmHours for all 5 Class B variants, then wakes on next human turn", async () => {
+  const variants: Array<{ id: string; role?: string; source?: "owner" | "hook" }> = [
+    { id: "k2-exec", role: "executor", source: "owner" },
+    { id: "k2-aud", role: "auditor", source: "hook" },
+    { id: "k2-res", role: "researcher", source: "hook" },
+    { id: "k2-none", role: "none", source: "hook" },
+    { id: "k2-no-row" },
+  ];
+  const profile45 = {
+    "prov-alpha": {
+      ttlMinutes: 45,
+      marginMinutes: 5,
+      minContextTokens: 1000,
+      maxWarmHours: 3,
+      compactAtTokens: 700_000,
+      compactOnSleep: true,
+    },
+  };
+
+  for (const v of variants) {
+    const ctx = createCtx({
+      profiles: profile45,
+      usage: { "prov-alpha": { status: "ok", windows: [{ label: "five-hour", usedPercent: 10, resetsAt: null }] } },
+    });
+    if (v.role && v.source) ctx.store.setThreadRole(v.id, v.role, v.source);
+    ctx.addThread(v.id, { providerId: "prov-alpha" });
+    ctx.contexts.set(v.id, 150_000);
+    let seq = 1;
+    ctx.addEvents(v.id, [
+      request(seq++, T0, "owner starts thread", `req-k2-h1-${v.id}`),
+      ev(seq++, "turn/input/accepted", T0 + 1, { clientRequestId: `req-k2-h1-${v.id}` }, "turn-k2-h1"),
+      ev(seq++, "turn/completed", T0 + 2, { status: "completed" }, "turn-k2-h1"),
+    ]);
+    await ctx.service.onThreadIdle({ id: v.id });
+
+    // Phase 1: 4 warm pings at 40m, 80m, 120m, 160m (< 180m)
+    for (let i = 1; i <= 4; i++) {
+      const due = T0 + 2 + i * 40 * MIN;
+      ctx.advance(due - ctx.now());
+      await ctx.service.keepAlivePass();
+      ctx.addEvents(v.id, [
+        request(seq++, due - 5, "[orchestrator:keepalive] ping", `req-k2-p-${i}`),
+        ev(seq++, "turn/input/accepted", due - 2, { clientRequestId: `req-k2-p-${i}` }, `turn-k2-p-${i}`),
+        ev(seq++, "turn/completed", due, { status: "completed" }, `turn-k2-p-${i}`),
+      ]);
+      await ctx.service.onThreadIdle({ id: v.id });
+    }
+    assert.equal(ctx.sends.length, 4, `${v.id}: 4 warm pings in Phase 1`);
+    assert.equal(ctx.compacts.length, 0, `${v.id}: 0 compacts in Phase 1`);
+
+    // Phase 2: first [due, cold) past 3h (200m >= 180m) -> 0 new pings, 1 compact, asleep with max-warm
+    ctx.advance(40 * MIN);
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.sends.length, 4, `${v.id}: 0 new pings after maxWarmHours`);
+    assert.equal(ctx.compacts.length, 1, `${v.id}: exactly 1 warm compact on Phase 2 sleep`);
+    const asleep = ctx.store.keepAliveGet(v.id)!;
+    assert.equal(asleep.mode, "asleep");
+    assert.equal(asleep.sleep_reason, "max-warm");
+    assert.ok(ctx.store.eventsForSummary(0).some((e) =>
+      e.kind === "keepalive.compact" && e.payload.includes('"reason":"max-warm"') && e.payload.includes('"outcome":"requested"'),
+    ), `${v.id}: keepalive.compact reason=max-warm recorded`);
+    assert.ok(ctx.store.eventsForSummary(0).some((e) =>
+      e.kind === "keepalive.sleep" && e.payload.includes('"reason":"max-warm"') && e.payload.includes('"compactRequested":true'),
+    ), `${v.id}: keepalive.sleep reason=max-warm recorded`);
+
+    // Confirm compaction in journal + idle -> stays asleep, compact markers cleared
+    const cAt = ctx.now() + 1000;
+    ctx.advance(2000);
+    ctx.addEvents(v.id, [
+      compactRequest(seq++, cAt, `req-k2-c-${v.id}`),
+      ev(seq++, "turn/input/accepted", cAt + 10, { clientRequestId: `req-k2-c-${v.id}` }, "turn-k2-c"),
+      ev(seq++, "thread/compacted", cAt + 20, {}, "turn-k2-c"),
+      ev(seq++, "turn/completed", cAt + 30, { status: "completed" }, "turn-k2-c"),
+    ]);
+    await ctx.service.onThreadIdle({ id: v.id });
+    assert.equal(ctx.store.keepAliveGet(v.id)?.mode, "asleep");
+    assert.equal(ctx.store.keepAliveGet(v.id)?.compact_requested_at, null);
+
+    // While asleep: 0 threads.get(), 0 threads.context(), 0 usageLimits()
+    const getCalls: string[] = [];
+    ctx.setGetHook((id) => getCalls.push(id));
+    ctx.contextCalls.length = 0;
+    ctx.usageCalls.length = 0;
+    ctx.advance(10 * MIN);
+    await ctx.service.keepAliveUsageRefresh();
+    await ctx.service.keepAlivePass();
+    assert.equal(getCalls.length, 0, `${v.id}: asleep Class B spends 0 threads.get()`);
+    assert.equal(ctx.contextCalls.length, 0, `${v.id}: asleep Class B spends 0 threads.context()`);
+    assert.equal(ctx.usageCalls.length, 0, `${v.id}: asleep Class B spends 0 usageLimits()`);
+    ctx.setGetHook(null);
+
+    // Next genuine human turn wakes thread and starts a new Phase 1 cycle
+    const wakeReqAt = ctx.now() + 1000;
+    const wakeEndAt = wakeReqAt + 2000;
+    ctx.advance(3000);
+    ctx.addEvents(v.id, [
+      request(seq++, wakeReqAt, "owner returns for a second cycle", `req-k2-h2-${v.id}`),
+      ev(seq++, "turn/input/accepted", wakeReqAt + 100, { clientRequestId: `req-k2-h2-${v.id}` }, "turn-k2-h2"),
+      ev(seq++, "turn/completed", wakeEndAt, { status: "completed" }, "turn-k2-h2"),
+    ]);
+    await ctx.service.onThreadIdle({ id: v.id });
+    const woken = ctx.store.keepAliveGet(v.id)!;
+    assert.equal(woken.mode, "warm", `${v.id}: wakes on next human turn`);
+    assert.equal(woken.last_human_turn_at, wakeReqAt, `${v.id}: last_human_turn_at updated on wake`);
+    assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.wake" && e.payload.includes('"reason":"turn"')));
+
+    // Next due (+40m) sends a warm ping (new Phase 1), NOT compaction
+    ctx.advance(40 * MIN);
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.sends.length, 5, `${v.id}: new Phase 1 warm ping after wake`);
+    assert.equal(ctx.compacts.length, 1, `${v.id}: no repeat compact after wake`);
+    assert.equal(ctx.store.keepAliveGet(v.id)?.mode, "warm");
+  }
+});
+
+test("PLUG-529 (K3) Class B non-human start sleeps with no-open-work, L2 runs in [due, cold) during active session, and non-human turns ignore last_human_turn_at", async () => {
+  const profile45 = {
+    "prov-alpha": {
+      ttlMinutes: 45,
+      marginMinutes: 5,
+      minContextTokens: 1000,
+      maxWarmHours: 3,
+      compactAtTokens: 300_000,
+      compactOnSleep: true,
+    },
+  };
+
+  // Part 1: non-human starts -> last_human_turn_at IS NULL -> immediate no-open-work sleep + 1 compact on first [due, cold)
+  const nonHumanCases: Array<{ name: string; req: (seq: number) => JE | null }> = [
+    { name: "no-request", req: () => null },
+    { name: "orchestrator-tell", req: (s) => request(s, T0, "[orchestrator:tell from=@thread:t-arch role=architect] sync", "req-nh-tell") },
+    { name: "orchestrator-notice", req: (s) => request(s, T0, "[orchestrator] watchdog notice", "req-nh-sys") },
+    { name: "bb-message", req: (s) => request(s, T0, "[bb message from thread:t-peer] ping", "req-nh-bb") },
+    {
+      name: "senderThreadId",
+      req: (s) => ev(s, "client/turn/requested", T0, {
+        requestId: "req-nh-sender",
+        senderThreadId: "t-peer",
+        input: [{ type: "text", text: "forwarded message", mentions: [] }],
+      }),
+    },
+    {
+      name: "non-user-initiator",
+      req: (s) => ev(s, "client/turn/requested", T0, {
+        requestId: "req-nh-init",
+        initiator: "system",
+        input: [{ type: "text", text: "automated turn", mentions: [] }],
+      }),
+    },
+    { name: "manual-compact", req: (s) => compactRequest(s, T0, "req-nh-compact") },
+  ];
+
+  for (const c of nonHumanCases) {
+    const ctx = createCtx({ profiles: profile45 });
+    const id = `k3-${c.name}`;
+    ctx.store.setThreadRole(id, "none", "hook");
+    ctx.addThread(id, { providerId: "prov-alpha" });
+    ctx.contexts.set(id, 150_000);
+    const reqEv = c.req(1);
+    const events: JE[] = [];
+    if (reqEv) events.push(reqEv);
+    events.push(ev(2, "turn/completed", T0 + 2, { status: "completed" }, "t-nh"));
+    ctx.addEvents(id, events);
+
+    await ctx.service.onThreadIdle({ id });
+    const reg = ctx.store.keepAliveGet(id)!;
+    assert.ok(reg, `${c.name}: registered`);
+    assert.equal(reg.last_human_turn_at, null, `${c.name}: must NOT set last_human_turn_at`);
+
+    ctx.advance(40 * MIN + 2);
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.sends.length, 0, `${c.name}: 0 pings`);
+    assert.equal(ctx.compacts.length, 1, `${c.name}: 1 compact on first due`);
+    assert.equal(ctx.store.keepAliveGet(id)?.mode, "asleep");
+    assert.equal(ctx.store.keepAliveGet(id)?.sleep_reason, "no-open-work");
+  }
+
+  // Part 2: L2 size compaction in [due, cold) during active Class B human session (stays warm, no repeat on same turnEnd, then warm ping)
+  const ctxL2 = createCtx({ profiles: profile45 });
+  ctxL2.store.setThreadRole("k3-l2", "none", "hook");
+  ctxL2.addThread("k3-l2", { providerId: "prov-alpha" });
+  ctxL2.contexts.set("k3-l2", 350_000); // >= compactAtTokens (300_000)
+  let seq = 1;
+  ctxL2.addEvents("k3-l2", [
+    request(seq++, T0, "long owner discussion", "req-l2-h"),
+    ev(seq++, "turn/input/accepted", T0 + 1, { clientRequestId: "req-l2-h" }, "t-l2-h"),
+    ev(seq++, "turn/completed", T0 + 2, { status: "completed" }, "t-l2-h"),
+  ]);
+  await ctxL2.service.onThreadIdle({ id: "k3-l2" });
+
+  // Non-human inter-agent message during active session must not shift last_human_turn_at
+  const peerAt = T0 + 5 * MIN;
+  ctxL2.advance(5 * MIN);
+  ctxL2.addEvents("k3-l2", [
+    request(seq++, peerAt, "[bb message from thread:peer-2] fyi", "req-l2-peer"),
+    ev(seq++, "turn/input/accepted", peerAt + 1, { clientRequestId: "req-l2-peer" }, "t-l2-peer"),
+    ev(seq++, "turn/completed", peerAt + 2, { status: "completed" }, "t-l2-peer"),
+  ]);
+  await ctxL2.service.onThreadIdle({ id: "k3-l2" });
+  assert.equal(ctxL2.store.keepAliveGet("k3-l2")?.last_human_turn_at, T0, "non-human turn does not shift last_human_turn_at");
+
+  // Before due (+39m after peerAt + 2): 0 compacts, 0 sends
+  ctxL2.advance(39 * MIN);
+  await ctxL2.service.keepAlivePass();
+  assert.equal(ctxL2.compacts.length, 0, "L2 does not fire before due");
+  assert.equal(ctxL2.sends.length, 0);
+
+  // At due (+40m after peerAt + 2): L2 fires (reason: size), mode stays warm, 0 pings on this tick
+  ctxL2.advance(MIN + 2);
+  await ctxL2.service.keepAlivePass();
+  assert.equal(ctxL2.compacts.length, 1, "L2 fires once inside [due, cold)");
+  assert.equal(ctxL2.sends.length, 0, "no ping on the L2 tick");
+  assert.equal(ctxL2.store.keepAliveGet("k3-l2")?.mode, "warm", "L2 keeps mode warm");
+  assert.ok(ctxL2.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"reason":"size"')));
+
+  // Confirm L2 compaction in journal + idle
+  const cAt = ctxL2.now() + 1000;
+  ctxL2.advance(2000);
+  ctxL2.addEvents("k3-l2", [
+    compactRequest(seq++, cAt, "req-l2-c"),
+    ev(seq++, "turn/input/accepted", cAt + 10, { clientRequestId: "req-l2-c" }, "turn-l2-c"),
+    ev(seq++, "thread/compacted", cAt + 20, {}, "turn-l2-c"),
+    ev(seq++, "turn/completed", cAt + 30, { status: "completed" }, "turn-l2-c"),
+  ]);
+  await ctxL2.service.onThreadIdle({ id: "k3-l2" });
+
+  // Next tick before cold (+2m, still < cold) with unchanged large context: no repeat L2, sends warm ping
+  ctxL2.advance(2 * MIN);
+  await ctxL2.service.keepAlivePass();
+  assert.equal(ctxL2.compacts.length, 1, "last_compact_turn_end prevents repeat L2");
+  assert.equal(ctxL2.sends.length, 1, "next tick before cold sends warm ping");
+  assert.equal(ctxL2.store.keepAliveGet("k3-l2")?.mode, "warm");
+});
+
+test("PLUG-529 (K4) 7 negative traits with genuine human turns are rejected and historical/asleep Class B threads spend zero get/context/usageLimits and no L3", async () => {
+  // Part 1: all 7 negative traits WITH genuine human turns -> 0 rows, 0 sends, 0 compacts
+  const traits: Array<{ name: string; setup: (ctx: ReturnType<typeof createCtx>, id: string) => void }> = [
+    { name: "hidden", setup: (c, id) => { c.store.setThreadRole(id, "none", "hook"); c.addThread(id, { visibility: "hidden" }); } },
+    { name: "parent", setup: (c, id) => { c.store.setThreadRole(id, "executor", "owner"); c.addThread(id, { parentThreadId: "t-parent" }); } },
+    { name: "source", setup: (c, id) => { c.store.setThreadRole(id, "executor", "owner"); c.addThread(id, { sourceThreadId: "t-src" }); } },
+    { name: "foreign-plugin", setup: (c, id) => { c.store.setThreadRole(id, "none", "hook"); c.addThread(id, { originPluginId: "other-plugin" }); } },
+    { name: "delegate-role", setup: (c, id) => { c.store.setThreadRole(id, "executor", "delegate"); c.addThread(id); } },
+    {
+      name: "delegations-row",
+      setup: (c, id) => {
+        c.store.setThreadRole(id, "executor", "owner");
+        c.addThread(id);
+        const del = c.store.insert({
+          taskKey: "K4-DEL", projectId: "project-a", coordinatorThreadId: "coord-x",
+          level: "simple", route: "feature", preset: "p", provider: "pa", now: T0,
+        });
+        c.store.setThreadInfo(del.id, id);
+      },
+    },
+    {
+      name: "helpers-row",
+      setup: (c, id) => {
+        c.store.setThreadRole(id, "researcher", "hook");
+        c.addThread(id);
+        const h = c.store.insertHelperChecked({
+          callerThreadId: "coord-x", coordinatorThreadId: "coord-x", projectId: "project-a", preset: "p",
+        }, { perCaller: 3 });
+        c.store.setHelperThread(h.id, id);
+      },
+    },
+  ];
+
+  for (const tr of traits) {
+    const ctx = createCtx();
+    const id = `k4-neg-${tr.name}`;
+    tr.setup(ctx, id);
+    ctx.contexts.set(id, 150_000);
+    ctx.addEvents(id, [
+      request(1, T0, "human message in rejected thread", `req-k4-${tr.name}`),
+      ev(2, "turn/input/accepted", T0 + 1, { clientRequestId: `req-k4-${tr.name}` }, "t-k4"),
+      ev(3, "turn/completed", T0 + 2, { status: "completed" }, "t-k4"),
+    ]);
+    await ctx.service.onThreadIdle({ id });
+    ctx.advance(55 * MIN + 2);
+    await ctx.service.keepAlivePass();
+    assert.equal(ctx.store.keepAliveGet(id), null, `${tr.name}: 0 keepalive_state rows even with human turn`);
+    assert.equal(ctx.sends.length, 0, `${tr.name}: 0 sends`);
+    assert.equal(ctx.compacts.length, 0, `${tr.name}: 0 compacts`);
+  }
+
+  // Part 2: 300 historical none rows (with human turns) + 50 asleep Class B (limit & max-warm)
+  // spend 0 get/context/usageLimits and never get L3; 1 warm Class B with human turn gets its ping
+  const resetIso = new Date(T0 - MIN).toISOString();
+  const ctx = createCtx({
+    usage: { pa: { status: "ok", windows: [{ label: "five-hour", usedPercent: 5, resetsAt: resetIso }] } },
+  });
+  const getCalls: string[] = [];
+  ctx.setGetHook((id) => getCalls.push(id));
+
+  for (let i = 0; i < 300; i++) {
+    const id = `k4-hist-${i}`;
+    ctx.store.setThreadRole(id, "none", "hook");
+    ctx.addThread(id);
+    ctx.addEvents(id, [
+      request(1, T0, "historical human message", `req-hist-${i}`),
+      ev(2, "turn/completed", T0 + 2, { status: "completed" }, `th-${i}`),
+    ]);
+  }
+  for (let i = 0; i < 50; i++) {
+    const id = `k4-asleep-${i}`;
+    ctx.store.setThreadRole(id, "none", "hook");
+    ctx.addThread(id);
+    ctx.store.keepAliveUpsert({
+      thread_id: id,
+      role: "none",
+      project_id: "project-a",
+      profile_key: "pa",
+      mode: "asleep",
+      asleep_at: T0 - 10 * MIN,
+      sleep_reason: i % 2 === 0 ? "limit" : "max-warm",
+      sleep_window: i % 2 === 0 ? "five-hour" : null,
+      sleep_resets_at: i % 2 === 0 ? Date.parse(resetIso) : null,
+      turn_end_at: T0 - 65 * MIN,
+      last_human_turn_at: T0 - 200 * MIN,
+      journal_seq: "1",
+    }, T0 - 10 * MIN);
+  }
+
+  // Only historical + asleep Class B exist -> 0 usageLimits calls
+  await ctx.service.keepAliveUsageRefresh();
+  assert.equal(ctx.usageCalls.length, 0, "0 usageLimits for historical + asleep Class B");
+
+  // Even with fresh 5% usage snapshot in cache, asleep limit Class B gets 0 L3 sends
+  ctx.service.setUsageCache({
+    pa: { status: "ok", fetchedAt: ctx.now(), windows: [{ label: "five-hour", key: "five-hour", usedPercent: 5, resetsAtMs: Date.parse(resetIso) }] },
+  });
+
+  // Add 1 warm Class B thread with fresh human turn via onThreadIdle
+  ctx.store.setThreadRole("k4-warm-b", "none", "hook");
+  ctx.addThread("k4-warm-b");
+  ctx.contexts.set("k4-warm-b", 150_000);
+  ctx.addEvents("k4-warm-b", [
+    request(1, T0, "active user chat", "req-k4-warm"),
+    ev(2, "turn/input/accepted", T0 + 1, { clientRequestId: "req-k4-warm" }, "t-k4-warm"),
+    ev(3, "turn/completed", T0 + 2, { status: "completed" }, "t-k4-warm"),
+  ]);
+  await ctx.service.onThreadIdle({ id: "k4-warm-b" });
+  getCalls.length = 0;
+
+  ctx.advance(55 * MIN + 2);
+  await ctx.service.keepAlivePass();
+  assert.deepEqual(getCalls.filter((id) => id !== "k4-warm-b"), [], "0 threads.get() for 300 historical + 50 asleep Class B");
+  assert.deepEqual(ctx.contextCalls, ["k4-warm-b"], "0 threads.context() for 300 historical + 50 asleep Class B");
+  assert.deepEqual(ctx.sends.map((s) => s.threadId), ["k4-warm-b"], "only warm Class B pings; 0 L3 for asleep Class B");
 });

@@ -879,7 +879,7 @@ export class KeepAliveService {
     return true;
   }
 
-  /** §36.4 (PLUG-509): genuine human turn predicate for Class A warm session retention. */
+  /** §36.4 (PLUG-509, PLUG-529): genuine human turn predicate for warm session retention (all visible roots). */
   private isHumanTurnRequest(ev: KeepAliveJournalEvent, state: KeepAliveStateRow): boolean {
     if (!this.isRealRequest(ev, state)) return false;
     if (isCompactRequest(ev) || hasCompactCommandMention(ev)) return false;
@@ -1046,27 +1046,25 @@ export class KeepAliveService {
     } catch {}
     try { tipSeq = Math.max(tipSeq, await this.journalTipSeq(threadId)); } catch {}
     let initialHumanTurnAt: number | null = null;
-    if (isClassARole(role)) {
-      const installedAt = Number(this.store().metaGet("keepalive_installed_at") ?? 0);
-      try {
-        const reqs = await this.deps.threads.events.list({
-          threadId,
-          order: "desc",
-          types: ["client/turn/requested"],
-          limit: String(JOURNAL_PAGE),
-        });
-        const stubState = {
-          thread_id: threadId,
-          episode_request_ids: null,
-          compact_pre_seq: null,
-        } as KeepAliveStateRow;
-        for (const ev of reqs) {
-          if (ev.createdAt >= installedAt && this.isHumanTurnRequest(ev, stubState)) {
-            initialHumanTurnAt = Math.max(initialHumanTurnAt ?? 0, ev.createdAt);
-          }
+    const installedAt = Number(this.store().metaGet("keepalive_installed_at") ?? 0);
+    try {
+      const reqs = await this.deps.threads.events.list({
+        threadId,
+        order: "desc",
+        types: ["client/turn/requested"],
+        limit: String(JOURNAL_PAGE),
+      });
+      const stubState = {
+        thread_id: threadId,
+        episode_request_ids: null,
+        compact_pre_seq: null,
+      } as KeepAliveStateRow;
+      for (const ev of reqs) {
+        if (ev.createdAt >= installedAt && this.isHumanTurnRequest(ev, stubState)) {
+          initialHumanTurnAt = Math.max(initialHumanTurnAt ?? 0, ev.createdAt);
         }
-      } catch {}
-    }
+      }
+    } catch {}
     this.store().keepAliveUpsert({
       thread_id: threadId,
       role,
@@ -1446,7 +1444,6 @@ export class KeepAliveService {
         ? keepAliveOpenWork(store, threadId, role, this.deps.trackerTaskClosed, state.project_id)
         : false;
       const recentHumanSession =
-        classA &&
         state.last_human_turn_at != null &&
         nowMs - state.last_human_turn_at < profile.maxWarmHours * 3_600_000;
       const activeSession = openWork || recentHumanSession;
@@ -1464,13 +1461,9 @@ export class KeepAliveService {
       );
       const maxWarm = nowMs - effectiveLastEvent >= profile.maxWarmHours * 3_600_000;
 
-      // §36.4 rule 13 (PLUG-504, PLUG-509): sleep check runs BEFORE L2 inside [due, cold).
+      // §36.4 rule 13 (PLUG-504, PLUG-509, PLUG-529): sleep check runs BEFORE L2 inside [due, cold).
       if (!activeSession || maxWarm) {
-        const reason = !classA
-          ? ("no-open-work" as const)
-          : maxWarm
-            ? ("max-warm" as const)
-            : ("no-open-work" as const);
+        const reason = maxWarm ? ("max-warm" as const) : ("no-open-work" as const);
         let compactRequested = false;
         let sleepSeq: number | undefined;
         if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
@@ -1482,7 +1475,7 @@ export class KeepAliveService {
         continue;
       }
 
-      // §36.4 rule 14 (PLUG-504, PLUG-509): L2 size compaction strictly inside [due, cold) for warm Class A with activeSession.
+      // §36.4 rule 14 (PLUG-504, PLUG-509, PLUG-529): L2 size compaction strictly inside [due, cold) for warm visible root threads with activeSession.
       if (profile.compactAtTokens != null && usedTokens >= profile.compactAtTokens && state.last_compact_turn_end !== turnEnd) {
         await this.requestCompaction(threadId, state, "size", usedTokens, {}, nowMs, true);
         continue;
@@ -1563,7 +1556,7 @@ export class KeepAliveService {
     const reals = await this.findRealRequests(thread.id, state, afterAt, state.mode !== "asleep");
     const firstReal = reals[0] ?? null;
     const lastReal = reals.length > 0 ? reals[reals.length - 1]! : null;
-    const humanReals = classA ? reals.filter((ev) => this.isHumanTurnRequest(ev, state!)) : [];
+    const humanReals = reals.filter((ev) => this.isHumanTurnRequest(ev, state!));
     const lastHuman = humanReals.length > 0 ? humanReals[humanReals.length - 1]! : null;
     const patch: Partial<KeepAliveStateRow> = {
       turn_end_at: turnEnd,
@@ -1596,16 +1589,14 @@ export class KeepAliveService {
       return;
     }
 
-    if (classA) {
-      const trigger = store.metaGet(`keepalive_ping_trigger:${thread.id}`);
-      if (state.ping_in_flight === 1 && state.was_read === 1 && state.ping_changed === 0 && trigger === "warm") {
-        try { await this.deps.threads.markRead({ threadId: thread.id }); } catch (e) {
-          this.deps.log?.warn?.(`keepalive: markRead failed: ${describeError(e)}`);
-        }
+    const trigger = store.metaGet(`keepalive_ping_trigger:${thread.id}`);
+    if (state.ping_in_flight === 1 && state.was_read === 1 && state.ping_changed === 0 && trigger === "warm") {
+      try { await this.deps.threads.markRead({ threadId: thread.id }); } catch (e) {
+        this.deps.log?.warn?.(`keepalive: markRead failed: ${describeError(e)}`);
       }
-      Object.assign(patch, { ping_in_flight: 0, was_read: 0, ping_changed: 0 });
-      store.metaSet(`keepalive_ping_trigger:${thread.id}`, "");
     }
+    Object.assign(patch, { ping_in_flight: 0, was_read: 0, ping_changed: 0 });
+    store.metaSet(`keepalive_ping_trigger:${thread.id}`, "");
     this.patch(thread.id, localRole, patch, nowMs);
   }
 
