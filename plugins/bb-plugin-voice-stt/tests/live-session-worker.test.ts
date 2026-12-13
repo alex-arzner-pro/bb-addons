@@ -2,7 +2,7 @@
  * Тесты `WorkerLiveGeminiSession` и `LiveSessionWorkerHost` на настоящем потоке
  * `node:worker_threads` и локальном WS-сервере `WsTestServer` (PLUG-536, V1–V4).
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AiServiceFailure } from "../src/contract.js";
 import {
   AUDIO_STREAM_END_MESSAGE,
@@ -357,13 +357,13 @@ describe("WorkerLiveGeminiSession + LiveSessionWorkerHost (V1–V4, §4.3в)", (
     const srv = await startServer();
     const hostLogs: string[] = [];
 
-    // Обёртка над WORKER_SOURCE: роняет воркер на первом `push` с байтом 0xee (выбросом с apiKey в тексте).
+    // Обёртка над WORKER_SOURCE: роняет воркер на первом `push` с байтом 0xee (выбросом с ключами обеих сессий в тексте).
     const crashWrapper = `${WORKER_SOURCE}
 parentPort.on("message", (m) => {
   if (m && m.type === "push") {
     const b = Buffer.from(m.pcm);
     if (b.length > 0 && b[0] === 0xee) {
-      setTimeout(() => { throw new Error("simulated crash with " + ${JSON.stringify(API_KEY)}); }, 5);
+      setTimeout(() => { throw new Error("simulated crash with " + ${JSON.stringify(API_KEY)} + " and " + ${JSON.stringify(API_KEY_2)}); }, 5);
     }
   }
 });
@@ -428,7 +428,10 @@ parentPort.on("message", (m) => {
     expect(f1).toHaveLength(1);
     expect(f2).toHaveLength(1);
     expect(f1[0]!.message).not.toContain(API_KEY);
-    expect(hostLogs.every((l) => !l.includes(API_KEY))).toBe(true);
+    expect(f1[0]!.message).not.toContain(API_KEY_2);
+    expect(f2[0]!.message).not.toContain(API_KEY);
+    expect(f2[0]!.message).not.toContain(API_KEY_2);
+    expect(hostLogs.every((l) => !l.includes(API_KEY) && !l.includes(API_KEY_2))).toBe(true);
 
     // Следующая сессия на том же хосте поднимает новый воркер и проходит полный цикл.
     const srv2 = await startServer();
@@ -505,9 +508,14 @@ parentPort.on("message", (m) => {
       },
     });
 
-    // Получаем ссылку на старый worker до его падения, чтобы явно дождаться его 'exit'.
+    // Получаем ссылку на старый worker до его падения, чтобы явно дождаться его 'exit' и проверить terminate().
     first.open();
-    const oldWorker = (host as unknown as { worker: { once: (ev: string, cb: () => void) => void } }).worker;
+    const oldWorker = (
+      host as unknown as {
+        worker: { once: (ev: string, cb: () => void) => void; terminate: () => Promise<number> };
+      }
+    ).worker;
+    const terminateSpy = vi.spyOn(oldWorker, "terminate");
     const oldWorkerExited = new Promise<void>((resolve) => {
       oldWorker.once("exit", () => resolve());
     });
@@ -515,6 +523,7 @@ parentPort.on("message", (m) => {
     // Ждём подключения новой сессии после ротации и факта exit старого воркера.
     const rotatedConn = await srv2.nextConnection();
     await oldWorkerExited;
+    expect(terminateSpy).toHaveBeenCalledTimes(1);
 
     await rotatedConn.waitForMessage(0); // setup новой сессии
     rotatedConn.sendJson({ setupComplete: {} });

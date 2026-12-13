@@ -724,7 +724,7 @@ export class LiveSessionWorkerHost {
     }
     this.log(`live-worker: exited (${safeReason}), failing ${active.length} session(s)`);
     for (const s of active) {
-      const msg = maskSecretValue(`Gemini live worker exited: ${reason}`, s.apiKey);
+      const msg = maskSecretValue(`Gemini live worker exited: ${safeReason}`, s.apiKey);
       s.onFailure(new AiServiceFailure("service_unavailable", "gemini_live_worker_exit", msg));
     }
   }
