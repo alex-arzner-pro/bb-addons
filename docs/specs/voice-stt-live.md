@@ -520,13 +520,24 @@ npm-зависимостей: только встроенные в Node 22 `node
   `onFailure`) плюс `host: LiveSessionWorkerHost` и `wsUrl?: string` [new]
   (по умолчанию `socketUrl(apiKey)`; другой адрес передают только тесты —
   локальный тестовый WS-сервер).
-- `server.ts` реэкспортирует `LiveSessionWorkerHost` и `WORKER_SOURCE` [new]
-  — для проверки воркера из собранного `dist/server.js` (§9).
+- `WORKER_PROTOCOL_VERSION` [new] — целое число, версия протокола
+  сообщений и скрипта воркера (начальное значение `1`); поднимается при
+  любой несовместимой смене `WORKER_SOURCE`, `WorkerInbound` /
+  `WorkerOutbound` или опций хоста и сессии. Нужна тесту сборки (§9),
+  чтобы отличить устаревший `dist/server.js` от свежего.
+- `server.ts` реэкспортирует `LiveSessionWorkerHost`,
+  `WorkerLiveGeminiSession`, `WORKER_SOURCE` и `WORKER_PROTOCOL_VERSION`
+  [new] — для проверки воркера из собранного `dist/server.js` (§9).
 
 **Запуск воркера.** `new Worker(source, { eval: true })`, сразу
 `worker.unref()`: бандлер `bb plugin build .` собирает `server.ts` в один
 `dist/server.js` и файлы воркеров в `dist/` не копирует. `unref()` не даёт
-воркеру держать процесс сервера и процесс `vitest`.
+воркеру держать процесс сервера и процесс `vitest`. Если конструктор
+`Worker` бросает исключение (eval-воркер запрещён средой, нет ресурсов на
+поток), `warm()` не бросает, а пишет лог `live-worker: start failed
+(<причина>)`; `open()` в этом случае сразу завершает сессию сбоем
+`gemini_live_worker_exit`. Обратного переключения на in-process
+`LiveGeminiSession` нет — см. последний абзац раздела.
 
 **Жизненный цикл воркера.**
 
@@ -535,16 +546,39 @@ npm-зависимостей: только встроенные в Node 22 `node
    isolate на нажатии) — или первый `open()` сессии. Один воркер
    обслуживает все сессии экземпляра плагина (по `sessionId`); второй
    воркер при живом первом не создаётся.
-2. Внезапный `error`, `exit` или `messageerror` воркера: хост забывает
-   воркер и **немедленно** завершает все его активные сессии сбоем
-   `new AiServiceFailure("service_unavailable", "gemini_live_worker_exit", maskSecretValue("Gemini live worker exited: <причина>", apiKey))`
-   (код `gemini_live_worker_exit` [new]) — вызов `onFailure` (ровно один раз на сессию) и отклонение ожидающего
-   `end()` тем же сбоем. Лог хоста: `live-worker: exited (<причина>),
-   failing N session(s)`.
+2. Внезапный `error`, `exit` или `messageerror` воркера.
+   - **Привязка к экземпляру.** Обработчики `error`, `exit` и
+     `messageerror` навешиваются на конкретный экземпляр `w` при его
+     создании, и каждый первой строкой проверяет
+     `if (this.worker !== w) return;`. События уже отвязанного воркера
+     (забытого после сбоя или `dispose()`) полностью игнорируются:
+     запоздалый `exit` старого воркера, пришедший после его `error`, не
+     трогает новый воркер и новую сессию, которую `live-ws.ts` мгновенно
+     поднял ротацией на следующий ключ.
+   - **Отвязка.** На событии актуального воркера хост сразу отвязывает его
+     (`this.worker = null`). На `error` и `messageerror` хост дополнительно
+     вызывает `void w.terminate()` на старом воркере, чтобы не оставить
+     зависший поток с открытым WebSocket к Gemini; на `exit` поток уже
+     остановлен.
+   - **Сбой сессий.** Хост **немедленно** завершает все активные сессии
+     отвязанного воркера сбоем
+     `new AiServiceFailure("service_unavailable", "gemini_live_worker_exit", maskSecretValue("Gemini live worker exited: <причина>", apiKey))`
+     (код `gemini_live_worker_exit` [new]) — вызов `onFailure` (ровно один
+     раз на сессию) и отклонение ожидающего `end()` тем же сбоем. Порядок
+     строгий: отвязка `this.worker = null` и снимок с очисткой реестра
+     сессий старого воркера → `void w.terminate()` (на `error` /
+     `messageerror`) → `onFailure` / отклонение `end()` по снимку. Так
+     сессия, которую `onFailure` синхронно открывает на следующем ключе,
+     поднимает новый воркер и в снимок старого не попадает. Лог хоста:
+     `live-worker: exited (<причина>), failing N session(s)`.
 3. Автовосстановление: следующий `warm()` или `open()` запускает новый
    воркер (лог `live-worker: started`). Цикла немедленных перезапусков без
    спроса нет — воркер, падающий на старте, не крутится в петле.
-4. `bb.onDispose` в `server.ts` вызывает `dispose()`: хост помечается
+4. `server.ts` регистрирует остановку вызовом
+   `bb.onDispose?.(() => workerHost.dispose())`: если SDK предоставляет
+   `onDispose`, `dispose()` гарантированно вызывается при выгрузке
+   плагина; тестовые моки `bb` без `onDispose` (например,
+   `tests/server-fallback-retry.test.ts`) не ломаются. `dispose()`: хост помечается
    остановленным, активные сессии завершаются тем же
    `gemini_live_worker_exit` (причина `plugin disposed`), подписки на
    события воркера снимаются, воркер останавливается `terminate()` (лог
@@ -629,15 +663,23 @@ npm-зависимостей: только встроенные в Node 22 `node
 **`server.ts`:** один `LiveSessionWorkerHost` на экземпляр плагина с
 `log: liveLog`; `createSession` в `createLiveVoiceHandler` создаёт
 `WorkerLiveGeminiSession` с этим хостом; RPC `liveToken` вызывает
-`warm()` после проверки `liveInput`; `bb.onDispose(() => host.dispose())`.
+`warm()` после проверки `liveInput`;
+`bb.onDispose?.(() => workerHost.dispose())` (п. 4 «Жизненного цикла»).
 Для существующего теста WS-финиша (`server-fallback-retry.test.ts`, P9
 PLUG-491) `server.ts` экспортирует шов `__setLiveSessionFactoryForTests`
 [new] (`null` — вернуть фабрику по умолчанию): тест подставляет
 `LiveGeminiSession` с `FakeWebSocket.factory`, его проверки не меняются.
 
-`LiveGeminiSession` в `src/live-session.ts` остаётся экспортируемым, его
-юнит-тесты не меняются: это эталон поведения для тестов паритета и
-запасная реализация `LiveVoiceSessionLike`.
+`LiveGeminiSession` в `src/live-session.ts` остаётся экспортируемой
+in-process реализацией `LiveVoiceSessionLike` для существующих юнит-тестов,
+тестов паритета и прямых вызовов (шов `__setLiveSessionFactoryForTests`);
+её юнит-тесты не меняются. В рабочем пути `server.ts` на неё не
+переключается. Если eval-воркер запустить невозможно, действует штатный
+fail-safe ADR-0063: сессии завершаются `gemini_live_worker_exit`,
+`live-ws.ts` перебирает ключи, затем клиент уходит в файловый путь §4.3а
+(WAV → `liveFallback`) — речь не теряется, теряется только живой текст.
+Этот риск принят осознанно: тихий возврат сессии в главный поток вернул
+бы скрытые 2-секундные фризы.
 
 ### 4.4. Финиш живого стрима (отличается от файлового §6.6!)
 
@@ -903,28 +945,46 @@ WebKit оставляет AudioContext «running», но граф не ренд�
 
     - Состояние на один `mr`: `lastDecodeStartedAt` [new] (момент старта
       последнего нефинального декода, `performance.now()`; 0 — декодов не
-      было) и `decodeThrottleTimer` [new]; оба сбрасываются в
-      `startRecorder()`.
+      было), `decodeThrottleTimer` [new] и флаг `streamFlushing` [new]
+      (идёт `flushStream()`; начальное `false`).
+    - **Очистка таймера — явный `clearTimeout`** через
+      `clearDecodeThrottle()` [new] (`clearTimeout(decodeThrottleTimer)`,
+      `decodeThrottleTimer = null`) в четырёх местах: `startRecorder()`
+      (вместе со сбросом `lastDecodeStartedAt = 0` и
+      `streamFlushing = false` для нового `mr`), `discardRecorder()`,
+      `stop()` и **самое начало `flushStream()`** — до `requestData()`.
     - `scheduleDecode(false)`: если `decodeBusy !== null` — как сейчас
       `decodeDirty = true`. Иначе `wait = lastDecodeStartedAt +
       streamDecodeMinIntervalMs(totalBytes) − now`; при `wait > 0` декод не
-      запускается, а взводится (если ещё не взведён) один
-      `decodeThrottleTimer` на `wait` мс; по таймеру — сброс таймера и
-      повторный `scheduleDecode(false)` при неизменном поколении захвата и
-      `streaming === true`. Перезапуск по `decodeDirty` из `.finally()` идёт
-      через тот же `scheduleDecode(false)` и тоже троттлится. Куски,
-      пришедшие во время окна, докодирует этот таймер или `flushStream()` —
-      декод всегда собирает весь `owned`.
+      запускается, а взводится (если ещё не взведён и `streamFlushing ===
+      false`) один `decodeThrottleTimer` на `wait` мс. Перезапуск по
+      `decodeDirty` из `.finally()` идёт через тот же
+      `scheduleDecode(false)` и тоже троттлится. Куски, пришедшие во время
+      окна, докодирует этот таймер или `flushStream()` — декод всегда
+      собирает весь `owned`.
+    - **Колбэк таймера** захватывает при взведении `mr` и поколение
+      захвата `gen`; при срабатывании сбрасывает `decodeThrottleTimer =
+      null` и вызывает `scheduleDecode(false)` только при выполнении всех
+      условий: `this.mr === mr` (тёплый `park()` →
+      `startRecorder("warm stream")` меняет рекордер, но не поколение),
+      `gen === this.generation`, `streaming === true` и `streamFlushing ===
+      false`. Иначе колбэк ничего не делает.
     - Пропуск из-за троттлинга — не неудача: `decodeFails`,
       `decodedChunkCount`, `lastDecodedSamples` и `finalDecodeFailed` он не
       трогает.
-    - `flushStream()` перед `runFinal` очищает `decodeThrottleTimer`;
-      финальный `decodeOnce(true)` запускается **немедленно**, без
-      троттлинга (порядок «сброс `decodeDirty` → ожидание `decodeBusy` →
-      `decodeOnce(true)`» и предел `FLUSH_TOTAL_TIMEOUT_MS` не меняются).
-    - `stop()` и `discardRecorder()` очищают `decodeThrottleTimer`
-      (`clearDecodeThrottle()` [new]); поздний таймер после смены поколения
-      или `streaming === false` декод не запускает.
+    - **`flushStream()` и троттлинг.** Первым действием после проверки
+      `mr !== null && streaming` — `clearDecodeThrottle()` и
+      `streamFlushing = true`, затем `requestData()`; флаг снимается в
+      `finally` всего `flushStream()`. Пока `streamFlushing === true`,
+      таймер троттлинга не взводится повторно (ни из `ondataavailable`, ни
+      из `.finally()` по `decodeDirty`), поэтому отложенный нефинальный
+      декод не конкурирует с `requestData()` и не тратит бюджет
+      `FLUSH_TOTAL_TIMEOUT_MS`. Финальный `decodeOnce(true)` запускается
+      **немедленно**, без троттлинга (порядок «сброс `decodeDirty` →
+      ожидание `decodeBusy` → `decodeOnce(true)`» и предел
+      `FLUSH_TOTAL_TIMEOUT_MS` не меняются).
+    - После `stop()` и `discardRecorder()` таймер снят и декод не
+      стартует; проверки колбэка — вторая линия защиты.
     - Защиты ADR-0063 не меняются: `DECODE_TIMEOUT_MS`,
       `FLUSH_TOTAL_TIMEOUT_MS`, `STREAM_MAX_DECODE_FAILS`,
       `hasUndecodedTail()`, `takeRecording()`, `RetryPayload`, автомат
@@ -1037,19 +1097,39 @@ WS-сервером на `node:http` (`upgrade` + кадрирование RFC 6
     и отклонённый `end()` с `service_unavailable` /
     `gemini_live_worker_exit` [new] без ключа в тексте; следующая сессия на
     том же хосте поднимает новый воркер и проходит полный цикл;
+  - запоздалый `exit` старого воркера (обязательный): тестовая обёртка над
+    `WORKER_SOURCE` бросает необработанное исключение → событие `error`;
+    в `onFailure` первой сессии тест немедленно открывает новую сессию на
+    следующем ключе (как ротация `live-ws.ts`) — хост поднимает новый
+    воркер; затем приходит `exit` старого воркера. Ожидание: новая сессия
+    не получает `onFailure`, её `end()` не отклонён, полный цикл
+    `open → push → interim → end` проходит; хост вызвал `terminate()` на
+    старом воркере (его `exit` пришёл), лог `live-worker: exited` записан
+    ровно один раз — на `error`;
   - один воркер на хост: две сессии подряд и `warm()` повторно не плодят
     воркеров; `dispose()` останавливает воркер, `open()` после него сразу
     даёт `gemini_live_worker_exit`; прогон `vitest` завершается без висящих
     хендлов (`worker.unref()`).
 - Воркер из сборки (`tests/live-session-worker-dist.test.ts` [new]):
-  импорт собранного `dist/server.js`, `LiveSessionWorkerHost` и
-  `WORKER_SOURCE` из него, полный цикл сессии на тестовом WS-сервере.
-  Без `dist/server.js` тест пропускается; с переменной окружения
-  `VOICE_STT_REQUIRE_DIST=1` [new] отсутствие сборки — провал (режим
-  приёмки после `bb plugin build .`).
+  импорт собранного `dist/server.js`, `LiveSessionWorkerHost`,
+  `WorkerLiveGeminiSession` и `WORKER_SOURCE` из него, полный цикл сессии
+  на тестовом WS-сервере. Сборка считается **устаревшей**, если в ней нет
+  хотя бы одного из экспортов `LiveSessionWorkerHost`,
+  `WorkerLiveGeminiSession`, `WORKER_SOURCE`, `WORKER_PROTOCOL_VERSION` или
+  её `WORKER_PROTOCOL_VERSION` не равен значению из
+  `src/live-session-worker.ts`.
+  - Без `VOICE_STT_REQUIRE_DIST`: тест пропускается (`skip` с причиной
+    `dist/server.js missing` или `dist/server.js stale`), если
+    `dist/server.js` нет или сборка устарела, — `npm test` в чекауте со
+    старым `dist/` не падает невнятной ошибкой до `bb plugin build .`.
+  - С `VOICE_STT_REQUIRE_DIST=1` [new] (режим приёмки после
+    `bb plugin build .`): отсутствие или устаревание сборки — провал теста
+    с той же причиной в тексте.
 - `server` (`tests/server-fallback-retry.test.ts` или рядом): RPC
-  `liveToken` прогревает воркер (лог `live-worker: started`), `bb.onDispose`
-  зарегистрирован и останавливает воркер (лог `live-worker: disposed`);
+  `liveToken` прогревает воркер (лог `live-worker: started`);
+  регистрация `bb.onDispose?.(() => workerHost.dispose())` вызывает
+  `dispose()` и останавливает воркер (лог `live-worker: disposed`), а мок
+  `bb` без `onDispose` не ломает загрузку плагина;
   тест P9 PLUG-491 подставляет `LiveGeminiSession` через
   `__setLiveSessionFactoryForTests` [new], его проверки не ослабляются.
 - `capture` (`tests/capture-flush.test.ts` или `tests/capture-throttle.test.ts`
@@ -1065,8 +1145,16 @@ WS-сервером на `node:http` (`upgrade` + кадрирование RFC 6
   - `flushStream()` внутри окна троттлинга сразу запускает
     `decodeOnce(true)` и докодирует хвост (все куски `owned` в декоде,
     `hasUndecodedTail() === false`);
-  - `stop()` и `discardRecorder()` (через `park()`) очищают таймер
-    троттлинга — после них декод не стартует;
+  - инвариант flush: таймер троттлинга очищен до вызова `requestData()`
+    (на момент `requestData()` взведённого таймера нет); пока идёт
+    `flushStream()`, ни `ondataavailable`, ни перезапуск по `decodeDirty`
+    не взводят таймер снова, и за всё время flush не стартует ни один
+    нефинальный декод по таймеру — только финальный `decodeOnce(true)`;
+  - `startRecorder()`, `stop()` и `discardRecorder()` (через `park()`)
+    очищают таймер троттлинга — после них декод по таймеру не стартует;
+    после тёплого `park()` → `startRecorder("warm stream")` (поколение
+    то же) колбэк таймера прежнего `mr` декод не запускает
+    (`this.mr !== mr`);
   - существующие тесты `capture-flush.test.ts` (ADR-0063, P3/P4/P11)
     зелёные без ослабления проверок.
 - `contract`: `FFMPEG_TIMEOUT_MS === 10_000` (спека voice-stt.md §5).
@@ -1149,9 +1237,9 @@ UI живого режима менялся по обратной связи в�
 PLUG-536 (`0.1.30`):
 
 - `docs/specs/acceptance/PLUG-536.md` [new]
-- `plugins/bb-plugin-voice-stt/src/live-session-worker.ts` [new]: `WORKER_SOURCE` [new], `LiveSessionWorkerHost` [new], `LiveSessionWorkerHostOptions` [new] (поле `source` [new]), `warm` [new], `dispose` [new], `WorkerLiveGeminiSession` [new], `WorkerLiveGeminiSessionOptions` [new], `wsUrl` [new], `WorkerInbound` [new], `WorkerOutbound` [new]; код сбоя `gemini_live_worker_exit` [new]
+- `plugins/bb-plugin-voice-stt/src/live-session-worker.ts` [new]: `WORKER_SOURCE` [new], `LiveSessionWorkerHost` [new], `LiveSessionWorkerHostOptions` [new] (поле `source` [new]), `warm` [new], `dispose` [new], `WorkerLiveGeminiSession` [new], `WORKER_PROTOCOL_VERSION` [new], `WorkerLiveGeminiSessionOptions` [new], `wsUrl` [new], `WorkerInbound` [new], `WorkerOutbound` [new]; код сбоя `gemini_live_worker_exit` [new]
 - `plugins/bb-plugin-voice-stt/src/live-session.ts`: экспорт `LIVE_FINISH_POLL_MS` [new] (бывшая приватная `FINISH_POLL_MS`, значение 80)
-- `plugins/bb-plugin-voice-stt/server.ts`: реэкспорт `LiveSessionWorkerHost` и `WORKER_SOURCE` [new], `__setLiveSessionFactoryForTests` [new]
-- `plugins/bb-plugin-voice-stt/src/ui/capture.ts`: `streamDecodeMinIntervalMs` [new], `STREAM_DECODE_THROTTLE_MID_BYTES` [new], `STREAM_DECODE_THROTTLE_HIGH_BYTES` [new], `STREAM_DECODE_MID_INTERVAL_MS` [new], `STREAM_DECODE_HIGH_INTERVAL_MS` [new], `lastDecodeStartedAt` [new], `decodeThrottleTimer` [new], `clearDecodeThrottle` [new]; новое значение `STREAM_MAX_BLOB_BYTES` = 4 * 1024 * 1024
+- `plugins/bb-plugin-voice-stt/server.ts`: реэкспорт `LiveSessionWorkerHost`, `WorkerLiveGeminiSession`, `WORKER_SOURCE` и `WORKER_PROTOCOL_VERSION` [new], `__setLiveSessionFactoryForTests` [new], регистрация `bb.onDispose?.(() => workerHost.dispose())`
+- `plugins/bb-plugin-voice-stt/src/ui/capture.ts`: `streamDecodeMinIntervalMs` [new], `STREAM_DECODE_THROTTLE_MID_BYTES` [new], `STREAM_DECODE_THROTTLE_HIGH_BYTES` [new], `STREAM_DECODE_MID_INTERVAL_MS` [new], `STREAM_DECODE_HIGH_INTERVAL_MS` [new], `lastDecodeStartedAt` [new], `decodeThrottleTimer` [new], `streamFlushing` [new], `clearDecodeThrottle` [new]; новое значение `STREAM_MAX_BLOB_BYTES` = 4 * 1024 * 1024
 - `plugins/bb-plugin-voice-stt/src/contract.ts`: новое значение `FFMPEG_TIMEOUT_MS` = 10_000
 - `plugins/bb-plugin-voice-stt/tests/live-session-worker.test.ts` [new], `plugins/bb-plugin-voice-stt/tests/live-session-worker-dist.test.ts` [new], `plugins/bb-plugin-voice-stt/tests/ws-test-server.ts` [new], `plugins/bb-plugin-voice-stt/tests/capture-throttle.test.ts` [new] (если тесты троттлинга не в `capture-flush.test.ts`); переменная окружения `VOICE_STT_REQUIRE_DIST` [new]
