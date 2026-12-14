@@ -29,7 +29,14 @@ import {
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
 import { OrchestratorError, errorJson, isThreadGoneError, toErrorBody } from "./src/errors.js";
-import { parsePolicy, getNodeTimeoutSeconds, isSpecLevel, type PolicyLoad } from "./src/policy.js";
+import {
+  parsePolicy,
+  getNodeTimeoutSeconds,
+  isSpecLevel,
+  type Policy,
+  type PolicyIssue,
+  type PolicyLoad,
+} from "./src/policy.js";
 import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
 import {
   ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
@@ -205,11 +212,24 @@ import {
   pumpReleases,
   releaseAllPostPublishLocks,
   releaseThreadsGet,
+  resolveRepoProjectId,
   runRelease,
   settingsProjectId,
   syncInstalledGateHooks,
   writeLeaksSnapshot,
 } from "./src/release.js";
+import {
+  parseProjectConfigs,
+  policyLoadRefusalError,
+  resolveEffectiveProjectId,
+  resolveProjectPolicyFromParsed,
+  setLayerPath,
+  unsetLayerPath,
+  WAVE2_LAYER_FIELDS,
+  type CliProjectSource,
+  type ParsedProjectConfigs,
+  type ProjectPolicyLoad,
+} from "./src/project-config.js";
 import {
   reclaimOrphanBootstrapScanDirs,
   runBootstrap,
@@ -737,6 +757,14 @@ export async function createPlugin(
       label: "Policy",
       description:
         "Routing policy JSON (spec §2): version, limits, levels with route chains, routes naming bb tasks presets. Empty or invalid — plugin reports needs-configuration and delegate refuses calls.",
+      experimental_multiline: true,
+      default: "",
+    },
+    projectConfigs: {
+      type: "string",
+      label: "Per-project overrides",
+      description:
+        'Per-project configuration overrides JSON (spec §41, ADR-0080): { "<projectId>": ProjectConfigLayer } — policy delta (routes, levels, timing, limits, public, etc.) and maxActiveTasks. Empty or {} disables overrides.',
       experimental_multiline: true,
       default: "",
     },
@@ -1654,27 +1682,112 @@ export async function createPlugin(
    * preset list degrades to a warning so a CLI hiccup cannot make a good
    * policy look invalid (§2).
    */
-  const currentRoutePolicy = () =>
-    parsePolicy(currentSettings.policy ?? "", undefined, undefined, t);
-  const loadPolicy = async (checkPresets = false): Promise<PolicyLoad> => {
-    if (!checkPresets) return currentRoutePolicy();
-    let knownPresets: Set<string> | undefined;
-    let presetDetails:
-      | Map<string, { environmentKind?: string | null }>
-      | undefined;
-    let presetWarning: string | undefined;
+  // §18.6: handoffPath — одна строка ≤ 256 символов; невалидное
+  // значение игнорируется (действует умолчание) и видно в status.
+  const handoffPath = (): string => {
+    const p = currentSettings.handoffPath?.trim();
+    return p && !handoffPathError(p) ? p : DEFAULT_HANDOFF_PATH;
+  };
+
+  let cachedProjectConfigsKey = "";
+  let cachedProjectConfigs: ParsedProjectConfigs | null = null;
+  let presetCheckedProjectConfigsKey = "";
+  let presetCheckedProjectConfigs: ParsedProjectConfigs | null = null;
+  let lastLoggedProjectConfigsKey = "";
+
+  const buildParsedProjectConfigs = (
+    globalLoad: PolicyLoad,
+    opts?: {
+      knownPresets?: ReadonlySet<string>;
+      presetDetails?: ReadonlyMap<
+        string,
+        { environmentKind?: string | null; baseBranch?: string | null }
+      >;
+      knownProjectIds?: ReadonlySet<string>;
+      rawOverride?: string;
+    },
+  ): ParsedProjectConfigs =>
+    parseProjectConfigs(
+      opts?.rawOverride ?? (currentSettings.projectConfigs ?? ""),
+      globalLoad,
+      {
+        globalRawText: currentSettings.policy ?? "",
+        knownPresets: opts?.knownPresets,
+        presetDetails: opts?.presetDetails,
+        knownProjectIds: opts?.knownProjectIds,
+        t,
+        handoffPath: handoffPath(),
+        approvalMode: getApprovalMode(),
+      },
+    );
+
+  const getParsedProjectConfigs = (): ParsedProjectConfigs => {
+    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
+    if (
+      presetCheckedProjectConfigs &&
+      presetCheckedProjectConfigsKey === key
+    ) {
+      return presetCheckedProjectConfigs;
+    }
+    if (cachedProjectConfigs && cachedProjectConfigsKey === key) {
+      return cachedProjectConfigs;
+    }
+    const baseGlobal = parsePolicy(
+      currentSettings.policy ?? "",
+      undefined,
+      undefined,
+      t,
+    );
+    cachedProjectConfigs = buildParsedProjectConfigs(baseGlobal);
+    cachedProjectConfigsKey = key;
+    if (lastLoggedProjectConfigsKey !== key) {
+      lastLoggedProjectConfigsKey = key;
+      for (const e of cachedProjectConfigs.layerErrors) {
+        bb.log.warn(`orchestrator projectConfigs: ${e.path}: ${e.message}`);
+      }
+    }
+    return cachedProjectConfigs;
+  };
+
+  const hasAnyCoordinatorFailoverEnabled = (): boolean => {
+    const parsed = getParsedProjectConfigs();
+    if (parsed.globalLoad.policy?.coordinatorFailover?.enabled) return true;
+    for (const entry of parsed.projects.values()) {
+      if (entry.load.policy?.coordinatorFailover?.enabled) return true;
+    }
+    return false;
+  };
+
+  const currentRoutePolicy = () => getParsedProjectConfigs().globalLoad;
+
+  /** §41.7: sync effective policy for a project; falls back to global policy
+   * when a project's layer is invalid (timers/timeout resolver keep running). */
+  const policyForProject = (projectId: string | null | undefined): Policy | null => {
+    const parsed = getParsedProjectConfigs();
+    const resolved = resolveProjectPolicyFromParsed(parsed, projectId);
+    return resolved.policy ?? parsed.globalLoad.policy;
+  };
+
+  const readPresetCatalog = async (): Promise<{
+    knownPresets?: Set<string>;
+    presetDetails?: Map<
+      string,
+      { environmentKind?: string | null; baseBranch?: string | null }
+    >;
+    presetWarning?: string;
+  }> => {
     try {
       const res = await runJson<{ presets?: PresetListEntry[] }>(
         bbCli,
         ["tasks", "preset", "list", "--json"],
         { timeoutMs: 15_000 },
       );
-      knownPresets = new Set(
+      const knownPresets = new Set(
         (res.presets ?? []).flatMap((p) =>
           [p.name, p.id].filter((x): x is string => typeof x === "string"),
         ),
       );
-      presetDetails = new Map(
+      const presetDetails = new Map(
         (res.presets ?? []).flatMap((p) =>
           [p.name, p.id]
             .filter((x): x is string => typeof x === "string")
@@ -1690,26 +1803,63 @@ export async function createPlugin(
             ),
         ),
       );
+      return { knownPresets, presetDetails };
     } catch (e) {
-      presetWarning = `preset check skipped: ${describeError(e)}`;
+      return { presetWarning: `preset check skipped: ${describeError(e)}` };
     }
-    const load = parsePolicy(currentSettings.policy ?? "", knownPresets, presetDetails, t);
-    if (presetWarning) {
-      load.warnings.push({ path: "policy", message: presetWarning });
+  };
+
+  const loadParsedProjectConfigs = async (
+    checkPresets = false,
+    knownProjectIds?: ReadonlySet<string>,
+  ): Promise<ParsedProjectConfigs> => {
+    if (!checkPresets && !knownProjectIds) return getParsedProjectConfigs();
+    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
+    const catalog = checkPresets ? await readPresetCatalog() : {};
+    const baseGlobal = parsePolicy(
+      currentSettings.policy ?? "",
+      catalog.knownPresets,
+      catalog.presetDetails,
+      t,
+    );
+    if (catalog.presetWarning) {
+      baseGlobal.warnings.push({ path: "policy", message: catalog.presetWarning });
     }
-    return load;
+    const parsed = buildParsedProjectConfigs(baseGlobal, {
+      knownPresets: catalog.knownPresets,
+      presetDetails: catalog.presetDetails,
+      knownProjectIds,
+    });
+    if (checkPresets && !knownProjectIds) {
+      presetCheckedProjectConfigs = parsed;
+      presetCheckedProjectConfigsKey = key;
+    }
+    return parsed;
+  };
+
+  const loadPolicy = async (checkPresets = false): Promise<PolicyLoad> => {
+    const parsed = await loadParsedProjectConfigs(checkPresets);
+    return parsed.globalLoad;
+  };
+
+  const loadPolicyForProject = async (
+    projectId: string | null | undefined,
+    checkPresets = false,
+  ): Promise<ProjectPolicyLoad> => {
+    const parsed = await loadParsedProjectConfigs(checkPresets);
+    return resolveProjectPolicyFromParsed(parsed, projectId);
   };
 
   // Structural validation only — nothing may block plugin load on the CLI.
-  let policyLoad = parsePolicy(
-    currentSettings.policy ?? "",
-    undefined,
-    undefined,
-    t,
+  let policyLoad = getParsedProjectConfigs().globalLoad;
+  noteCoordinatorFailoverPolicy(
+    store,
+    policyLoad.policy,
+    now(),
+    hasAnyCoordinatorFailoverEnabled(),
   );
-  noteCoordinatorFailoverPolicy(store, policyLoad.policy, now());
-  store.setNodeTimeoutResolver((node) =>
-    getNodeTimeoutSeconds(policyLoad.policy, node),
+  store.setNodeTimeoutResolver((node, projectId) =>
+    getNodeTimeoutSeconds(policyForProject(projectId), node),
   );
   const loadReleaseSettings = (): ReleaseConfigLoad => {
     const release = parseReleaseConfig(currentSettings.release ?? "", t);
@@ -1721,12 +1871,6 @@ export async function createPlugin(
   let releaseConfig = loadReleaseSettings();
   // §18.6 (PLUG-249): roleTexts — дополнение к текстам ролей; битый
   // документ игнорируется целиком и виден в status/needs-configuration.
-  // §18.6: handoffPath — одна строка ≤ 256 символов; невалидное
-  // значение игнорируется (действует умолчание) и видно в status.
-  const handoffPath = (): string => {
-    const p = currentSettings.handoffPath?.trim();
-    return p && !handoffPathError(p) ? p : DEFAULT_HANDOFF_PATH;
-  };
   /** Предел 2500 проверяется на итоговом тексте с РЕАЛЬНЫМИ
    * подстановками — текущими handoffPath и именем уровня ревью из
    * политики, а не умолчаниями. */
@@ -1780,7 +1924,7 @@ export async function createPlugin(
   let lastPresetCheckPolicy: string | undefined;
   let presetCheckInFlight = false;
   const maybeCheckPresets = () => {
-    const text = currentSettings.policy ?? "";
+    const text = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
     const due =
       !presetCheckInFlight &&
       now() - lastPresetCheckAt >= PRESET_CHECK_INTERVAL_MS &&
@@ -1789,11 +1933,14 @@ export async function createPlugin(
     presetCheckInFlight = true;
     lastPresetCheckAt = now();
     lastPresetCheckPolicy = text;
-    void loadPolicy(true)
-      .then((load) => {
-        policyLoad = load;
-        for (const w of load.warnings) {
+    void loadParsedProjectConfigs(true)
+      .then((parsed) => {
+        policyLoad = parsed.globalLoad;
+        for (const w of parsed.globalLoad.warnings) {
           bb.log.warn(`orchestrator: ${w.path}: ${w.message}`);
+        }
+        for (const w of parsed.warnings) {
+          bb.log.warn(`orchestrator projectConfigs: ${w.path}: ${w.message}`);
         }
         // §18.6: имя уровня ревью входит в текст оркестратора — смена
         // политики перепроверяет roleTexts на новых подстановках.
@@ -1858,6 +2005,15 @@ export async function createPlugin(
       problems.push(
         `${textsError} — ` +
           t("status.fixSetting", { name: "roleTexts" }),
+      );
+    }
+    // §41.4 п.4: only top-level syntax/type error in `projectConfigs` triggers
+    // `needsConfiguration`; individual layer errors stay isolated.
+    const pc = getParsedProjectConfigs();
+    if (!pc.valid && pc.jsonError) {
+      problems.push(
+        `projectConfigs: ${pc.jsonError.message} — ` +
+          t("status.fixSetting", { name: "projectConfigs" }),
       );
     }
     // needs-configuration clears only on plugin reload (SDK V1), so the
@@ -1994,10 +2150,19 @@ export async function createPlugin(
         );
       }
     }
-    policyLoad = parsePolicy(currentSettings.policy ?? "", undefined, undefined, t);
-    noteCoordinatorFailoverPolicy(store, policyLoad.policy, now());
-    store.setNodeTimeoutResolver((node) =>
-      getNodeTimeoutSeconds(policyLoad.policy, node),
+    cachedProjectConfigs = null;
+    cachedProjectConfigsKey = "";
+    presetCheckedProjectConfigs = null;
+    presetCheckedProjectConfigsKey = "";
+    policyLoad = getParsedProjectConfigs().globalLoad;
+    noteCoordinatorFailoverPolicy(
+      store,
+      policyLoad.policy,
+      now(),
+      hasAnyCoordinatorFailoverEnabled(),
+    );
+    store.setNodeTimeoutResolver((node, projectId) =>
+      getNodeTimeoutSeconds(policyForProject(projectId), node),
     );
     releaseConfig = loadReleaseSettings();
     currentKb = parseKbConfig(currentSettings.kb, t);
@@ -2045,12 +2210,18 @@ export async function createPlugin(
     maybeCheckPresets();
   });
 
-  const instructionsText = (projectId?: string | null) =>
-    policyLoad.policy
-      ? generateRoutingRule(policyLoad.policy, t, {
+  const instructionsText = (projectId?: string | null) => {
+    const resolved = resolveProjectPolicyFromParsed(
+      getParsedProjectConfigs(),
+      projectId,
+    );
+    const effective = resolved.policy ?? policyLoad.policy;
+    return effective
+      ? generateRoutingRule(effective, t, {
           workGraphMode: getWorkGraphMode(projectId),
         })
       : t("instr.setupHint");
+  };
 
   // §3: one configure handler, the choice delegated to agent-config.ts. A
   // throw inside must not silence the plugin (SDK fail-closed), so it falls
@@ -2330,6 +2501,9 @@ export async function createPlugin(
     threads: helperThreads,
     enqueue,
     loadPolicy: () => loadPolicy(true),
+    loadPolicyForProject: (pid: string | null | undefined) =>
+      loadPolicyForProject(pid, true),
+    policyForProject,
     helpers: (): HelpersSettings => helpersLoad.config,
     callerFacts: helperCallerFacts,
     // Zero-Leak §3.2 п.1 / Б4: the reused environment's host for the
@@ -2421,6 +2595,7 @@ export async function createPlugin(
     baseSha?: string;
     headSha?: string;
     privacy?: string;
+    projectId?: string | null;
   }) =>
     enqueue(async () => {
       // §33.0 п.3: an invalid `--privacy` fails before any read or write.
@@ -2441,13 +2616,18 @@ export async function createPlugin(
           `calling thread ${input.threadId} is not readable: ${describeError(e)}`,
         );
       }
-      const taskPid = (await resolveTaskProjectId(store, input.taskKey, { bbCli, heal: true, log: bb.log })) ?? caller.projectId;
+      const taskPid =
+        input.projectId ??
+        (await resolveTaskProjectId(store, input.taskKey, { bbCli, heal: true, log: bb.log })) ??
+        caller.projectId;
       const wtCtx = await resolveWorktreeContext(input.threadId, taskPid, undefined).catch(() => null);
       return runDelegate({ ...input, privacy, caller, projectId: taskPid }, {
         store,
         bbCli,
         threads: bb.sdk.threads as unknown as DelegateThreads,
         loadPolicy: () => loadPolicy(true),
+        loadPolicyForProject: (pid) => loadPolicyForProject(pid, true),
+        policyForProject,
         probes,
         primaryHostId,
         gitInstructions: () =>
@@ -3985,6 +4165,9 @@ export async function createPlugin(
     gitInstructions: () =>
         effectiveGitInstructions(currentSettings.gitInstructions, t),
     policy: () => currentRoutePolicy().policy,
+    loadPolicyForProject: (pid: string | null | undefined) =>
+      loadPolicyForProject(pid, false),
+    policyForProject,
     t,
     now: () => Date.now(),
     unavailableRoutes: () => new Set(policyLoad.unavailableRoutes),
@@ -4078,6 +4261,8 @@ export async function createPlugin(
     },
     stepsDeps,
     loadPolicy: async () => policyLoad,
+    loadPolicyForProject: (pid: string | null | undefined) =>
+      loadPolicyForProject(pid, false),
     loadReleaseConfig: () => releaseConfig,
     probes,
     hooksDir: () => defaultHooksDir(),
@@ -4586,6 +4771,9 @@ export async function createPlugin(
       store,
       policy: policyLoad.policy,
       routePolicy: currentRoutePolicy,
+      loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
+      projectMaxActiveTasks: (pid) =>
+        pid ? getParsedProjectConfigs().projects.get(pid)?.load.maxActiveTasks : undefined,
       getThread: async (threadId) => {
         try {
           const t = (await bb.sdk.threads.get({ threadId })) as {
@@ -4915,6 +5103,15 @@ export async function createPlugin(
       },
       delegate: (d) =>
         delegate({ ...d, threadId: input.callerThreadId }),
+      hasProjectConfigs: () => getParsedProjectConfigs().hasAnyLayer,
+      resolveRepoProject: (repoPath, delegationProjectId) =>
+        resolveRepoProjectId(
+          { cmd, bbCli, localHostId, t },
+          repoPath,
+          delegationProjectId,
+          releaseConfig.config,
+        ),
+      loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
       // §17.2 (e2e 1): BB's notice can outrun the watchdog's `done` —
       // merge forces the row's sync before judging its status.
       syncRow: (row) => watchdog.syncDelegation(row),
@@ -4949,15 +5146,14 @@ export async function createPlugin(
       releaseThreadIds: async (repoPath, projectId) => {
         if (!releaseConfig.config) return true;
         try {
-          return resolveProject(
+          const resolved = await resolveRepoProjectId(
+            { cmd, bbCli, localHostId, t },
+            repoPath,
+            projectId ?? "",
             releaseConfig.config,
-            await settingsProjectId(
-              { cmd, bbCli, localHostId },
-              repoPath,
-              projectId ?? "",
-              releaseConfig.config,
-            ),
-          ).threadIds;
+          );
+          if (!resolved.ok) return false;
+          return resolveProject(releaseConfig.config, resolved.projectId).threadIds;
         } catch {
           return false;
         }
@@ -4981,6 +5177,9 @@ export async function createPlugin(
     // The §2 schedule keeps `policyLoad` fresh; the watchdog must not run
     // `bb tasks preset list` on every timer/event.
     loadPolicy: async () => policyLoad,
+    loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
+    policyForProject,
+    hasAnyCoordinatorFailoverEnabled,
     dispatch: (row, opts) => dispatchToRoute(row, opts ?? {}, stepsDeps),
     finalize: (row) => finishDispatchSteps(row, stepsDeps),
     retrySetup: (row) => retrySetupSteps(row, stepsDeps),
@@ -6761,7 +6960,13 @@ export async function createPlugin(
       {
         name: "policy",
         summary: t("cli.helpPolicyS"),
-        usage: "bb orchestrator policy [show|validate] [--json]",
+        usage: "bb orchestrator policy [show|validate] [--project <id>] [--json]",
+      },
+      {
+        name: "project-config",
+        summary: t("cli.helpProjectConfigS"),
+        usage:
+          "bb orchestrator project-config <show|validate|set|unset|reset> [--project <id>] [--all] [--layer <json>|--layer-file <path|->] [--json]",
       },
       {
         name: "pool",
@@ -6771,7 +6976,7 @@ export async function createPlugin(
       {
         name: "instructions",
         summary: t("cli.helpInstructionsS"),
-        usage: "bb orchestrator instructions",
+        usage: "bb orchestrator instructions [--project <id>] [--json]",
       },
       {
         name: "reconcile",
@@ -6954,6 +7159,7 @@ export async function createPlugin(
           argv[i - 1] !== "--depends-on" && argv[i - 1] !== "--reason" &&
           argv[i - 1] !== "--target" && argv[i - 1] !== "--comment" &&
           argv[i - 1] !== "--project" && argv[i - 1] !== "--since" &&
+          argv[i - 1] !== "--layer" && argv[i - 1] !== "--layer-file" &&
           argv[i - 1] !== "--privacy" && argv[i - 1] !== "--code-tip",
       );
       /** §33.0 п.3: `--privacy` without a value is invalid, never «normal». */
@@ -7000,6 +7206,98 @@ export async function createPlugin(
         ) {
           watchdog.markCoordinatorAction(ctx.threadId);
         }
+        const validateProjectConfigsSettingValue = (val: string) => {
+          const baseGlobal = parsePolicy(
+            currentSettings.policy ?? "",
+            undefined,
+            undefined,
+            t,
+          );
+          const check = buildParsedProjectConfigs(baseGlobal, {
+            rawOverride: val,
+          });
+          if (!check.valid && check.jsonError) {
+            throw new OrchestratorError(
+              "project-policy-invalid",
+              `project-policy-invalid: ${check.jsonError.path}: ${check.jsonError.message}`,
+              "bb orchestrator project-config validate",
+            );
+          }
+          if (check.layerErrors.length > 0) {
+            const first = check.layerErrors[0]!;
+            throw new OrchestratorError(
+              "project-policy-invalid",
+              `project-policy-invalid: ${first.path}: ${first.message}`,
+              "bb orchestrator project-config validate",
+            );
+          }
+        };
+
+        const resolveCliProject = async (
+          explicitFlag: string | undefined,
+        ): Promise<{
+          projectId: string | null;
+          projectSource: CliProjectSource;
+          warnings: PolicyIssue[];
+        }> => {
+          const flagVal = explicitFlag?.trim();
+          if (flagVal) {
+            return { projectId: flagVal, projectSource: "flag", warnings: [] };
+          }
+          const cliWarnings: PolicyIssue[] = [];
+          let cwdProjectId: string | null = null;
+          const cwdDir = ctx.cwd ?? process.cwd();
+          try {
+            const repoRes = await resolveRepoProjectId(
+              { cmd: cmdRunner, bbCli, localHostId, t },
+              cwdDir,
+              "",
+              releaseConfig.config,
+            );
+            if (repoRes.ok) {
+              cwdProjectId = repoRes.projectId;
+            } else if (
+              (repoRes.kind === "failure" || repoRes.kind === "ambiguous") &&
+              ctx.cwd
+            ) {
+              cliWarnings.push({ path: "cwd", message: repoRes.reason });
+            }
+          } catch (e) {
+            if (ctx.cwd) {
+              cliWarnings.push({ path: "cwd", message: describeError(e) });
+            }
+          }
+          const resolved = resolveEffectiveProjectId({
+            kind: "cli",
+            flagProjectId: null,
+            cwdProjectId,
+            contextProjectId: ctx.projectId ?? null,
+          });
+          return {
+            projectId: resolved.projectId,
+            projectSource: resolved.source ?? "none",
+            warnings: cliWarnings,
+          };
+        };
+
+        const fetchKnownProjectIds = async (): Promise<ReadonlySet<string> | undefined> => {
+          try {
+            const listRes = await bbCli.run(["project", "list", "--json"], {
+              timeoutMs: 15_000,
+            });
+            if (listRes.exitCode !== 0) return undefined;
+            const parsedList: unknown = JSON.parse(listRes.stdout);
+            if (!Array.isArray(parsedList)) return undefined;
+            return new Set(
+              parsedList
+                .map((p) => (p as { id?: unknown })?.id)
+                .filter((id): id is string => typeof id === "string" && id.length > 0),
+            );
+          } catch {
+            return undefined;
+          }
+        };
+
         // §32.3 (PLUG-360): Защита CLI — изменение настроек только владельцем
         if (cmd === "config") {
           const isOwner = !ctx.threadId && !process.env.BB_THREAD_ID;
@@ -7010,6 +7308,9 @@ export async function createPlugin(
           const key = positional[2];
           const val = positional[3];
           if (action === "set" && key) {
+            if (key === "projectConfigs") {
+              validateProjectConfigsSettingValue(val ?? "");
+            }
             await settings.experimental_set({ [key]: val ?? null });
             return json
               ? jsonOk({ ok: true, key, value: val })
@@ -7047,6 +7348,9 @@ export async function createPlugin(
           const key = positional[1];
           const val = positional[2];
           if (key) {
+            if (key === "projectConfigs") {
+              validateProjectConfigsSettingValue(val ?? "");
+            }
             await settings.experimental_set({ [key]: val ?? null });
             return json
               ? jsonOk({ ok: true, key, value: val })
@@ -7055,6 +7359,457 @@ export async function createPlugin(
           throw new OrchestratorError(
             "invalid-arguments",
             "usage: bb orchestrator set <key> <value>",
+          );
+        }
+
+        if (cmd === "project-config") {
+          const sub = positional[1] ?? "show";
+          const explicitProject = flag("--project")?.trim();
+
+          if (sub === "show" || sub === "validate") {
+            const { projectId, projectSource, warnings: cliWarnings } =
+              await resolveCliProject(explicitProject);
+            const knownProjectIds =
+              sub === "validate" ? await fetchKnownProjectIds() : undefined;
+            const parsed =
+              sub === "validate"
+                ? await loadParsedProjectConfigs(true, knownProjectIds)
+                : getParsedProjectConfigs();
+
+            if (projectId) {
+              const effLoad = resolveProjectPolicyFromParsed(parsed, projectId);
+              const entry = parsed.projects.get(projectId);
+              const inactiveFields = entry?.inactiveFields ?? [];
+              const inactiveFieldsNote = inactiveFields.length
+                ? "подключится в Волне 2"
+                : undefined;
+              const allWarnings = [
+                ...cliWarnings,
+                ...effLoad.warnings,
+                ...parsed.warnings.filter(
+                  (w) =>
+                    w.path === `projectConfigs.${projectId}` &&
+                    !effLoad.warnings.some(
+                      (ew) => ew.path === w.path && ew.message === w.message,
+                    ),
+                ),
+              ];
+
+              if (sub === "show") {
+                const payload = {
+                  ok: effLoad.errors.length === 0,
+                  projectId,
+                  projectSource,
+                  source: effLoad.source,
+                  layer: entry?.rawLayer ?? null,
+                  policy: effLoad.policy,
+                  projectLimits: effLoad.projectLimits ?? null,
+                  maxActiveTasks: effLoad.maxActiveTasks ?? null,
+                  inactiveFields,
+                  ...(inactiveFieldsNote ? { inactiveFieldsNote } : {}),
+                  errors: effLoad.errors,
+                  warnings: allWarnings,
+                };
+                if (json) return jsonOk(payload);
+                let out = `project: ${projectId} (source=${effLoad.source}, projectSource=${projectSource})\n`;
+                out += `layer: ${JSON.stringify(entry?.rawLayer ?? {}, null, 2)}\n`;
+                if (effLoad.projectLimits) {
+                  out += `projectLimits: ${JSON.stringify(effLoad.projectLimits)}\n`;
+                }
+                if (effLoad.maxActiveTasks !== undefined) {
+                  out += `maxActiveTasks: ${effLoad.maxActiveTasks}\n`;
+                }
+                if (inactiveFields.length) {
+                  out += `inactiveFields (${inactiveFieldsNote}): ${inactiveFields.join(", ")}\n`;
+                }
+                for (const e of effLoad.errors) out += `error ${e.path}: ${e.message}\n`;
+                for (const w of allWarnings) out += `warning ${w.path}: ${w.message}\n`;
+                return { exitCode: 0, stdout: out };
+              }
+
+              // validate --project <id>
+              if (effLoad.errors.length > 0) {
+                const first = effLoad.errors[0]!;
+                const code =
+                  effLoad.source === "project" ||
+                  first.path.startsWith("projectConfigs")
+                    ? "project-policy-invalid"
+                    : "policy-invalid";
+                if (json) {
+                  return {
+                    exitCode: 1,
+                    stdout:
+                      JSON.stringify(
+                        {
+                          ok: false,
+                          projectId,
+                          projectSource,
+                          source: effLoad.source,
+                          error: {
+                            code,
+                            message: `${first.path}: ${first.message}`,
+                            hint: `bb orchestrator project-config validate --project ${projectId}`,
+                          },
+                          errors: effLoad.errors,
+                          warnings: allWarnings,
+                        },
+                        null,
+                        2,
+                      ) + "\n",
+                  };
+                }
+                return {
+                  exitCode: 1,
+                  stderr:
+                    `${code}: ${first.path}: ${first.message}\n` +
+                    effLoad.errors
+                      .slice(1)
+                      .map((x) => `  ${x.path}: ${x.message}\n`)
+                      .join(""),
+                };
+              }
+              return json
+                ? jsonOk({
+                    ok: true,
+                    projectId,
+                    projectSource,
+                    source: effLoad.source,
+                    inactiveFields,
+                    ...(inactiveFieldsNote ? { inactiveFieldsNote } : {}),
+                    warnings: allWarnings,
+                    unavailableRoutes: effLoad.unavailableRoutes,
+                  })
+                : {
+                    exitCode: 0,
+                    stdout:
+                      `project-config valid (${projectId}, source=${effLoad.source})\n` +
+                      allWarnings
+                        .map((w) => `warning ${w.path}: ${w.message}\n`)
+                        .join(""),
+                  };
+            }
+
+            // No project resolved → show/validate ALL layers.
+            const layersSummary = [...parsed.projects.entries()].map(
+              ([pid, entry]) => ({
+                projectId: pid,
+                valid: entry.load.errors.length === 0 && entry.load.policy !== null,
+                firstError: entry.load.errors[0] ?? null,
+                inactiveFields: entry.inactiveFields,
+                warningsCount: entry.load.warnings.length,
+              }),
+            );
+            const allErrors = [
+              ...(parsed.jsonError ? [parsed.jsonError] : []),
+              ...parsed.layerErrors,
+            ];
+            const allWarnings = [...cliWarnings, ...parsed.warnings];
+
+            if (sub === "show") {
+              if (json) {
+                return jsonOk({
+                  ok: parsed.valid && parsed.layerErrors.length === 0,
+                  projectId: null,
+                  projectSource,
+                  valid: parsed.valid,
+                  projectConfigs: parsed.rawDict,
+                  layers: layersSummary,
+                  errors: allErrors,
+                  warnings: allWarnings,
+                  raw: currentSettings.projectConfigs ?? "",
+                });
+              }
+              let out =
+                Object.keys(parsed.rawDict).length > 0
+                  ? JSON.stringify(parsed.rawDict, null, 2) + "\n"
+                  : "{}\n";
+              for (const s of layersSummary) {
+                out += `${s.projectId}: ${s.valid ? "valid" : `invalid (${s.firstError?.path}: ${s.firstError?.message})`}\n`;
+              }
+              if (parsed.jsonError) {
+                out += `error ${parsed.jsonError.path}: ${parsed.jsonError.message}\n`;
+              }
+              for (const w of allWarnings) out += `warning ${w.path}: ${w.message}\n`;
+              return { exitCode: 0, stdout: out };
+            }
+
+            // validate all
+            if (!parsed.globalLoad.policy) {
+              const first = parsed.globalLoad.errors[0];
+              if (json) {
+                return {
+                  exitCode: 1,
+                  stdout:
+                    JSON.stringify(
+                      {
+                        ok: false,
+                        error: {
+                          code: "policy-invalid",
+                          message: first ? `${first.path}: ${first.message}` : "empty",
+                        },
+                        errors: parsed.globalLoad.errors,
+                        warnings: allWarnings,
+                      },
+                      null,
+                      2,
+                    ) + "\n",
+                };
+              }
+              return {
+                exitCode: 1,
+                stderr: `policy-invalid: ${first ? `${first.path}: ${first.message}` : "empty"}\n`,
+              };
+            }
+            if (allErrors.length > 0) {
+              const first = allErrors[0]!;
+              if (json) {
+                return {
+                  exitCode: 1,
+                  stdout:
+                    JSON.stringify(
+                      {
+                        ok: false,
+                        error: {
+                          code: "project-policy-invalid",
+                          message: `${first.path}: ${first.message}`,
+                        },
+                        layers: layersSummary,
+                        errors: allErrors,
+                        warnings: allWarnings,
+                      },
+                      null,
+                      2,
+                    ) + "\n",
+                };
+              }
+              return {
+                exitCode: 1,
+                stderr:
+                  `project-policy-invalid: ${first.path}: ${first.message}\n` +
+                  allErrors
+                    .slice(1)
+                    .map((x) => `  ${x.path}: ${x.message}\n`)
+                    .join(""),
+              };
+            }
+            return json
+              ? jsonOk({
+                  ok: true,
+                  layers: layersSummary,
+                  warnings: allWarnings,
+                })
+              : {
+                  exitCode: 0,
+                  stdout:
+                    `project-config valid (${layersSummary.length} layers)\n` +
+                    allWarnings
+                      .map((w) => `warning ${w.path}: ${w.message}\n`)
+                      .join(""),
+                };
+          }
+
+          if (sub === "set" || sub === "unset" || sub === "reset") {
+            const isOwner = !ctx.threadId && !process.env.BB_THREAD_ID;
+            if (!isOwner) {
+              throw new OrchestratorError("permission-denied", "owner-only");
+            }
+            const hasAll = argv.includes("--all");
+            if (sub === "reset") {
+              if ((explicitProject && hasAll) || (!explicitProject && !hasAll)) {
+                throw new OrchestratorError(
+                  "invalid-arguments",
+                  "usage: bb orchestrator project-config reset (--project <id> | --all) [--json]",
+                );
+              }
+            } else if (!explicitProject) {
+              throw new OrchestratorError(
+                "invalid-arguments",
+                `--project <id> is required for project-config ${sub}`,
+              );
+            }
+
+            return await enqueue(async () => {
+              if (sub === "reset" && hasAll) {
+                await settings.experimental_set({ projectConfigs: "" });
+                return json
+                  ? jsonOk({ ok: true, reset: "all", projectConfigs: {} })
+                  : { exitCode: 0, stdout: "projectConfigs cleared\n" };
+              }
+
+              const targetPid = explicitProject!;
+              const rawCurrent = (currentSettings.projectConfigs ?? "").trim();
+              let dict: Record<string, unknown> = {};
+              if (rawCurrent) {
+                let parsedRaw: unknown;
+                try {
+                  parsedRaw = JSON.parse(rawCurrent);
+                } catch (e) {
+                  throw new OrchestratorError(
+                    "project-policy-invalid",
+                    `project-policy-invalid: projectConfigs: ${describeError(e)}`,
+                    "run `bb orchestrator project-config reset --all` to clear broken JSON",
+                  );
+                }
+                if (
+                  typeof parsedRaw !== "object" ||
+                  parsedRaw === null ||
+                  Array.isArray(parsedRaw)
+                ) {
+                  throw new OrchestratorError(
+                    "project-policy-invalid",
+                    "project-policy-invalid: projectConfigs: must be a JSON object",
+                    "run `bb orchestrator project-config reset --all` to clear broken JSON",
+                  );
+                }
+                dict = { ...(parsedRaw as Record<string, unknown>) };
+              }
+
+              if (sub === "reset") {
+                delete dict[targetPid];
+                const nextText = Object.keys(dict).length
+                  ? JSON.stringify(dict, null, 2)
+                  : "";
+                await settings.experimental_set({ projectConfigs: nextText });
+                return json
+                  ? jsonOk({ ok: true, projectId: targetPid, removed: true })
+                  : { exitCode: 0, stdout: `removed projectConfigs.${targetPid}\n` };
+              }
+
+              if (sub === "unset") {
+                const pathStr = positional[2];
+                if (!pathStr) {
+                  throw new OrchestratorError(
+                    "invalid-arguments",
+                    "usage: bb orchestrator project-config unset --project <id> <path> [--json]",
+                  );
+                }
+                const existingLayer = dict[targetPid];
+                if (
+                  typeof existingLayer === "object" &&
+                  existingLayer !== null &&
+                  !Array.isArray(existingLayer)
+                ) {
+                  const nextLayer = unsetLayerPath(
+                    existingLayer as Record<string, unknown>,
+                    pathStr,
+                  );
+                  if (nextLayer === null) {
+                    delete dict[targetPid];
+                  } else {
+                    dict[targetPid] = nextLayer;
+                  }
+                }
+              } else {
+                // sub === "set"
+                const layerFlag = flag("--layer");
+                const layerFileFlag = flag("--layer-file");
+                if (layerFlag !== undefined && layerFileFlag !== undefined) {
+                  throw new OrchestratorError(
+                    "invalid-arguments",
+                    "--layer and --layer-file cannot be combined",
+                  );
+                }
+                if (layerFlag !== undefined || layerFileFlag !== undefined) {
+                  let layerText = layerFlag ?? "";
+                  if (layerFileFlag !== undefined) {
+                    layerText =
+                      layerFileFlag === "-"
+                        ? readFileSync(0, "utf8")
+                        : readFileSync(layerFileFlag, "utf8");
+                  }
+                  let parsedLayer: unknown;
+                  try {
+                    parsedLayer = JSON.parse(layerText);
+                  } catch (e) {
+                    throw new OrchestratorError(
+                      "invalid-arguments",
+                      `invalid layer JSON: ${describeError(e)}`,
+                    );
+                  }
+                  dict[targetPid] = parsedLayer;
+                } else {
+                  const pathStr = positional[2];
+                  const valStr = positional[3];
+                  if (!pathStr || valStr === undefined) {
+                    throw new OrchestratorError(
+                      "invalid-arguments",
+                      "usage: bb orchestrator project-config set --project <id> <path> <json-value> [--json]",
+                    );
+                  }
+                  let parsedVal: unknown;
+                  try {
+                    parsedVal = JSON.parse(valStr);
+                  } catch (e) {
+                    throw new OrchestratorError(
+                      "invalid-arguments",
+                      `invalid JSON value for ${pathStr}: ${describeError(e)}`,
+                    );
+                  }
+                  const existingLayer =
+                    typeof dict[targetPid] === "object" &&
+                    dict[targetPid] !== null &&
+                    !Array.isArray(dict[targetPid])
+                      ? (dict[targetPid] as Record<string, unknown>)
+                      : {};
+                  dict[targetPid] = setLayerPath(existingLayer, pathStr, parsedVal);
+                }
+              }
+
+              const nextText = Object.keys(dict).length
+                ? JSON.stringify(dict, null, 2)
+                : "";
+              const baseGlobal = parsePolicy(
+                currentSettings.policy ?? "",
+                undefined,
+                undefined,
+                t,
+              );
+              const validated = buildParsedProjectConfigs(baseGlobal, {
+                rawOverride: nextText,
+              });
+              const targetEntry = validated.projects.get(targetPid);
+              if (targetEntry && targetEntry.load.errors.length > 0) {
+                const errList = targetEntry.load.errors;
+                const detail = errList
+                  .map((e) => `${e.path}: ${e.message}`)
+                  .join("; ");
+                throw new OrchestratorError(
+                  "project-policy-invalid",
+                  `project-policy-invalid: ${detail}`,
+                  `bb orchestrator project-config validate --project ${targetPid}`,
+                  { errors: errList },
+                );
+              }
+              const otherErrorsAsWarnings: PolicyIssue[] = validated.layerErrors
+                .filter((e) => !e.path.startsWith(`projectConfigs.${targetPid}.`) && e.path !== `projectConfigs.${targetPid}`);
+              const outWarnings: PolicyIssue[] = [
+                ...(targetEntry?.load.warnings ?? []),
+                ...otherErrorsAsWarnings,
+              ];
+
+              await settings.experimental_set({ projectConfigs: nextText });
+              return json
+                ? jsonOk({
+                    ok: true,
+                    projectId: targetPid,
+                    layer: dict[targetPid] ?? null,
+                    warnings: outWarnings,
+                    inactiveFields: targetEntry?.inactiveFields ?? [],
+                  })
+                : {
+                    exitCode: 0,
+                    stdout:
+                      `updated projectConfigs.${targetPid}\n` +
+                      outWarnings
+                        .map((w) => `warning ${w.path}: ${w.message}\n`)
+                        .join(""),
+                  };
+            });
+          }
+
+          throw new OrchestratorError(
+            "invalid-arguments",
+            `unknown project-config subcommand: ${sub} (expected show|validate|set|unset|reset)`,
           );
         }
 
@@ -8059,15 +8814,46 @@ export async function createPlugin(
 
         if (cmd === "policy") {
           const sub = positional[1] ?? "show";
-          if (sub === "validate") policyLoad = await loadPolicy(true);
-          const zeroLeakRoutes = Object.entries(policyLoad.policy?.routes ?? {}).map(
+          const explicitProject = flag("--project")?.trim();
+          const { projectId, projectSource, warnings: cliWarnings } =
+            await resolveCliProject(explicitProject);
+          const knownProjectIds =
+            sub === "validate" ? await fetchKnownProjectIds() : undefined;
+          const parsed =
+            sub === "validate"
+              ? await loadParsedProjectConfigs(true, knownProjectIds)
+              : getParsedProjectConfigs();
+          if (sub === "validate") policyLoad = parsed.globalLoad;
+
+          const effLoad: ProjectPolicyLoad = projectId
+            ? resolveProjectPolicyFromParsed(parsed, projectId)
+            : { ...parsed.globalLoad, projectId: null, source: "global" };
+
+          const extraWarnings: PolicyIssue[] = [...cliWarnings];
+          if (!projectId) {
+            // §41.4 п.2: global validate/show surfaces broken layers as warnings.
+            if (!parsed.valid && parsed.jsonError) {
+              extraWarnings.push(parsed.jsonError);
+            }
+            extraWarnings.push(...parsed.layerErrors, ...parsed.warnings);
+          } else {
+            for (const w of parsed.warnings) {
+              if (
+                w.path === `projectConfigs.${projectId}` &&
+                !effLoad.warnings.some(
+                  (ew) => ew.path === w.path && ew.message === w.message,
+                )
+              ) {
+                extraWarnings.push(w);
+              }
+            }
+          }
+          const combinedWarnings = [...effLoad.warnings, ...extraWarnings];
+
+          const zeroLeakRoutes = Object.entries(effLoad.policy?.routes ?? {}).map(
             ([name, route]) => ({ name, ...effectiveRouteTrust(route) }),
           );
-          // §33.0 п.7 / Zero-Leak §3.2 п.3: the status line of the current
-          // mode plus the live `bwrap` preflight (a fresh probe outside
-          // tests) and the routes held by `sandbox-unavailable:`. While
-          // the sandbox is not implemented this is diagnostics only.
-          const diag = await sandboxDiagnostics(store, policyLoad.policy, {
+          const diag = await sandboxDiagnostics(store, effLoad.policy, {
             live: process.env.NODE_ENV !== "test",
           }).catch(() => ({ probe: null, heldRoutes: [] as string[] }));
           const probe = diag.probe;
@@ -8083,6 +8869,7 @@ export async function createPlugin(
             preflight,
             ...(probe && probe.available === false ? { preflightReason: probe.reason } : {}),
             sandboxHolds: diag.heldRoutes,
+            publicProjects: effLoad.policy?.publicProjects ?? [],
             routes: zeroLeakRoutes,
             status: ZERO_LEAK_SANDBOX_AVAILABLE
               ? t("zl.visibilityActive", { status: preflightStatus })
@@ -8097,24 +8884,40 @@ export async function createPlugin(
             if (json) {
               return jsonOk({
                 ok: true,
-                policy: policyLoad.policy,
-                errors: policyLoad.errors,
-                warnings: policyLoad.warnings,
+                projectId,
+                projectSource,
+                source: effLoad.source,
+                policy: effLoad.policy,
+                ...(effLoad.projectLimits ? { projectLimits: effLoad.projectLimits } : {}),
+                errors: effLoad.errors,
+                warnings: combinedWarnings,
                 zeroLeak,
                 raw: text,
               });
             }
             let out =
-              text.trim() ? text + "\n" : t("cli.policyEmpty") + "\n";
-            for (const e of policyLoad.errors)
+              (projectId
+                ? `project: ${projectId} (source=${effLoad.source}, projectSource=${projectSource})\n`
+                : "") +
+              (text.trim() ? text + "\n" : t("cli.policyEmpty") + "\n");
+            for (const e of effLoad.errors)
               out += `error ${e.path}: ${e.message}\n`;
-            for (const w of policyLoad.warnings)
+            for (const w of combinedWarnings)
               out += `warning ${w.path}: ${w.message}\n`;
             return { exitCode: 0, stdout: out + zeroLeakText };
           }
           if (sub === "validate") {
-            if (policyLoad.errors.length) {
-              const e = policyLoad.errors[0]!;
+            if (effLoad.errors.length) {
+              const e = effLoad.errors[0]!;
+              const errCode =
+                effLoad.source === "project" ||
+                e.path.startsWith("projectConfigs")
+                  ? "project-policy-invalid"
+                  : "policy-invalid";
+              const errHint =
+                errCode === "project-policy-invalid" && projectId
+                  ? `bb orchestrator project-config validate --project ${projectId}`
+                  : "fix `bb plugin config orchestrator set policy …`";
               if (json) {
                 return {
                   exitCode: 1,
@@ -8122,13 +8925,16 @@ export async function createPlugin(
                     JSON.stringify(
                       {
                         ok: false,
+                        projectId,
+                        projectSource,
+                        source: effLoad.source,
                         error: {
-                          code: "policy-invalid",
+                          code: errCode,
                           message: `${e.path}: ${e.message}`,
-                          hint: "fix `bb plugin config orchestrator set policy …`",
+                          hint: errHint,
                         },
-                        errors: policyLoad.errors,
-                        warnings: policyLoad.warnings,
+                        errors: effLoad.errors,
+                        warnings: combinedWarnings,
                         zeroLeak,
                       },
                       null,
@@ -8139,8 +8945,8 @@ export async function createPlugin(
               return {
                 exitCode: 1,
                 stderr:
-                  `policy-invalid: ${e.path}: ${e.message}\n` +
-                  policyLoad.errors
+                  `${errCode}: ${e.path}: ${e.message}\n` +
+                  effLoad.errors
                     .slice(1)
                     .map((x) => `  ${x.path}: ${x.message}\n`)
                     .join("") + zeroLeakText,
@@ -8149,15 +8955,18 @@ export async function createPlugin(
             return json
               ? jsonOk({
                   ok: true,
-                  warnings: policyLoad.warnings,
-                  unavailableRoutes: policyLoad.unavailableRoutes,
+                  projectId,
+                  projectSource,
+                  source: effLoad.source,
+                  warnings: combinedWarnings,
+                  unavailableRoutes: effLoad.unavailableRoutes,
                   zeroLeak,
                 })
               : {
                   exitCode: 0,
                   stdout:
                     t("cli.policyValid") + "\n" +
-                    policyLoad.warnings
+                    combinedWarnings
                       .map((w) => `warning ${w.path}: ${w.message}\n`)
                       .join("") + zeroLeakText,
                 };
@@ -8169,7 +8978,17 @@ export async function createPlugin(
         }
 
         if (cmd === "instructions") {
-          if (!policyLoad.policy) {
+          const explicitProject = flag("--project")?.trim();
+          const { projectId, projectSource } =
+            await resolveCliProject(explicitProject);
+          const effLoad = await loadPolicyForProject(projectId, false);
+          if (!effLoad.policy) {
+            if (
+              effLoad.source === "project" ||
+              effLoad.errors[0]?.path.startsWith("projectConfigs")
+            ) {
+              throw policyLoadRefusalError(effLoad, t);
+            }
             throw new OrchestratorError(
               "policy-invalid",
               t("cli.cannotGenerate"),
@@ -8178,11 +8997,17 @@ export async function createPlugin(
               }),
             );
           }
-          const text = generateRoutingRule(policyLoad.policy, t, {
-            workGraphMode: getWorkGraphMode(ctx.projectId),
+          const text = generateRoutingRule(effLoad.policy, t, {
+            workGraphMode: getWorkGraphMode(projectId),
           });
           return json
-            ? jsonOk({ ok: true, instructions: text })
+            ? jsonOk({
+                ok: true,
+                projectId,
+                projectSource,
+                source: effLoad.source,
+                instructions: text,
+              })
             : { exitCode: 0, stdout: text + "\n" };
         }
 
@@ -8875,6 +9700,7 @@ abandoned: ${res.reported
               hasChecksCommands: hasChecks,
               approvalMode: getApprovalMode(),
               policy: policyLoad.policy ?? undefined,
+              loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
               resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
               resolveProjectForRepo,
             },
@@ -9177,6 +10003,9 @@ abandoned: ${res.reported
             store,
             policy: policyLoad.policy,
             routePolicy: currentRoutePolicy,
+            loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
+            projectMaxActiveTasks: (pid) =>
+              pid ? getParsedProjectConfigs().projects.get(pid)?.load.maxActiveTasks : undefined,
             getThread: async (threadId) => {
               try {
                 const t = (await bb.sdk.threads.get({ threadId })) as {

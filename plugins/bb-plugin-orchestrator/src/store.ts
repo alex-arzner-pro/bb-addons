@@ -1461,9 +1461,11 @@ export class DelegationStore {
   onDelegationFinished?: (id: number, status: DelegationStatus) => void;
 
   /** §28.2 п. 3: Resolver для таймаута узлов по умолчанию из node_policy */
-  private nodeTimeoutResolver?: (node: string) => number;
+  private nodeTimeoutResolver?: (node: string, projectId?: string | null) => number;
 
-  setNodeTimeoutResolver(resolver?: (node: string) => number): void {
+  setNodeTimeoutResolver(
+    resolver?: (node: string, projectId?: string | null) => number,
+  ): void {
     this.nodeTimeoutResolver = resolver;
   }
 
@@ -1650,7 +1652,15 @@ export class DelegationStore {
     return Object.fromEntries(rows.map((r) => [r.status, r.n]));
   }
 
-  activeCount(): number {
+  activeCount(opts?: { projectId?: string | null }): number {
+    if (opts?.projectId) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM delegations WHERE status IN ('dispatching','running') AND project_id = ?`,
+        )
+        .get(opts.projectId) as { n: number };
+      return row.n;
+    }
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM delegations WHERE status IN ('dispatching','running')`,
@@ -1659,7 +1669,19 @@ export class DelegationStore {
     return row.n;
   }
 
-  activeCountByLevel(level: string): number {
+  activeCountByLevel(
+    level: string,
+    opts?: { projectId?: string | null },
+  ): number {
+    if (opts?.projectId) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM delegations
+           WHERE level = ? AND status IN ('dispatching','running') AND project_id = ?`,
+        )
+        .get(level, opts.projectId) as { n: number };
+      return row.n;
+    }
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM delegations
@@ -4557,6 +4579,11 @@ export class DelegationStore {
       /** `limits.maxActive` — helpers count together with delegations
        * (ADR r33: «помощники в общем пределе политики»). */
       sharedMax?: number;
+      /** §41.5 п.2: per-project `limits.maxActive` ceiling counted inside
+       * `input.projectId` (delegations + helpers). */
+      projectMax?: number;
+      /** Optional localized message builder for `projectMax` refusal. */
+      projectLimitMessage?: (count: number, max: number) => string;
     },
   ): HelperRow {
     return this.db.transaction(() => {
@@ -4576,6 +4603,19 @@ export class DelegationStore {
           throw new OrchestratorError(
             "limit",
             `active delegations and helpers ${shared}/${caps.sharedMax}`,
+          );
+        }
+      }
+      if (caps.projectMax !== undefined && input.projectId) {
+        const projectShared =
+          this.activeCount({ projectId: input.projectId }) +
+          this.helperActiveCount({ projectId: input.projectId });
+        if (projectShared >= caps.projectMax) {
+          throw new OrchestratorError(
+            "limit",
+            caps.projectLimitMessage
+              ? caps.projectLimitMessage(projectShared, caps.projectMax)
+              : `project ${input.projectId}: active delegations and helpers ${projectShared}/${caps.projectMax}`,
           );
         }
       }
@@ -4652,7 +4692,17 @@ export class DelegationStore {
       .all() as HelperRow[];
   }
 
-  helperActiveCount(): number {
+  helperActiveCount(opts?: { projectId?: string | null }): number {
+    if (opts?.projectId) {
+      return (
+        this.db
+          .prepare(
+            `SELECT COUNT(*) n FROM helpers
+             WHERE status IN ('dispatching','running') AND project_id = ?`,
+          )
+          .get(opts.projectId) as { n: number }
+      ).n;
+    }
     return (
       this.db
         .prepare(
@@ -7403,9 +7453,14 @@ export class DelegationStore {
       if (input.updates?.node_alarm_at === undefined) {
         if (ACTIVE_ALARM_NODES.has(input.toNode) && input.toStatus === "running") {
           if (isReEnteringRunning) {
+            const timeoutProjectId =
+              (input.updates as { project_id?: string | null } | undefined)
+                ?.project_id ??
+              existing.project_id ??
+              null;
             const timeoutSec =
               input.timeoutSeconds ??
-              this.nodeTimeoutResolver?.(input.toNode) ??
+              this.nodeTimeoutResolver?.(input.toNode, timeoutProjectId) ??
               3600;
             setClauses.push("node_alarm_at = :auto_node_alarm_at");
             params.auto_node_alarm_at = now + timeoutSec * 1000;

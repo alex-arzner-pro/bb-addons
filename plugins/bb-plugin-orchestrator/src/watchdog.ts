@@ -38,6 +38,11 @@ import {
   sha256Hex,
 } from "./worker-pool-contract.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
+import {
+  delegationEffectiveProjectId,
+  policyLoadRefusalError,
+  type ProjectPolicyLoad,
+} from "./project-config.js";
 import { OrchestratorError, isThreadGoneError } from "./errors.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import { isZeroLeakRefusal, zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
@@ -460,6 +465,15 @@ export interface WatchdogDeps {
   bbCli: BbCli;
   threads: WatchdogThreads;
   loadPolicy(): Promise<PolicyLoad>;
+  /** §41.7: optional per-project policy loader; absent → `loadPolicy()`. */
+  loadPolicyForProject?(
+    projectId: string | null | undefined,
+  ): Promise<ProjectPolicyLoad>;
+  /** §41.7: optional sync per-project policy lookup. */
+  policyForProject?(projectId: string | null | undefined): Policy | null;
+  /** §41.7 п.2: true when global policy or at least one valid project layer has
+   * `coordinatorFailover.enabled`. */
+  hasAnyCoordinatorFailoverEnabled?(): boolean;
   /**
    * §4 steps 3–7 on a fresh `dispatching` row (`dispatchToRoute`): the
    * reissue path reuses it so future changes to those steps cover
@@ -977,8 +991,14 @@ export function isCoordinatorQuotaError(
 const COORD_FAILOVER_PREFIX = "coord_failover:";
 const COORD_FAILOVER_EPOCH = "coord_failover_epoch";
 
-export function noteCoordinatorFailoverPolicy(store: DelegationStore, policy: Policy | null, at: number): void {
-  if (policy?.coordinatorFailover?.enabled) {
+export function noteCoordinatorFailoverPolicy(
+  store: DelegationStore,
+  policy: Policy | null,
+  at: number,
+  anyEnabled?: boolean,
+): void {
+  const enabled = anyEnabled ?? Boolean(policy?.coordinatorFailover?.enabled);
+  if (enabled) {
     store.metaSetIfAbsent(COORD_FAILOVER_EPOCH, String(at));
   } else if (store.metaGet(COORD_FAILOVER_EPOCH) !== undefined) {
     store.metaDelete(COORD_FAILOVER_EPOCH);
@@ -1093,10 +1113,49 @@ export function createWatchdog(deps: WatchdogDeps) {
     return patterns.some((p) => hay.includes(p.toLowerCase()));
   };
 
+  const rowEffectiveProjectId = (row: DelegationRow): string | null =>
+    delegationEffectiveProjectId(store, row);
+
+  const loadPolicyForRow = async (
+    row: DelegationRow,
+  ): Promise<PolicyLoad & Partial<ProjectPolicyLoad>> =>
+    deps.loadPolicyForProject
+      ? await deps.loadPolicyForProject(rowEffectiveProjectId(row))
+      : await deps.loadPolicy();
+
+  /** §41.4 п.3: monitoring/timers fall back to global policy when a project's
+   * layer is invalid so running delegations keep their watch windows. */
+  const monitoringPolicyForProject = async (
+    projectId: string | null | undefined,
+    globalPolicyFallback?: Policy | null,
+  ): Promise<Policy | null> => {
+    if (deps.loadPolicyForProject && projectId) {
+      const loaded = await deps
+        .loadPolicyForProject(projectId)
+        .catch(() => null);
+      if (loaded?.policy) return loaded.policy;
+    }
+    if (globalPolicyFallback !== undefined) return globalPolicyFallback;
+    return (await deps.loadPolicy().catch(() => null))?.policy ?? null;
+  };
+
+  const monitoringPolicyForRow = async (
+    row: DelegationRow,
+    globalPolicyFallback?: Policy | null,
+  ): Promise<Policy | null> =>
+    monitoringPolicyForProject(rowEffectiveProjectId(row), globalPolicyFallback);
+
   /** Route facts from the live policy, falling back to the stored row. */
   const routeInfo = async (row: DelegationRow) => {
-    const load = await deps.loadPolicy();
-    const route = findRoute(load.policy, row.route);
+    const load = await loadPolicyForRow(row);
+    const projectPolicyInvalid =
+      !load.policy &&
+      (load.source === "project" ||
+        Boolean(load.errors[0]?.path.startsWith("projectConfigs")));
+    const effectivePolicy =
+      load.policy ??
+      (projectPolicyInvalid ? (await deps.loadPolicy()).policy : null);
+    const route = findRoute(effectivePolicy, row.route);
     // §2.3 r24 (PLUG-182): a `preset:` one-off is not in the policy
     // routes — a quota burn holds the quota group of every same-provider
     // AND same-model policy route plus the one-off's own name. The
@@ -1106,11 +1165,11 @@ export function createWatchdog(deps: WatchdogDeps) {
     const quotaGroups = async (): Promise<string[]> => {
       if (cachedGroups) return cachedGroups;
       if (route) {
-        cachedGroups = [quotaGroupOf(route, row.route, load.policy)];
+        cachedGroups = [quotaGroupOf(route, row.route, effectivePolicy)];
       } else if (row.route.startsWith("preset:")) {
         const models = await presetModelMap(deps.bbCli);
         cachedGroups = quotaGroupsForOneOff(
-          load.policy,
+          effectivePolicy,
           {
             route: row.route,
             provider: row.provider,
@@ -1119,13 +1178,15 @@ export function createWatchdog(deps: WatchdogDeps) {
           models,
         );
       } else {
-        cachedGroups = [canonicalQuotaGroup(row.route, load.policy)];
+        cachedGroups = [canonicalQuotaGroup(row.route, effectivePolicy)];
       }
       return cachedGroups;
     };
     return {
       load,
+      projectPolicyInvalid,
       policy: load.policy,
+      monitoringPolicy: effectivePolicy,
       level: load.policy?.levels[row.level],
       route,
       quotaGroups,
@@ -1541,6 +1602,27 @@ export function createWatchdog(deps: WatchdogDeps) {
           }),
         );
       }
+      return;
+    }
+    // §41.4 п.3: reissue / fallback refuses with `project-policy-invalid` when
+    // the row's project layer is invalid (monitoring stayed on global timing).
+    if (info.projectPolicyInvalid) {
+      const refusal = policyLoadRefusalError(info.load, t);
+      store.finalizeChain(
+        row.id,
+        outcomeTerminalStatus(outcome),
+        "not-reissuable",
+        now(),
+      );
+      await report(
+        row,
+        t("wd.reissueRefused", {
+          outcome: outcomeText,
+          task: row.task_key,
+          next: "—",
+          error: refusal.message,
+        }),
+      );
       return;
     }
     // Zero-Leak §3.2 п.3: privacy, stored paths and the task diff; the
@@ -2037,7 +2119,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     clearMarks(fresh.id);
     const info = await routeInfo(fresh);
-    const { policy: p2 } = await deps.loadPolicy();
+    const p2 = info.monitoringPolicy;
     const holdMs =
       (p2?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
     for (const group of await info.quotaGroups()) {
@@ -2079,7 +2161,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     clearMarks(fresh.id);
     const reason = t("wd.unavailableReason", { detail: detail.slice(0, 180) });
-    const { policy: p3 } = await deps.loadPolicy();
+    const p3 = await monitoringPolicyForRow(fresh);
     const holdMs =
       (p3?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
     store.hold(fresh.route, now() + holdMs, reason);
@@ -2106,7 +2188,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       return false;
     }
     const reason = t("wd.unavailableReason", { detail: text.slice(0, 180) });
-    const { policy: p4 } = await deps.loadPolicy();
+    const p4 = info.monitoringPolicy;
     const holdMs =
       (p4?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
     const curBefore = store.get(row.id) ?? row;
@@ -3937,7 +4019,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         store.addSetupError(fresh.id, "result-window", String(now()));
         return;
       }
-      const { policy: p7 } = await deps.loadPolicy();
+      const p7 = await monitoringPolicyForRow(fresh);
       const bbGrace =
         (p7?.timing?.bbNotifyWaitSeconds ?? DEFAULT_BB_NOTIFY_WAIT_SECONDS) *
         1000;
@@ -4321,10 +4403,11 @@ ${specNextStep}` : ""),
       // STARTED after the reminder ends it without OK (a reviewer gets
       // the one coordinator line instead of §16.5's delivery; the
       // auditor's release is rejected «аудит без вердикта»).
+      const r31Policy = await monitoringPolicyForRow(row);
       const r31Role =
         row.level === RELEASE_AUDIT_LEVEL
           ? "release-audit"
-          : levelRole((await deps.loadPolicy()).policy, row.level);
+          : levelRole(r31Policy, row.level);
       // §18.5: вердикт ревьюера — в событие review.verdict той же
       // транзакцией, что и переход в done (у release-audit исход —
       // события выкладки).
@@ -4342,7 +4425,7 @@ ${specNextStep}` : ""),
           );
           const count = (Number.isFinite(prev) ? prev : 0) + 1;
           store.setSetupError(row.id, "verdict-read-failure", String(count));
-          const { policy: timingPolicy } = await deps.loadPolicy();
+          const timingPolicy = r31Policy;
           const maxAttempts =
             timingPolicy?.timing?.reviewVerdictMaxAttempts ?? 10;
           if (count > maxAttempts) {
@@ -4783,10 +4866,18 @@ ${specNextStep}` : ""),
         reviewVerdict?.verdict === "OK" &&
         reviewVerdict.blockers === 0
       ) {
-        const policyNow =
-          deps.policy?.() ??
-          (await deps.loadPolicy().catch(() => null))?.policy ??
-          null;
+        const taskProjId =
+          store.getTask(finished.task_key)?.project_id ??
+          rowEffectiveProjectId(finished);
+        const policyNow = deps.loadPolicyForProject
+          ? (
+              await deps
+                .loadPolicyForProject(taskProjId)
+                .catch(() => null)
+            )?.policy ?? null
+          : deps.policy?.() ??
+            (await deps.loadPolicy().catch(() => null))?.policy ??
+            null;
         await materializeSpecReviewContractOnVerdict({
           store,
           delegation: finished,
@@ -4952,7 +5043,19 @@ ${specNextStep}` : ""),
     }
   };
 
-  const failoverPolicy = async () => deps.policy ? deps.policy() : (await deps.loadPolicy()).policy;
+  const failoverPolicy = async (projectId?: string | null) => {
+    if (deps.loadPolicyForProject && projectId) {
+      return (await deps.loadPolicyForProject(projectId)).policy;
+    }
+    return deps.policy ? deps.policy() : (await deps.loadPolicy()).policy;
+  };
+  const anyFailoverEnabled = (globalPolicy?: Policy | null): boolean => {
+    if (deps.hasAnyCoordinatorFailoverEnabled) {
+      return deps.hasAnyCoordinatorFailoverEnabled();
+    }
+    if (deps.loadPolicyForProject) return true;
+    return Boolean((globalPolicy ?? deps.policy?.())?.coordinatorFailover?.enabled);
+  };
 
   const canKeepDetected = (id: string, state: CoordinatorFailoverState, policy: Policy | null) =>
     policy?.coordinatorFailover?.enabled === true &&
@@ -5234,11 +5337,29 @@ ${specNextStep}` : ""),
       return;
     }
     if (existing && existing.state.state !== "detected") return;
-    const policy = await failoverPolicy();
-    noteCoordinatorFailoverPolicy(store, policy, now());
-    const dto = existing
-      ? await readDetectedThread(id, existing.state, policy)
-      : policy?.coordinatorFailover?.enabled && coordinatorRole(id) ? await getFailoverThread(id) : null;
+    const globalPolicy = await failoverPolicy();
+    const anyEnabled = anyFailoverEnabled(globalPolicy);
+    noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled);
+    let dto: WatchdogThreadDto | null = null;
+    let policy: Policy | null = globalPolicy;
+    if (existing) {
+      if (existing.state.projectId) {
+        policy = await failoverPolicy(existing.state.projectId);
+        dto = await readDetectedThread(id, existing.state, policy);
+      } else {
+        dto = await getFailoverThread(id);
+        policy = await failoverPolicy(dto?.projectId);
+        if (!dto || !localRoot(dto) || !canKeepDetected(id, existing.state, policy)) {
+          clearFailover(id);
+          dto = null;
+        }
+      }
+    } else if (anyEnabled && coordinatorRole(id)) {
+      dto = await getFailoverThread(id);
+      if (dto?.projectId) {
+        policy = await failoverPolicy(dto.projectId);
+      }
+    }
     if (!policy?.coordinatorFailover?.enabled || !dto || !localRoot(dto) || !dto.projectId || !dto.providerId) return;
 
     let error = "";
@@ -5284,7 +5405,7 @@ ${specNextStep}` : ""),
         return;
       }
     }
-    const freshPolicy = await failoverPolicy();
+    const freshPolicy = await failoverPolicy(dto.projectId);
     const fresh = await readDetectedThread(id, detected, freshPolicy);
     if (!fresh || !freshPolicy?.coordinatorFailover?.enabled || !fresh.projectId || !fresh.providerId) return;
     if (!detected.selfStopped || fresh.status === "active") {
@@ -5342,7 +5463,7 @@ ${specNextStep}` : ""),
         return;
       }
       await deps.threads.stop({ threadId: id });
-      const stoppedPolicy = await failoverPolicy();
+      const stoppedPolicy = await failoverPolicy(projectId);
       const stoppedCandidates = stoppedPolicy?.coordinatorFailover?.enabled
         ? candidatesFor(stoppedPolicy, state.fromProvider) : [];
       await transferCoordinator(id, stopping, error, stoppedCandidates);
@@ -5377,7 +5498,7 @@ ${specNextStep}` : ""),
   };
 
   const onCoordinatorFailed = (id: string, signal: CoordinatorSignal) => {
-    if (!deps.policy?.()?.coordinatorFailover?.enabled || !coordinatorRole(id)) return;
+    if (!anyFailoverEnabled() || !coordinatorRole(id)) return;
     const state = readFailover(id)?.state.state;
     if (state !== undefined && state !== "detected") return;
     coordFailoverSignals.set(id, mergeCoordinatorSignal(coordFailoverSignals.get(id) ?? {}, signal));
@@ -5388,8 +5509,9 @@ ${specNextStep}` : ""),
     if (coordFailoverReconcileInFlight) return;
     coordFailoverReconcileInFlight = true;
     try {
-      const policy = await failoverPolicy();
-      noteCoordinatorFailoverPolicy(store, policy, now());
+      const globalPolicy = await failoverPolicy();
+      const anyEnabled = anyFailoverEnabled(globalPolicy);
+      noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled);
       const locks = () => store.metaListByPrefix(COORD_FAILOVER_PREFIX);
       const blockedReads = new Set<string>();
       for (const { key } of locks()) {
@@ -5400,8 +5522,9 @@ ${specNextStep}` : ""),
         try {
           const dto = await getFailoverThread(id);
           if (coordFailoverInFlight.has(id) || store.metaGet(key) !== lock.raw) continue;
+          const lockPolicy = await failoverPolicy(dto?.projectId ?? lock.state.projectId);
           if (!dto || (lock.state.state === "detected" &&
-              (!localRoot(dto) || !canKeepDetected(id, lock.state, policy)))) {
+              (!localRoot(dto) || !canKeepDetected(id, lock.state, lockPolicy)))) {
             clearFailover(id);
           } else {
             await removeRecoveredFailover(id, lock.state, dto.status, true);
@@ -5419,7 +5542,7 @@ ${specNextStep}` : ""),
           startCoordinatorFailover(id);
         }
       }
-      if (!policy?.coordinatorFailover?.enabled) return;
+      if (!anyEnabled) return;
       for (const role of ["orchestrator", "architect"]) {
         for (const row of store.listThreadRoles({ role })) {
           const id = row.thread_id;
@@ -5532,7 +5655,7 @@ ${specNextStep}` : ""),
     const row = store.byThreadId(thread.id);
     if (!row || !isActive(row.status)) return;
     // §5.3: at most one approval notification per approvalRepeatMinutes.
-    const { policy: p5 } = await deps.loadPolicy();
+    const p5 = await monitoringPolicyForRow(row);
     const approvalMs =
       (p5?.timing?.approvalRepeatMinutes ?? DEFAULT_APPROVAL_REPEAT_MINUTES) *
       60_000;
@@ -5579,46 +5702,51 @@ ${specNextStep}` : ""),
 
   /** §5.1 first-response window + §5.3 `maxRunSeconds` — the timer pass. */
   const checkTimers = async () => {
-    const { policy } = await deps.loadPolicy();
-    // §2 rule 4 (r23): a route's own `firstResponseSeconds` overrides the
-    // global window — slow cold starts (agy takes 2–3 min) must not stall.
-    // §17.2 (e2e 8): a `--preset` one-off route has no entry in
-    // `policy.routes` — it borrows the window of ANY policy route on the
-    // same provider, then `firstResponseSecondsByProvider`, then global.
-    const firstMsOf = (row: DelegationRow) => {
-      const own = findRoute(policy, row.route)?.firstResponseSeconds;
+    const { policy: globalPolicy } = await deps.loadPolicy();
+    const rowPolicyCache = new Map<string, Policy | null>();
+    const policyForRow = async (row: DelegationRow): Promise<Policy | null> => {
+      const pid = rowEffectiveProjectId(row);
+      if (!deps.loadPolicyForProject || !pid) return globalPolicy;
+      if (!rowPolicyCache.has(pid)) {
+        rowPolicyCache.set(
+          pid,
+          await monitoringPolicyForProject(pid, globalPolicy),
+        );
+      }
+      return rowPolicyCache.get(pid) ?? globalPolicy;
+    };
+    const firstMsOf = (row: DelegationRow, p: Policy | null) => {
+      const own = findRoute(p, row.route)?.firstResponseSeconds;
       if (own !== undefined) return own * 1000;
-      if (policy && row.route.startsWith("preset:")) {
-        const routeWindow = Object.values(policy.routes).find(
+      if (p && row.route.startsWith("preset:")) {
+        const routeWindow = Object.values(p.routes).find(
           (r) =>
             r.provider === row.provider &&
             r.firstResponseSeconds !== undefined,
         )?.firstResponseSeconds;
         if (routeWindow !== undefined) return routeWindow * 1000;
         const byProvider =
-          policy.firstResponseSecondsByProvider?.[row.provider];
+          p.firstResponseSecondsByProvider?.[row.provider];
         if (byProvider !== undefined) return byProvider * 1000;
       }
       return (
-        (policy?.firstResponseSeconds ?? DEFAULT_FIRST_RESPONSE_SECONDS) *
+        (p?.firstResponseSeconds ?? DEFAULT_FIRST_RESPONSE_SECONDS) *
         1000
       );
     };
-    // §16.5: `routes.*.startSeconds` (no turn began) and
-    // `routes.*.idleSeconds` (response silence) — one message each,
-    // never a stop.
-    const startMsOf = (row: DelegationRow) =>
-      (findRoute(policy, row.route)?.startSeconds ?? DEFAULT_START_SECONDS) *
+    const startMsOf = (row: DelegationRow, p: Policy | null) =>
+      (findRoute(p, row.route)?.startSeconds ?? DEFAULT_START_SECONDS) *
       1000;
-    const idleMsOf = (row: DelegationRow) =>
-      (findRoute(policy, row.route)?.idleSeconds ?? DEFAULT_IDLE_SECONDS) *
+    const idleMsOf = (row: DelegationRow, p: Policy | null) =>
+      (findRoute(p, row.route)?.idleSeconds ?? DEFAULT_IDLE_SECONDS) *
       1000;
-    const maxRunMs =
-      (policy?.maxRunSeconds ?? DEFAULT_MAX_RUN_SECONDS) * 1000;
     const nowMs = now();
     for (const row of store.listActive()) {
       if (row.status !== "running") continue;
-      const firstMs = firstMsOf(row);
+      const rowPolicy = await policyForRow(row);
+      const firstMs = firstMsOf(row, rowPolicy);
+      const maxRunMs =
+        (rowPolicy?.maxRunSeconds ?? DEFAULT_MAX_RUN_SECONDS) * 1000;
       // §19.1 (r33): the helpers wait — while helpers are active the
       // executor's finished turn is not silence; once they finish the
       // executor gets the first-response window to resume, then the
@@ -5731,7 +5859,7 @@ ${specNextStep}` : ""),
       }
       // §16.5 `startSeconds`: the executor never started a turn — one
       // message (the dispatch itself may have quietly not fired).
-      const startMs = startMsOf(row);
+      const startMs = startMsOf(row, rowPolicy);
       if (
         row.turn_started_at == null &&
         !hasSetupError(row, "start-notified") &&
@@ -5754,7 +5882,7 @@ ${specNextStep}` : ""),
       // current turn's start — a new turn after a long auto-retry wait
       // or resume must not fire the notice instantly. And a thread with
       // a queued BB auto-retry is sleeping on BB, not silent.
-      const idleMs = idleMsOf(row);
+      const idleMs = idleMsOf(row, rowPolicy);
       const lastResp = Math.max(
         row.last_response_at ?? row.first_response_at ?? 0,
         row.turn_started_at ?? 0,
@@ -6249,33 +6377,36 @@ ${specNextStep}` : ""),
    * tracker cache has warmed up, no nudges leave at all.
    */
   const coordinatorPass = async (nowMs: number) => {
-    const { policy } = await deps.loadPolicy();
-    const tm = policy?.timing;
+    const { policy: globalPolicy } = await deps.loadPolicy();
+    const tm = globalPolicy?.timing;
     // §5.6 (r34.1): the watchdog never acts on history — the epoch
     // `coordinator_watchdog_installed_at` is (re)stamped whenever the
     // setting flips off→on, on a live tick (no restart needed).
-    const enabled = tm?.coordinatorWatchdogEnabled !== false;
+    const globalEnabled = tm?.coordinatorWatchdogEnabled !== false;
     const enabledLast = store.metaGet(META_ENABLED_LAST);
-    if (!enabled) {
+    if (!globalEnabled && !deps.loadPolicyForProject) {
       if (enabledLast !== "false") {
         store.metaSet(META_ENABLED_LAST, "false");
       }
       return;
     }
-    if (enabledLast !== "true") {
+    if (globalEnabled && enabledLast !== "true") {
       store.metaSet(META_INSTALLED_AT, String(nowMs));
       store.metaSet(META_ENABLED_LAST, "true");
     }
     const installedAt =
       Number(store.metaGet(META_INSTALLED_AT) ?? 0) || 0;
-    const baseMs =
-      (tm?.coordinatorIdleMinutes ?? DEFAULT_COORDINATOR_IDLE_MINUTES) *
-      60_000;
-    const maxNudges =
-      tm?.coordinatorMaxNudges ?? DEFAULT_COORDINATOR_MAX_NUDGES;
-    const maxAgeMs =
-      (tm?.coordinatorMaxThreadAgeHours ??
-        DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS) * 3_600_000;
+    const coordPolicyCache = new Map<string, Policy | null>();
+    const timingForCoordinator = async (projectId: string | null | undefined) => {
+      if (!deps.loadPolicyForProject || !projectId) return tm;
+      if (!coordPolicyCache.has(projectId)) {
+        coordPolicyCache.set(
+          projectId,
+          await monitoringPolicyForProject(projectId, globalPolicy),
+        );
+      }
+      return (coordPolicyCache.get(projectId) ?? globalPolicy)?.timing;
+    };
     // §5.6 п. 1 (r34.24, PLUG-447): a queue row leaves the wait list only
     // when ITS project's effective mode is `strict`. `project_id IS NULL`
     // (or an unresolvable mode) is never `strict` — no borrowing of a
@@ -6341,6 +6472,19 @@ ${specNextStep}` : ""),
         }
         // §5.6 (r34.1): archived threads are ignored unconditionally.
         if (thread.archivedAt != null) continue;
+        const threadTm = await timingForCoordinator(
+          thread.projectId ??
+            (taskList.length ? store.getTask(taskList[0]!)?.project_id : null),
+        );
+        if (threadTm?.coordinatorWatchdogEnabled === false) continue;
+        const baseMs =
+          (threadTm?.coordinatorIdleMinutes ?? DEFAULT_COORDINATOR_IDLE_MINUTES) *
+          60_000;
+        const maxNudges =
+          threadTm?.coordinatorMaxNudges ?? DEFAULT_COORDINATOR_MAX_NUDGES;
+        const maxAgeMs =
+          (threadTm?.coordinatorMaxThreadAgeHours ??
+            DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS) * 3_600_000;
         if (thread.status === "active") {
           // An active turn ends the quiet epoch — but a nudge-woken
           // turn must not move the anchor: the cumulative N/3N/7N/11N
@@ -6623,7 +6767,7 @@ ${specNextStep}` : ""),
     row: DelegationRow,
     s: ReconcileSummary,
   ) => {
-    const { policy: p6 } = await deps.loadPolicy();
+    const p6 = await monitoringPolicyForRow(row);
     const dispatchGrace =
       (p6?.timing?.postDispatchGraceMinutes ??
         DEFAULT_POST_DISPATCH_GRACE_MINUTES) * 60_000;

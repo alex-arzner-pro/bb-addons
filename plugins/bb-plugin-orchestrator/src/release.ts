@@ -28,6 +28,10 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  policyLoadRefusalError,
+  type ProjectPolicyLoad,
+} from "./project-config.js";
+import {
   getPriority as osGetPriority,
   hostname as osHostname,
   setPriority as osSetPriority,
@@ -373,6 +377,10 @@ export interface ReleaseDeps {
   /** ADR-0049: BB server write-once/atomic-spawn contract probe. */
   serverCapabilities?: ServerCapabilitiesProbe;
   loadPolicy(): Promise<PolicyLoad>;
+  /** §41.7: optional per-project policy loader; absent → `loadPolicy()`. */
+  loadPolicyForProject?(
+    projectId: string | null | undefined,
+  ): Promise<ProjectPolicyLoad>;
   loadReleaseConfig(): ReleaseConfigLoad;
   probes: ExecutorProbes;
   /** §5 token dir — where the shared pre-push hook looks for
@@ -787,39 +795,39 @@ export function normalizeGitRemoteUrl(raw: string): string | null {
  * substituting the delegation project (ADR-0018, дополнение r8). The
  * remote url never reaches messages (it may carry a token).
  */
-export async function settingsProjectId(
+export type RepoProjectResolution =
+  | { ok: true; projectId: string }
+  | { ok: false; kind: "failure"; reason: string }
+  | { ok: false; kind: "no-match"; reason: string }
+  | { ok: false; kind: "ambiguous"; candidates: string[]; reason: string };
+
+/**
+ * §41.6 п.2: Pure repository-to-project resolution extracted from
+ * `settingsProjectId` without writing `orchestrator-leaks.json`.
+ * Keeps the exact release §6 rules (worktree root → `bb project list` →
+ * main `local_path` realpath → `origin` fallback → delegation tie-break).
+ */
+export async function resolveRepoProjectId(
   deps: Pick<ReleaseDeps, "cmd" | "bbCli" | "localHostId" | "t">,
   repo: string,
   delegationProjectId: string,
   config: ReleaseConfig | null,
-): Promise<string> {
+): Promise<RepoProjectResolution> {
   const t = deps.t ?? T_RU;
-  const unknown = (why: string) =>
-    new OrchestratorError(
-      "release-settings-unknown",
-      t("rel.settingsUnknown", {
-        why,
-        delegation: delegationProjectId,
-      }),
-      t("rel.settingsUnknownHint"),
-    );
 
-  // §6 п.1 / §35.7: единая проверка рабочего корня (`resolveGitWorktreeRoot`).
-  // При `separate-git-dir` это истинный `show-toplevel`, а не каталог
-  // метаданных из первой записи `worktree list`. Сбой проверки (ошибка
-  // `worktree list`, `rev-parse` или realpath) — немедленный отказ §6 п.5 до
-  // `bb project list` и поиска по `origin`: проект настройки неизвестен.
-  // `bare`/связанный worktree с вынесенными метаданными (`noMainWorktree`) —
-  // не сбой, а отсутствие пути: `mainDir = null`, дальше штатный §6 п.3.
+  // §6 п.1 / §35.7: unified worktree root resolution (`resolveGitWorktreeRoot`).
   const rootResolution = await resolveGitWorktreeRoot(deps.cmd, repo);
   if (!rootResolution.repoRoot && !rootResolution.noMainWorktree) {
-    throw unknown(
-      rootResolution.failureReason === "realpath-failed"
-        ? t("rel.realpathFailed")
-        : t("rel.worktreeListFailed", {
-            code: rootResolution.gitExitCode ?? 1,
-          }),
-    );
+    return {
+      ok: false,
+      kind: "failure",
+      reason:
+        rootResolution.failureReason === "realpath-failed"
+          ? t("rel.realpathFailed")
+          : t("rel.worktreeListFailed", {
+              code: rootResolution.gitExitCode ?? 1,
+            }),
+    };
   }
   const mainDir = rootResolution.repoRoot ?? null;
 
@@ -827,7 +835,11 @@ export async function settingsProjectId(
     timeoutMs: 15_000,
   });
   if (listRes.exitCode !== 0) {
-    throw unknown(t("rel.projectListFailed", { code: listRes.exitCode }));
+    return {
+      ok: false,
+      kind: "failure",
+      reason: t("rel.projectListFailed", { code: listRes.exitCode }),
+    };
   }
   let projects: BbProjectListItem[];
   try {
@@ -835,15 +847,16 @@ export async function settingsProjectId(
     if (!Array.isArray(parsed)) throw new Error("not an array");
     projects = parsed as BbProjectListItem[];
   } catch {
-    throw unknown(t("rel.projectListJson"));
+    return {
+      ok: false,
+      kind: "failure",
+      reason: t("rel.projectListJson"),
+    };
   }
 
   const localHost = deps.localHostId
     ? String((await deps.localHostId()) ?? "")
     : "";
-  // §6 п.2: the project's MAIN path on THIS host — the default
-  // local_path source whose hostId is this host (an unset hostId is a
-  // pre-hostfield record). Secondary sources never count.
   const mainPathOf = (p: BbProjectListItem): string | null => {
     for (const s of p.sources ?? []) {
       if (s.type !== "local_path" || !s.path || s.isDefault !== true) continue;
@@ -859,7 +872,11 @@ export async function settingsProjectId(
     try {
       root = await realpath(mainDir);
     } catch {
-      throw unknown(t("rel.realpathFailed"));
+      return {
+        ok: false,
+        kind: "failure",
+        reason: t("rel.realpathFailed"),
+      };
     }
     for (const p of projects) {
       if (!p.id) continue;
@@ -868,8 +885,7 @@ export async function settingsProjectId(
       try {
         if ((await realpath(mainPath)) === root) candidates.add(p.id);
       } catch {
-        // §6 п.2: a path missing on this machine is no candidate
-        // and no error.
+        // §6 п.2: a path missing on this machine is no candidate and no error.
       }
     }
   }
@@ -883,12 +899,15 @@ export async function settingsProjectId(
       { timeoutMs: 30_000 },
     );
     if (remote.exitCode !== 0) {
-      throw unknown(t("rel.remoteUrlFailed", { code: remote.exitCode }));
+      return {
+        ok: false,
+        kind: "failure",
+        reason: t("rel.remoteUrlFailed", { code: remote.exitCode }),
+      };
     }
     const want = normalizeGitRemoteUrl(remote.stdout);
     if (want) {
       for (const p of projects) {
-        // an explicit `projects` entry is required (§6 п.3)
         if (!p.id || !config?.projects?.[p.id]) continue;
         const their = p.gitRemoteUrl
           ? normalizeGitRemoteUrl(p.gitRemoteUrl)
@@ -901,39 +920,73 @@ export async function settingsProjectId(
     }
   }
 
-  // §22.1: the resolved `leaks` settings feed the shared `pre-commit`
-  // gate via a snapshot in the COMMON git dir — every worktree of this
-  // repo (the coordinator's and the executors' copies alike) scans
-  // staged diffs with the same rules. Best-effort: a failed write must
-  // not break the release pipeline.
-  const finish = async (pid: string) => {
-    if (config) {
-      try {
-        await writeLeaksSnapshot(deps, repo, resolveProject(config, pid));
-      } catch {
-        // the hook scans with built-in rules without a snapshot
-      }
-    }
-    return pid;
-  };
-
   // §6 п.4: one candidate → it; several → the delegation's project if
-  // among them, else ambiguous; none → unknown.
-  if (candidates.size === 1) return finish([...candidates][0]!);
+  // among them, else ambiguous; none → no-match.
+  if (candidates.size === 1) {
+    return { ok: true, projectId: [...candidates][0]! };
+  }
   if (candidates.size > 1) {
-    if (candidates.has(delegationProjectId)) {
-      return finish(delegationProjectId);
+    if (delegationProjectId && candidates.has(delegationProjectId)) {
+      return { ok: true, projectId: delegationProjectId };
     }
-    throw new OrchestratorError(
-      "release-settings-ambiguous",
-      t("rel.settingsAmbiguous", {
-        list: [...candidates].sort().join(", "),
+    const sorted = [...candidates].sort();
+    return {
+      ok: false,
+      kind: "ambiguous",
+      candidates: sorted,
+      reason: t("rel.settingsAmbiguous", {
+        list: sorted.join(", "),
         delegation: delegationProjectId,
       }),
-      t("rel.settingsAmbiguousHint"),
+    };
+  }
+  return {
+    ok: false,
+    kind: "no-match",
+    reason: t("rel.settingsNoMatch"),
+  };
+}
+
+export async function settingsProjectId(
+  deps: Pick<ReleaseDeps, "cmd" | "bbCli" | "localHostId" | "t">,
+  repo: string,
+  delegationProjectId: string,
+  config: ReleaseConfig | null,
+): Promise<string> {
+  const t = deps.t ?? T_RU;
+  const resolved = await resolveRepoProjectId(
+    deps,
+    repo,
+    delegationProjectId,
+    config,
+  );
+  if (!resolved.ok) {
+    if (resolved.kind === "ambiguous") {
+      throw new OrchestratorError(
+        "release-settings-ambiguous",
+        resolved.reason,
+        t("rel.settingsAmbiguousHint"),
+      );
+    }
+    throw new OrchestratorError(
+      "release-settings-unknown",
+      t("rel.settingsUnknown", {
+        why: resolved.reason,
+        delegation: delegationProjectId,
+      }),
+      t("rel.settingsUnknownHint"),
     );
   }
-  throw unknown(t("rel.settingsNoMatch"));
+  // §22.1: the resolved `leaks` settings feed the shared `pre-commit`
+  // gate via a snapshot in the COMMON git dir.
+  if (config) {
+    try {
+      await writeLeaksSnapshot(deps, repo, resolveProject(config, resolved.projectId));
+    } catch {
+      // the hook scans with built-in rules without a snapshot
+    }
+  }
+  return resolved.projectId;
 }
 
 /** §22.1: `<git common dir>/orchestrator-leaks.json` — the settings
@@ -3709,6 +3762,34 @@ export async function runRelease(
     delegationProjectId,
     cfg.config,
   );
+  if (delegationProjectId && settingsProject !== delegationProjectId) {
+    deps.log?.warn?.(
+      `orchestrator release: repository project ${settingsProject} differs from task project ${delegationProjectId}; using ${settingsProject}`,
+    );
+  }
+  // §41.7 п.2: effective policy of the release repository's project (used for
+  // release-audit level/route, confidentialPaths, and verifyReleaseDocumentsGate).
+  let effectivePolicyLoad: PolicyLoad = policyLoad;
+  if (deps.loadPolicyForProject) {
+    const projLoad = await deps.loadPolicyForProject(settingsProject);
+    if (!projLoad.policy) {
+      throw policyLoadRefusalError(projLoad, t);
+    }
+    if (!projLoad.policy.levels[AUDIT_LEVEL]) {
+      throw new OrchestratorError(
+        "release-level-missing",
+        t("rel.auditLevelMissing", { level: AUDIT_LEVEL }),
+        t("rel.auditLevelMissingHint"),
+      );
+    }
+    if (projLoad.policy.levels[AUDIT_LEVEL].autoFallback !== true) {
+      throw new OrchestratorError(
+        "policy.releaseAuditAutoFallbackRequired",
+        "levels.release-audit.autoFallback: true required",
+      );
+    }
+    effectivePolicyLoad = projLoad;
+  }
   const project = resolveProject(cfg.config!, settingsProject);
   const commonDirRaw = await git(deps, repo, [
     "rev-parse",
@@ -3858,7 +3939,7 @@ export async function runRelease(
         project,
         repo,
         branch,
-        policyLoad: policyLoad as PolicyLoad & { policy: Policy },
+        policyLoad: effectivePolicyLoad as PolicyLoad & { policy: Policy },
         settingsProjectId: settingsProject,
         delegationProjectId,
         copyRestore,
@@ -4512,6 +4593,17 @@ async function runReleaseMergedUpstream(
     delegationProjectId,
     config,
   );
+  if (delegationProjectId && settingsProject !== delegationProjectId) {
+    deps.log?.warn?.(
+      `orchestrator release: repository project ${settingsProject} differs from task project ${delegationProjectId}; using ${settingsProject}`,
+    );
+  }
+  if (deps.loadPolicyForProject) {
+    const projLoad = await deps.loadPolicyForProject(settingsProject);
+    if (!projLoad.policy) {
+      throw policyLoadRefusalError(projLoad, t);
+    }
+  }
   const project = resolveProject(config, settingsProject);
   if (
     isLiveCheckoutMigrating(deps.store, repo)
@@ -5404,7 +5496,14 @@ async function runReleaseSteps(
           onDispatchFailure: "fail",
           auditRootDelegationId: auditRow.id,
         },
-        deps.stepsDeps,
+        {
+          ...deps.stepsDeps,
+          policy: deps.loadPolicyForProject
+            ? () => policyLoad.policy
+            : deps.stepsDeps.policy,
+          loadPolicyForProject:
+            deps.loadPolicyForProject ?? deps.stepsDeps.loadPolicyForProject,
+        },
       );
       return { auditRow, res };
     });
@@ -6504,7 +6603,14 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           );
           const count = (Number.isFinite(prev) ? prev : 0) + 1;
           deps.store.setSetupError(delegation.id, "verdict-read-failure", String(count));
-          const { policy: timingPolicy } = await deps.loadPolicy();
+          const releaseProjectId = row.settings_project_id ?? row.project_id;
+          const timingPolicy = deps.loadPolicyForProject
+            ? (
+                await deps
+                  .loadPolicyForProject(releaseProjectId)
+                  .catch(() => null)
+              )?.policy ?? (await deps.loadPolicy()).policy
+            : (await deps.loadPolicy()).policy;
           const maxAttempts = timingPolicy?.timing?.reviewVerdictMaxAttempts ?? 10;
           if (count > maxAttempts) {
             deps.store.addSetupError(

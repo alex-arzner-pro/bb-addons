@@ -46,6 +46,11 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { OrchestratorError } from "./errors.js";
+import {
+  policyLoadRefusalError,
+  type ProjectPolicyLoad,
+} from "./project-config.js";
+import type { RepoProjectResolution } from "./release.js";
 import { T_RU, type T } from "./i18n/index.js";
 import { runChecked, type BbCli } from "./bb-cli.js";
 import type { DelegationRow, DelegationStore } from "./store.js";
@@ -145,7 +150,20 @@ export interface MergeDeps {
     level: string;
     from?: string;
     instructions?: string;
+    projectId?: string | null;
   }): Promise<{ delegationId: number; threadId: string | null }>;
+  /** §41.6 п.2: true when `projectConfigs` has any layer or invalid JSON.
+   * When absent/false, `merge` skips repo-project resolution for policy selection. */
+  hasProjectConfigs?: () => boolean;
+  /** §41.6 п.2: pure repo-to-project resolver (`resolveRepoProjectId`, no leaks snapshot). */
+  resolveRepoProject?: (
+    repo: string,
+    delegationProjectId: string,
+  ) => Promise<RepoProjectResolution>;
+  /** §41.7: optional per-project policy loader; absent → legacy global behavior. */
+  loadPolicyForProject?: (
+    projectId: string | null | undefined,
+  ) => Promise<ProjectPolicyLoad>;
   /**
    * §17.2 (e2e 1): force the delegation's bookkeeping up to date before
    * judging `done` — BB's outcome notice reaches the coordinator seconds
@@ -550,6 +568,43 @@ export async function runMerge(
     );
   }
   const repo = env.path;
+  // §41.6 п.2: When `projectConfigs` is non-empty, resolve the repository's
+  // canonical bb project fail-closed (no silent fallback on git/list failure or
+  // ambiguity; clean no-match falls back to delegation.project_id with warning).
+  let effectiveProjectId: string | null = row.project_id ?? null;
+  if (deps.hasProjectConfigs?.()) {
+    if (deps.resolveRepoProject) {
+      const res = await deps.resolveRepoProject(repo, row.project_id ?? "");
+      if (!res.ok) {
+        if (res.kind === "failure" || res.kind === "ambiguous") {
+          throw new OrchestratorError(
+            "repo-project-unresolved",
+            t("del.repoProjectUnresolved", {
+              why: res.reason,
+              delegation: row.project_id ?? "—",
+            }),
+          );
+        }
+        deps.log?.warn?.(
+          `orchestrator merge: repository project not matched (${res.reason}); using delegation project ${row.project_id ?? "—"}`,
+        );
+        effectiveProjectId = row.project_id ?? null;
+      } else {
+        effectiveProjectId = res.projectId;
+        if (row.project_id && res.projectId !== row.project_id) {
+          deps.log?.warn?.(
+            `orchestrator merge: repository project ${res.projectId} differs from task project ${row.project_id}; using ${res.projectId}`,
+          );
+        }
+      }
+    }
+    if (deps.loadPolicyForProject) {
+      const projLoad = await deps.loadPolicyForProject(effectiveProjectId);
+      if (!projLoad.policy) {
+        throw policyLoadRefusalError(projLoad, t);
+      }
+    }
+  }
   const git: Git = (args, opts) => deps.git(repo, args, opts);
   const gitText = async (args: string[]): Promise<string> => {
     const r = await git(args);
@@ -898,6 +953,7 @@ export async function runMerge(
         level: row.level,
         from: resultSha,
         instructions: fixInstructions,
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
       });
       store.setMergeStatus(row.id, "fix-delegated");
       await notifyCoordinator(

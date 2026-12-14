@@ -189,7 +189,11 @@ export const EN: Record<string, string> = {
   "del.limitActive": "active delegations {count}/{max}",
   "del.limitActiveHint":
     "wait for an active delegation to finish or raise limits.maxActive",
+  "del.limitActiveProject": "project {project}: active delegations {count}/{max}",
   "del.limitLevel": "active \"{level}\" delegations {count}/{max}",
+  "del.limitLevelProject": "project {project}: active \"{level}\" delegations {count}/{max}",
+  "del.repoProjectUnresolved":
+    "cannot resolve repository bb project ({why}; delegation project: {delegation})",
   "del.taskDelegated": "task {taskKey} already has an active executor",
   "del.taskDelegatedHint":
     "use `bb orchestrator status` / `bb orchestrator cancel` first",
@@ -778,6 +782,12 @@ export const EN: Record<string, string> = {
   "pol.levelNotExecutor": 'level "{level}" does not have role "executor"',
   "pol.levelName": "must be a level name",
   "pol.levelNotAuditor": 'level "{level}" does not have role "auditor"',
+  "pol.projectUnknownKey": 'unknown key "{key}" in project config layer',
+  "pol.projectQuotaShared":
+    "provider quotas and global route identity are instance-wide and cannot be overridden per project",
+  "pol.projectNullNotAllowed": "null is only allowed to remove a route in policy.routes",
+  "pol.projectLimitAboveGlobal":
+    "project limit ({value}) exceeds the global limit ({global}); the global ceiling still applies",
   "pol.isObject": "must be an object",
   "pol.intGe0": "must be an integer ≥ 0",
   "pol.intGe1": "must be an integer ≥ 1",
@@ -899,6 +909,7 @@ export const EN: Record<string, string> = {
     "Merge a finished round's result into the coordinator's " +
     "worktree (§14)",
   "cli.helpPolicyS": "Show or validate the configured policy",
+  "cli.helpProjectConfigS": "Show, validate or edit per-project configuration overrides",
   "cli.helpInstructionsS": "Print the generated routing rule (§3)",
   "cli.helpReconcileS":
     "Force a reconciliation pass (watchdog stage)",

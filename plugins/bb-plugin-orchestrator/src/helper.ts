@@ -25,9 +25,15 @@ import {
   quotaGroupOf,
   routeNameChain,
   samePreset,
+  type Policy,
   type PolicyLoad,
   type PolicyRoute,
 } from "./policy.js";
+import {
+  delegationEffectiveProjectId,
+  policyLoadRefusalError,
+  type ProjectPolicyLoad,
+} from "./project-config.js";
 import { NO_ROLE, isRoleId } from "./roles.js";
 import {
   quotaGroupsOfRow,
@@ -235,6 +241,12 @@ export interface HelperDeps {
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
   /** The live parsed policy (§19.1 needs-configuration input). */
   loadPolicy(): Promise<PolicyLoad>;
+  /** §41.7: optional per-project policy loader; absent → `loadPolicy()`. */
+  loadPolicyForProject?(
+    projectId: string | null | undefined,
+  ): Promise<ProjectPolicyLoad>;
+  /** §41.7: optional sync per-project policy lookup for cross-project quota accounting. */
+  policyForProject?(projectId: string | null | undefined): Policy | null;
   helpers(): HelpersSettings;
   callerFacts(threadId: string): Promise<HelperCallerFacts>;
   /** Zero-Leak §3.2 п.1 / Б4: the host of the reused environment (the
@@ -602,8 +614,17 @@ export async function runHelper(
 ): Promise<HelperResult> {
   return deps.enqueue(async () => {
     const { caller } = await authorizeCaller(input, deps);
-    const load = await deps.loadPolicy();
+    const load: PolicyLoad & Partial<ProjectPolicyLoad> =
+      deps.loadPolicyForProject
+        ? await deps.loadPolicyForProject(caller.projectId)
+        : await deps.loadPolicy();
     if (!load.policy) {
+      if (
+        load.source === "project" ||
+        load.errors[0]?.path.startsWith("projectConfigs")
+      ) {
+        throw policyLoadRefusalError(load, deps.t);
+      }
       throw new OrchestratorError(
         "needs-configuration",
         "the policy is not configured or is invalid",
@@ -638,24 +659,52 @@ export async function runHelper(
     // jumps the parked queue even in a freed-slot gap). A row still
     // dispatching (no thread, no queued_at) holds no claim — same
     // rank-LAST rule as the delegate busy gate.
+    const foreignRowPolicies = new Map<string, Policy | null>();
+    if (!deps.policyForProject && deps.loadPolicyForProject) {
+      const pids = new Set<string>();
+      for (const d of deps.store.listActive()) {
+        const dp = delegationEffectiveProjectId(deps.store, d);
+        if (dp) pids.add(dp);
+      }
+      for (const h of deps.store.listActiveHelpers()) {
+        if (h.project_id) pids.add(h.project_id);
+      }
+      for (const pid of pids) {
+        const loaded = await deps.loadPolicyForProject(pid).catch(() => null);
+        foreignRowPolicies.set(pid, loaded?.policy ?? null);
+      }
+    }
+    const policyOfForeignProject = (
+      pid: string | null | undefined,
+    ): Policy | null => {
+      if (!pid) return load.policy;
+      if (deps.policyForProject) return deps.policyForProject(pid) ?? load.policy;
+      if (foreignRowPolicies.has(pid)) {
+        return foreignRowPolicies.get(pid) ?? load.policy;
+      }
+      return load.policy;
+    };
     const groupBusy = (name: string, r: PolicyRoute): number => {
       const group = quotaGroupOf(r, name, load.policy);
       const delegations = deps.store
         .listActive()
-        .filter(
-          (d) =>
-            (d.thread_id !== null || d.queued_at !== null) &&
-            quotaGroupsOfRow(d, load.policy).has(group),
-        ).length;
+        .filter((d) => {
+          if (d.thread_id === null && d.queued_at === null) return false;
+          const dPolicy = policyOfForeignProject(
+            delegationEffectiveProjectId(deps.store, d),
+          );
+          return quotaGroupsOfRow(d, dPolicy).has(group);
+        }).length;
       const helpers = deps.store
         .listActiveHelpers()
         .filter((h) => {
           if (!h.route) return false;
-          const hr = findRoute(load.policy, h.route);
+          const hPolicy = policyOfForeignProject(h.project_id);
+          const hr = findRoute(hPolicy, h.route);
           return (
             (hr
-              ? quotaGroupOf(hr, h.route, load.policy)
-              : canonicalQuotaGroup(h.route, load.policy)) === group
+              ? quotaGroupOf(hr, h.route, hPolicy)
+              : canonicalQuotaGroup(h.route, hPolicy)) === group
           );
         }).length;
       return delegations + helpers;
@@ -762,6 +811,13 @@ export async function runHelper(
       {
         perCaller: cfg.maxActive,
         sharedMax: load.policy.limits?.maxActive,
+        projectMax: load.projectLimits?.maxActive,
+        projectLimitMessage: (count, max) =>
+          deps.t("del.limitActiveProject", {
+            project: caller.projectId,
+            count,
+            max,
+          }),
       },
     );
     const title = helperTitle(
@@ -780,7 +836,9 @@ export async function runHelper(
       );
       const fresh = await readHelperPreset(deps, route.preset);
       const liveCaller = await deps.callerFacts(input.threadId!);
-      const livePolicy = (await deps.loadPolicy()).policy;
+      const livePolicy = deps.loadPolicyForProject
+        ? (await deps.loadPolicyForProject(caller.projectId)).policy
+        : (await deps.loadPolicy()).policy;
       const liveRoute = livePolicy?.routes[route.routeName];
       verifyHelperRoute(route.routeName, liveRoute, fresh, deps.t);
       if (!sameHelperPreset(verifiedPreset, fresh)) {
@@ -1430,12 +1488,26 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
      * level's resolved route), not one shared constant. */
     checkTimers: async () => {
       const nowMs = now();
-      const load = await deps
+      const globalLoad = await deps
         .loadPolicy()
         .catch(() => ({ policy: null }) as PolicyLoad);
-      const firstMsOf = (r: HelperRow) =>
-        ((r.route ? findRoute(load.policy, r.route)?.firstResponseSeconds : undefined) ??
-          load.policy?.firstResponseSeconds ??
+      const projectPolicies = new Map<string, Policy | null>();
+      const policyForHelper = async (r: HelperRow): Promise<Policy | null> => {
+        if (!deps.loadPolicyForProject || !r.project_id) return globalLoad.policy;
+        if (!projectPolicies.has(r.project_id)) {
+          const loaded = await deps
+            .loadPolicyForProject(r.project_id)
+            .catch(() => null);
+          projectPolicies.set(
+            r.project_id,
+            loaded?.policy ?? globalLoad.policy,
+          );
+        }
+        return projectPolicies.get(r.project_id) ?? globalLoad.policy;
+      };
+      const firstMsOf = (r: HelperRow, p: Policy | null) =>
+        ((r.route ? findRoute(p, r.route)?.firstResponseSeconds : undefined) ??
+          p?.firstResponseSeconds ??
           60) * 1000;
       for (const r of deps.store.listActiveHelpers()) {
         if (
@@ -1471,7 +1543,8 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
         } catch {
           continue;
         }
-        if (nowMs - latest > firstMsOf(r)) {
+        const hPolicy = await policyForHelper(r);
+        if (nowMs - latest > firstMsOf(r, hPolicy)) {
           await finish(
             r,
             "stalled",

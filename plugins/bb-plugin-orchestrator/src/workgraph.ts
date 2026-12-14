@@ -9,6 +9,10 @@ import fs, { existsSync, readFileSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { OrchestratorError } from "./errors.js";
+import {
+  policyLoadRefusalError,
+  type ProjectPolicyLoad,
+} from "./project-config.js";
 import type { CmdRunner } from "./cmd.js";
 import { createBbCli, type BbCli } from "./bb-cli.js";
 import type {
@@ -1051,6 +1055,9 @@ export async function runEnqueue(
     hasChecksCommands?: boolean;
     approvalMode?: "auto" | "manual" | null;
     policy?: Policy;
+    loadPolicyForProject?: (
+      projectId: string | null | undefined,
+    ) => Promise<ProjectPolicyLoad>;
     project?: ResolvedProject | null;
     resolveProject?: (
       projectId: string,
@@ -1082,6 +1089,34 @@ export async function runEnqueue(
       "invalid-arguments",
       "укажи ключ задачи: bb orchestrator enqueue <KEY> ...",
     );
+  }
+
+  // §41.6 п.1 + §41.4 п.3: Resolve canonical task project before enqueueing so
+  // project-specific policy errors refuse before any task_queue write.
+  let preResolvedProjectId: string | null = null;
+  if (deps.loadPolicyForProject) {
+    preResolvedProjectId =
+      (deps.projectId && deps.projectId.trim()) ||
+      (await resolveTaskProjectId(deps.store, taskKey, {
+        bbCli: deps.bbCli,
+        cmd: deps.cmd,
+        tracker: deps.tracker,
+        heal: true,
+        log: deps.log,
+      })) ||
+      (deps.ctx.projectId && deps.ctx.projectId.trim()) ||
+      null;
+    const pLoad = await deps.loadPolicyForProject(preResolvedProjectId);
+    if (!pLoad.policy) {
+      if (
+        pLoad.source === "project" ||
+        pLoad.errors[0]?.path.startsWith("projectConfigs")
+      ) {
+        throw policyLoadRefusalError(pLoad);
+      }
+    } else {
+      deps = { ...deps, policy: pLoad.policy };
+    }
   }
 
   // §29.2 п.1 + §29.4: flag --mode restricted to owner
@@ -1547,6 +1582,7 @@ export async function runEnqueue(
   const initialNodeAlarmAt = now + queueStallMinutes * 60_000;
 
   const targetProjectId =
+    preResolvedProjectId ||
     (deps.projectId && deps.projectId.trim()) ||
     (await resolveTaskProjectId(deps.store, taskKey, {
       bbCli: deps.bbCli,
@@ -4974,6 +5010,12 @@ export interface RunQueueDeps {
   getWorkGraphMode?: (projectId?: string | null) => WorkGraphMode;
   autoAdvance?: boolean;
   maxActiveTasks?: number;
+  /** §41.5 п.4: per-project `maxActiveTasks` ceiling from `projectConfigs`. */
+  projectMaxActiveTasks?: (projectId: string | null | undefined) => number | undefined;
+  /** §41.7: optional per-project policy loader; absent → `deps.policy`. */
+  loadPolicyForProject?: (
+    projectId: string | null | undefined,
+  ) => Promise<ProjectPolicyLoad>;
   repoRoot?: string;
   mergeBaseBranch?: string | null;
   resolveTaskRepoContext?: (
@@ -5596,6 +5638,45 @@ export async function runRunQueue(
   const transitions: TaskTransitionRow[] = [];
   let advancedCount = 0;
 
+  // §41.4 п.3 + §41.7: per-project effective policy cache for this pass.
+  const projectPolicyLoads = new Map<string, ProjectPolicyLoad>();
+  const warnedInvalidProjects = new Set<string>();
+  const resolveTaskPolicyDeps = async (
+    projectId: string | null | undefined,
+  ): Promise<{ deps: RunQueueDeps; load?: ProjectPolicyLoad } | null> => {
+    if (!deps.loadPolicyForProject) return { deps };
+    const key = projectId?.trim() ?? "";
+    let load = projectPolicyLoads.get(key);
+    if (!load) {
+      load = await deps.loadPolicyForProject(key || null);
+      projectPolicyLoads.set(key, load);
+    }
+    if (!load.policy) {
+      const isProjectPolicyErr =
+        load.source === "project" ||
+        Boolean(load.errors[0]?.path.startsWith("projectConfigs"));
+      if (isProjectPolicyErr) {
+        if (!warnedInvalidProjects.has(key)) {
+          warnedInvalidProjects.add(key);
+          const first = load.errors[0];
+          deps.log?.warn?.(
+            `orchestrator run-queue: skipping project ${key || "(none)"}: project-policy-invalid: ${first ? `${first.path}: ${first.message}` : "invalid"}`,
+          );
+        }
+        return null;
+      }
+      return { load, deps };
+    }
+    return {
+      load,
+      deps: {
+        ...deps,
+        policy: load.policy,
+        routePolicy: () => load!,
+      },
+    };
+  };
+
   const shouldAdvance =
     deps.workGraphMode === "strict" ||
     deps.autoAdvance === true ||
@@ -5615,6 +5696,8 @@ export async function runRunQueue(
         const taskMode = getTaskMode(task.project_id);
         if (taskMode === "off") continue;
         if (skipForShadow(task, taskMode)) continue;
+        const resolvedDeps = await resolveTaskPolicyDeps(task.project_id);
+        if (!resolvedDeps) continue;
         try {
           const taskRepo = deps.resolveTaskRepoContext
             ? await deps.resolveTaskRepoContext(task)
@@ -5629,7 +5712,7 @@ export async function runRunQueue(
           const taskMergeBase = taskRepo.mergeBaseBranch ?? mergeBaseBranch;
           const advanced = await advanceActiveTask(
             task,
-            deps,
+            resolvedDeps.deps,
             taskRepoRoot,
             taskMergeBase,
             transitions,
@@ -5665,6 +5748,8 @@ export async function runRunQueue(
           const taskMode = getTaskMode(task.project_id);
           if (taskMode === "off") continue;
           if (skipForShadow(task, taskMode)) continue;
+          const resolvedDeps = await resolveTaskPolicyDeps(task.project_id);
+          if (!resolvedDeps) continue;
           if (!task.interaction_id) {
             try {
               const payload = parsePayload(task.payload);
@@ -5697,12 +5782,14 @@ export async function runRunQueue(
 
       // ── 1c. §34.4 (ADR-0037): Queue stall alarm for tasks stuck in queued ─────────
       const allQueued = deps.store.listQueuedTasks();
-      const queueStallMinutes =
-        deps.policy?.timing?.queueStallMinutes ?? 30;
       for (const qt of allQueued) {
         const taskMode = getTaskMode(qt.project_id);
         if (taskMode === "off") continue;
         if (skipForShadow(qt, taskMode)) continue;
+        const resolvedDeps = await resolveTaskPolicyDeps(qt.project_id);
+        if (!resolvedDeps) continue;
+        const queueStallMinutes =
+          resolvedDeps.deps.policy?.timing?.queueStallMinutes ?? 30;
         if (qt.node_alarm_at !== null && now >= qt.node_alarm_at) {
           const elapsedSeconds = Math.max(
             0,
@@ -5748,10 +5835,12 @@ export async function runRunQueue(
         const taskMode = getTaskMode(pt.project_id);
         if (taskMode === "off") continue;
         if (skipForShadow(pt, taskMode)) continue;
+        const resolvedDeps = await resolveTaskPolicyDeps(pt.project_id);
+        if (!resolvedDeps) continue;
         try {
           const advanced = await advancePrOpenTask(
             pt,
-            deps,
+            resolvedDeps.deps,
             transitions,
             now,
           );
@@ -5766,11 +5855,21 @@ export async function runRunQueue(
         }
       }
 
-      // ── 2. Take queued tasks ──────────────────────────────────────────
-      const currentActive = deps.store.listActiveTasks().filter((t) => {
+      // ── 2. Take queued tasks (§41.5 п.4: global + per-project maxActiveTasks) ──
+      const activeForCap = deps.store.listActiveTasks().filter((t) => {
         const m = getTaskMode(t.project_id);
         return m === "strict" || (m === "shadow" && deps.autoAdvance);
-      }).length;
+      });
+      const currentActive = activeForCap.length;
+      const activeByProject = new Map<string, number>();
+      for (const a of activeForCap) {
+        if (a.project_id) {
+          activeByProject.set(
+            a.project_id,
+            (activeByProject.get(a.project_id) ?? 0) + 1,
+          );
+        }
+      }
       let availableSlots = maxActiveTasks - currentActive;
 
       if (availableSlots > 0) {
@@ -5780,6 +5879,20 @@ export async function runRunQueue(
           const taskMode = getTaskMode(t.project_id);
           if (taskMode === "off") continue;
           if (skipForShadow(t, taskMode)) continue;
+          const resolvedDeps = await resolveTaskPolicyDeps(t.project_id);
+          if (!resolvedDeps) continue;
+
+          if (t.project_id) {
+            const projCap =
+              deps.projectMaxActiveTasks?.(t.project_id) ??
+              resolvedDeps.load?.maxActiveTasks;
+            if (
+              projCap !== undefined &&
+              (activeByProject.get(t.project_id) ?? 0) >= projCap
+            ) {
+              continue;
+            }
+          }
 
           let depsSatisfied = true;
           if (t.depends_on) {
@@ -5812,7 +5925,7 @@ export async function runRunQueue(
             const taskMergeBase = taskRepo.mergeBaseBranch ?? mergeBaseBranch;
             const started = await startQueuedTask(
               t,
-              deps,
+              resolvedDeps.deps,
               taskRepoRoot,
               taskMergeBase,
               transitions,
@@ -5821,6 +5934,12 @@ export async function runRunQueue(
               progressed = true;
               advancedCount++;
               availableSlots--;
+              if (t.project_id) {
+                activeByProject.set(
+                  t.project_id,
+                  (activeByProject.get(t.project_id) ?? 0) + 1,
+                );
+              }
             }
           } catch (e) {
             if ((e as any)?.code === "spec-gate-violation") throw e;
@@ -5906,6 +6025,9 @@ export async function runRunQueue(
     // 1. Evaluate queued tasks: start -> <target_node>
     for (const t of finalQueued) {
       if (getTaskMode(t.project_id) !== "shadow") continue;
+      const resolvedShadow = await resolveTaskPolicyDeps(t.project_id);
+      if (!resolvedShadow) continue;
+      const shadowDeps = resolvedShadow.deps;
       try {
         const payload = parsePayload(t.payload);
         const delegations = deps.store.delegationsByTask(t.task_key);
@@ -5920,7 +6042,7 @@ export async function runRunQueue(
           event: { type: "queue_take" },
           mode: t.confirmation_mode,
           counters: extractCounters(t),
-          maxRounds: resolveMaxReviewRounds(deps.policy),
+          maxRounds: resolveMaxReviewRounds(shadowDeps.policy),
           hasSpecPath: resolveHasSpecPath(deps.store, t),
         });
         const shadowEval: Record<string, unknown> = {
@@ -5946,7 +6068,7 @@ export async function runRunQueue(
             wouldTransition: shadowEval.would_transition,
             payload,
             defaultRepoRoot: repoRoot,
-            deps,
+            deps: shadowDeps,
             getTaskMode,
             now: passNow,
           });
@@ -5961,6 +6083,9 @@ export async function runRunQueue(
     // 2. Evaluate active tasks: would advance based on completed delegations or state
     for (const t of finalActive) {
       if (getTaskMode(t.project_id) !== "shadow") continue;
+      const resolvedShadow = await resolveTaskPolicyDeps(t.project_id);
+      if (!resolvedShadow) continue;
+      const shadowDeps = resolvedShadow.deps;
       try {
         const payload = parsePayload(t.payload);
         const delegations = deps.store.delegationsByTask(t.task_key);
@@ -5991,7 +6116,7 @@ export async function runRunQueue(
             event: failEvent,
             mode: t.confirmation_mode,
             counters: extractCounters(t),
-            maxRounds: resolveMaxReviewRounds(deps.policy),
+            maxRounds: resolveMaxReviewRounds(shadowDeps.policy),
             hasSpecPath: resolveHasSpecPath(deps.store, t),
           });
           if (res.allowed) {
@@ -6069,7 +6194,7 @@ export async function runRunQueue(
               event,
               mode: t.confirmation_mode,
               counters: extractCounters(t),
-              maxRounds: resolveMaxReviewRounds(deps.policy),
+              maxRounds: resolveMaxReviewRounds(shadowDeps.policy),
               hasSpecPath: resolveHasSpecPath(deps.store, t),
             });
             if (res.allowed) {
@@ -6099,7 +6224,7 @@ export async function runRunQueue(
             wouldTransition: wouldTrans,
             payload,
             defaultRepoRoot: repoRoot,
-            deps,
+            deps: shadowDeps,
             getTaskMode,
             now: passNow,
           });

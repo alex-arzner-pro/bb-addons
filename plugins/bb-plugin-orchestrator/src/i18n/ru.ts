@@ -190,7 +190,11 @@ export const RU: Record<string, string> = {
   "del.limitActive": "active delegations {count}/{max}",
   "del.limitActiveHint":
     "wait for an active delegation to finish or raise limits.maxActive",
+  "del.limitActiveProject": "проект {project}: активных раздач {count}/{max}",
   "del.limitLevel": "active \"{level}\" delegations {count}/{max}",
+  "del.limitLevelProject": "проект {project}: активных раздач уровня \"{level}\" {count}/{max}",
+  "del.repoProjectUnresolved":
+    "не удалось определить проект bb репозитория ({why}; проект раздачи: {delegation})",
   "del.taskDelegated": "task {taskKey} already has an active executor",
   "del.taskDelegatedHint":
     "use `bb orchestrator status` / `bb orchestrator cancel` first",
@@ -778,6 +782,12 @@ export const RU: Record<string, string> = {
     'уровень "{level}" без роли "executor"',
   "pol.levelName": "должно быть именем уровня",
   "pol.levelNotAuditor": 'уровень "{level}" без роли "auditor"',
+  "pol.projectUnknownKey": 'неизвестный ключ "{key}" в слое проекта',
+  "pol.projectQuotaShared":
+    "квоты провайдеров и глобальные маршруты общие на инстанс и не переопределяются по проекту",
+  "pol.projectNullNotAllowed": "null допускается только для удаления маршрута в policy.routes",
+  "pol.projectLimitAboveGlobal":
+    "предел проекта ({value}) выше глобального ({global}); действует глобальный потолок",
   "pol.isObject": "должен быть объект",
   "pol.intGe0": "должно быть целое ≥ 0",
   "pol.intGe1": "должно быть целое ≥ 1",
@@ -907,6 +917,7 @@ export const RU: Record<string, string> = {
   "cli.helpMergeS":
     "Влить итог завершённого захода в рабочую копию координатора (§14)",
   "cli.helpPolicyS": "Показать или проверить заданную политику",
+  "cli.helpProjectConfigS": "Показать, проверить или изменить попроектные переопределения",
   "cli.helpInstructionsS":
     "Напечатать сгенерированное правило раздачи (§3)",
   "cli.helpReconcileS":

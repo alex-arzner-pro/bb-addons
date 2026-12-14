@@ -20,6 +20,11 @@
 import { existsSync, realpathSync } from "node:fs";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import { isAbsolute as pathIsAbsolute, join as joinPath, resolve as resolvePath } from "node:path";
+import {
+  delegationEffectiveProjectId,
+  policyLoadRefusalError,
+  type ProjectPolicyLoad,
+} from "./project-config.js";
 import { OrchestratorError } from "./errors.js";
 import {
   requireServerMetadataContracts,
@@ -404,6 +409,12 @@ export interface DelegateDeps {
    * the binding repair and the cancelled-during-dispatch cleanup. */
   threads: DelegateThreads;
   loadPolicy(): Promise<PolicyLoad>;
+  /** §41.7: optional per-project policy loader; absent → `loadPolicy()`. */
+  loadPolicyForProject?(
+    projectId: string | null | undefined,
+  ): Promise<ProjectPolicyLoad>;
+  /** §41.7: optional sync per-project policy lookup for cross-project quota accounting. */
+  policyForProject?(projectId: string | null | undefined): Policy | null;
   probes: ExecutorProbes;
   /** §4 r30 (в): `system.config().primaryHostId` for `new-worktree`
    * presets without an explicit `machineId`. */
@@ -481,6 +492,12 @@ export interface DispatchStepsDeps {
   /** §2.3 r24: parsed policy for the level→role map; absent = name rule. */
   policy?: () => Policy | null;
   loadCurrentPolicy?: () => Promise<Policy | null>;
+  /** §41.7: optional per-project policy loader for row-scoped dispatch/reissue. */
+  loadPolicyForProject?: (
+    projectId: string | null | undefined,
+  ) => Promise<ProjectPolicyLoad>;
+  /** §41.7: optional sync per-project policy lookup for cross-project quota accounting. */
+  policyForProject?: (projectId: string | null | undefined) => Policy | null;
   /** routes the policy load marked unavailable — the skip/advance
    * step needs the same filter as `pickRoute`. */
   unavailableRoutes?: () => ReadonlySet<string>;
@@ -951,24 +968,39 @@ export async function runDelegate(
   }
   taskKey = taskKey.toUpperCase();
 
-  const load = await deps.loadPolicy();
+  let linkedTaskProjectId = "";
+  let effectiveProjectId: string | null =
+    params.projectId ?? params.caller.projectId ?? null;
+  let load: PolicyLoad & Partial<ProjectPolicyLoad>;
+  if (deps.loadPolicyForProject) {
+    // §33.0 п.3а + §41.6 п.1: resolve the task's canonical project BEFORE
+    // loading its effective policy so nested/cross-project tasks use their own layer.
+    linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
+    const preTaskRow = store.getTask(taskKey);
+    effectiveProjectId =
+      params.projectId ??
+      preTaskRow?.project_id ??
+      store.activeByTaskKey(taskKey)?.project_id ??
+      (linkedTaskProjectId || null) ??
+      store.delegationsByTask(taskKey).find((r) => r.project_id)?.project_id ??
+      params.caller.projectId ??
+      null;
+    load = await deps.loadPolicyForProject(effectiveProjectId);
+  } else {
+    load = await deps.loadPolicy();
+  }
   const policy = load.policy;
   if (!policy) {
-    const first = load.errors[0];
-    throw new OrchestratorError(
-      "policy-invalid",
-      t("del.policyInvalid", {
-        detail: first ? `${first.path}: ${first.message}` : "empty",
-      }),
-      t("del.policyInvalidHint"),
-    );
+    throw policyLoadRefusalError(load, t);
   }
 
   // §33.0 п.3а: the admission project is the task's linked bb project,
   // resolved BEFORE pickRoute/store.insert. A failed/unlinked read is
   // fail-closed for public routes (`projectId = ""`) and is never
   // replaced by the coordinator's project.
-  const linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
+  if (!deps.loadPolicyForProject) {
+    linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
+  }
 
   // §2.3: --route and --preset pick different kinds of destinations —
   // together the call is ambiguous.
@@ -1314,7 +1346,11 @@ export async function runDelegate(
     continueFrom = taskPayload.spec_amend_aborted_base_sha;
   }
 
-  const taskProjectId = params.projectId ?? taskRow?.project_id ?? params.caller.projectId;
+  const taskProjectId =
+    params.projectId ??
+    taskRow?.project_id ??
+    (deps.loadPolicyForProject ? effectiveProjectId : undefined) ??
+    params.caller.projectId;
   let routeName: string;
   let route: PolicyRoute;
   let presetSnapshot: PresetSnapshot;
@@ -1471,7 +1507,7 @@ export async function runDelegate(
     }
   }
 
-  // Limits (§4 step 1) — over the limit is a refusal, not a queue (§10).
+  // Limits (§4 step 1, §41.5 п.2) — over the limit is a refusal, not a queue (§10).
   // §19.1 (r33): helpers occupy the same `limits.maxActive` pool —
   // active helpers count together with delegations.
   const maxActive = policy.limits?.maxActive;
@@ -1485,6 +1521,23 @@ export async function runDelegate(
       );
     }
   }
+  const projectLimits = load.projectLimits;
+  if (projectLimits?.maxActive !== undefined && taskProjectId) {
+    const count =
+      store.activeCount({ projectId: taskProjectId }) +
+      store.helperActiveCount({ projectId: taskProjectId });
+    if (count >= projectLimits.maxActive) {
+      throw new OrchestratorError(
+        "limit-exceeded",
+        t("del.limitActiveProject", {
+          project: taskProjectId,
+          count,
+          max: projectLimits.maxActive,
+        }),
+        t("del.limitActiveHint"),
+      );
+    }
+  }
   const perLevel = policy.limits?.perLevel?.[level];
   if (perLevel !== undefined) {
     const count = store.activeCountByLevel(level);
@@ -1492,6 +1545,21 @@ export async function runDelegate(
       throw new OrchestratorError(
         "limit-exceeded",
         t("del.limitLevel", { level: params.level, count, max: perLevel }),
+      );
+    }
+  }
+  const projectPerLevel = projectLimits?.perLevel?.[level];
+  if (projectPerLevel !== undefined && taskProjectId) {
+    const count = store.activeCountByLevel(level, { projectId: taskProjectId });
+    if (count >= projectPerLevel) {
+      throw new OrchestratorError(
+        "limit-exceeded",
+        t("del.limitLevelProject", {
+          project: taskProjectId,
+          level: params.level,
+          count,
+          max: projectPerLevel,
+        }),
       );
     }
   }
@@ -1990,7 +2058,12 @@ export async function runDelegate(
       },
       {
         ...deps,
-        loadCurrentPolicy: deps.policy ? undefined : async () => (await deps.loadPolicy()).policy,
+        policy: deps.loadPolicyForProject ? () => policy : deps.policy,
+        loadCurrentPolicy: deps.loadPolicyForProject
+          ? async () => (await deps.loadPolicyForProject!(effectiveProjectId)).policy
+          : deps.policy
+            ? undefined
+            : async () => (await deps.loadPolicy()).policy,
         unavailableRoutes: load.unavailableRoutes?.length
           ? () => new Set(load.unavailableRoutes)
           : deps.unavailableRoutes,
@@ -2172,7 +2245,16 @@ export async function dispatchToRoute(
   }
   const { store } = deps;
   const now = deps.now ?? Date.now;
-  const policy = deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.() ?? null;
+  const rowProjectId = delegationEffectiveProjectId(
+    store,
+    row,
+    opts.auditRootDelegationId,
+  );
+  const policy = deps.loadPolicyForProject
+    ? (await deps.loadPolicyForProject(rowProjectId)).policy
+    : deps.loadCurrentPolicy
+      ? await deps.loadCurrentPolicy()
+      : deps.policy?.() ?? null;
   const role = roleForLevel(row.level, policy);
   const policyRoute = row.route.startsWith("preset:")
     ? undefined
@@ -2375,22 +2457,33 @@ export async function dispatchToRoute(
   // gate runs INSIDE the dispatch path so a refusal lands at once
   // instead of parking the row behind a route it would never reach.
   const routeCap = policyRoute?.maxActive;
+  // §41.5 п.1: foreign rows' quota groups are resolved using each row's own
+  // project effective policy (delegation project or release-audit binding).
+  const foreignRowPolicies = new Map<string, Policy | null>();
+  if (policyRoute !== undefined && routeCap !== undefined && !deps.policyForProject && deps.loadPolicyForProject) {
+    const pids = new Set<string>();
+    for (const r of store.listActive()) {
+      const rp = delegationEffectiveProjectId(store, r);
+      if (rp) pids.add(rp);
+    }
+    for (const h of store.listActiveHelpers()) {
+      if (h.project_id) pids.add(h.project_id);
+    }
+    for (const pid of pids) {
+      const loaded = await deps.loadPolicyForProject(pid).catch(() => null);
+      foreignRowPolicies.set(pid, loaded?.policy ?? null);
+    }
+  }
+  const policyOfForeignProject = (pid: string | null | undefined): Policy | null => {
+    if (!pid) return policy;
+    if (deps.policyForProject) return deps.policyForProject(pid) ?? policy;
+    if (foreignRowPolicies.has(pid)) return foreignRowPolicies.get(pid) ?? policy;
+    return policy;
+  };
   const busyGate =
     policyRoute !== undefined && routeCap !== undefined
       ? (): "queued" | "busy-expired" | null => {
           const group = quotaGroupOf(policyRoute, row.route, policy);
-          // A freed slot goes to the first parked row: rows ahead of
-          // this one are the dispatched ones (no queued_at) plus the
-          // claims parked earlier — a newcomer queues behind every
-          // parked row, a parked row only behind older claims. Helpers
-          // on the same quotaGroup occupy a slot like a running row.
-          // A row's queue rank — a dispatched row (-1) is ahead of
-          // everyone; a parked claim keeps its queued_at position; a
-          // row still dispatching (no thread, no queued_at) ranks LAST
-          // so it neither occupies a slot it never claimed nor blocks
-          // parked rows. Two parallel dispatchers tie on MAX and the
-          // lower id wins — the later one queues instead of BOTH
-          // parking behind a phantom.
           const rank = (x: DelegationRow) =>
             x.thread_id !== null
               ? -1
@@ -2399,22 +2492,27 @@ export async function dispatchToRoute(
           const busy =
             store
               .listActive()
-              .filter(
-                (r) =>
-                  r.id !== row.id &&
-                  quotaGroupsOfRow(r, policy).has(group) &&
+              .filter((r) => {
+                if (r.id === row.id) return false;
+                const rPolicy = policyOfForeignProject(
+                  delegationEffectiveProjectId(store, r),
+                );
+                return (
+                  quotaGroupsOfRow(r, rPolicy).has(group) &&
                   (rank(r) < myRank ||
-                    (rank(r) === myRank && r.id < row.id)),
-              ).length +
+                    (rank(r) === myRank && r.id < row.id))
+                );
+              }).length +
             store
               .listActiveHelpers()
               .filter((h) => {
                 if (h.route === null) return false;
-                const hr = findRoute(policy, h.route);
+                const hPolicy = policyOfForeignProject(h.project_id);
+                const hr = findRoute(hPolicy, h.route);
                 return (
                   (hr
-                    ? quotaGroupOf(hr, h.route, policy)
-                    : canonicalQuotaGroup(h.route, policy)) === group
+                    ? quotaGroupOf(hr, h.route, hPolicy)
+                    : canonicalQuotaGroup(h.route, hPolicy)) === group
                 );
               }).length;
           if (busy >= routeCap) {
@@ -3299,15 +3397,26 @@ async function dispatchViaSpawn(
     return { policy, route: policyRoute ?? { provider: current.providerId } };
   };
   const context = await delegationAdmissionContext(row, deps, opts.auditRootDelegationId);
+  const dispatchRowProjectId = delegationEffectiveProjectId(
+    store,
+    row,
+    opts.auditRootDelegationId,
+  );
   // The latest policy this dispatch already read — the hint for reading
   // the task diff ahead of the next (same-turn) policy read.
-  let knownPolicy: Policy | null | undefined = deps.policy?.() ?? null;
+  let knownPolicy: Policy | null | undefined =
+    deps.policyForProject?.(dispatchRowProjectId) ?? deps.policy?.() ?? null;
   const checkGate = async (
     current: PresetSnapshot,
     unconfirmedRepository = context.unconfirmedRepository,
   ) => {
     const prepared = await prepareLaunchInputs(context, knownPolicy, deps);
-    const checked = checkRoute(current, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
+    const gatePolicy = deps.loadPolicyForProject
+      ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
+      : deps.loadCurrentPolicy
+        ? await deps.loadCurrentPolicy()
+        : deps.policy?.();
+    const checked = checkRoute(current, gatePolicy);
     if (!checked) return refusePresetChange();
     const { policy, route } = checked;
     knownPolicy = policy ?? knownPolicy;
@@ -3488,7 +3597,12 @@ async function dispatchViaSpawn(
           ? { targetHostId: defaultHost, projectId: launchProjectId, bypassCache: true }
           : { unresolved: true, projectId: launchProjectId };
   const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps, launchTarget);
-  const finalCheck = checkRoute(finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.());
+  const finalPolicyRead = deps.loadPolicyForProject
+    ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
+    : deps.loadCurrentPolicy
+      ? await deps.loadCurrentPolicy()
+      : deps.policy?.();
+  const finalCheck = checkRoute(finalPreset, finalPolicyRead);
   if (!finalCheck) return refusePresetChange();
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
   knownPolicy = finalPolicy ?? knownPolicy;
@@ -3578,8 +3692,13 @@ async function dispatchViaSpawn(
     );
     // Keep the final policy check, release verification, and spawn in the
     // same turn. Only an asynchronous policy loader needs a final await.
+    const preSpawnPolicyRead = deps.loadPolicyForProject
+      ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
+      : deps.loadCurrentPolicy
+        ? await deps.loadCurrentPolicy()
+        : deps.policy?.();
     const preSpawnCheck = checkRoute(
-      finalPreset, deps.loadCurrentPolicy ? await deps.loadCurrentPolicy() : deps.policy?.(),
+      finalPreset, preSpawnPolicyRead,
     );
     if (!preSpawnCheck) return refusePresetChange();
     const { policy: preSpawnPolicy, route: preSpawnRoute } = preSpawnCheck;
