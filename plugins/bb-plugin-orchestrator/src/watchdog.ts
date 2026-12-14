@@ -474,6 +474,9 @@ export interface WatchdogDeps {
   /** §41.7 п.2: true when global policy or at least one valid project layer has
    * `coordinatorFailover.enabled`. */
   hasAnyCoordinatorFailoverEnabled?(): boolean;
+  /** §41.7 п.2 / §5.6 п.11: true when global policy or at least one valid project
+   * layer has `timing.coordinatorWatchdogEnabled` enabled. */
+  hasAnyCoordinatorWatchdogEnabled?(): boolean;
   /**
    * §4 steps 3–7 on a fresh `dispatching` row (`dispatchToRoute`): the
    * reissue path reuses it so future changes to those steps cover
@@ -2755,7 +2758,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             message: "canonical repo root unavailable",
           };
         }
-        const policyNow = await currentPolicy();
+        const policyNow = await currentPolicy(rowEffectiveProjectId(cur));
         const attachNow = parseRowAttach(cur);
         const isSpecOnly =
           isSpecLevel(policyNow, cur.level) || attachNow?.specOnly === true;
@@ -3785,7 +3788,21 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
   };
 
-  const currentPolicy = async (): Promise<Policy | null> => {
+  const currentPolicy = async (
+    projectId?: string | null,
+  ): Promise<Policy | null> => {
+    if (projectId) {
+      if (deps.policyForProject) {
+        const projPolicy = deps.policyForProject(projectId);
+        if (projPolicy) return projPolicy;
+      }
+      if (deps.loadPolicyForProject) {
+        const loaded = await deps
+          .loadPolicyForProject(projectId)
+          .catch(() => null);
+        if (loaded?.policy) return loaded.policy;
+      }
+    }
     const direct = deps.policy?.();
     if (direct) return direct;
     try {
@@ -3849,9 +3866,9 @@ export function createWatchdog(deps: WatchdogDeps) {
       ? verdictPayload.blockers
       : null;
     const positive = verdict === "OK" && blockers === 0;
-    const policy = await currentPolicy();
     const task = store.getTask(row.task_key);
-    const projectId = row.project_id ?? task?.project_id ?? null;
+    const projectId = rowEffectiveProjectId(row) ?? task?.project_id ?? null;
+    const policy = await currentPolicy(projectId);
     const mode = deps.workGraphMode?.(projectId);
 
     if (mode === "strict") {
@@ -4583,7 +4600,7 @@ ${specNextStep}` : ""),
       // §6.2 п.1, §6.4 п.3 (PLUG-486, ADR-0070): for remote non-auditor delegations,
       // stop checkpoints, read output via `threads.output`, execute final quarantine pull
       // + `specRoundCodePaths` + two-phase CAS STRICTLY BEFORE `setStatusIf("running", "done")`.
-      const policyForSpec = await currentPolicy();
+      const policyForSpec = await currentPolicy(rowEffectiveProjectId(row));
       const attachForSpec = parseRowAttach(row);
       const isSpecOnlyRound =
         isSpecLevel(policyForSpec, row.level) ||
@@ -5715,6 +5732,11 @@ ${specNextStep}` : ""),
       }
       return rowPolicyCache.get(pid) ?? globalPolicy;
     };
+    // §2 rule 4 (r23): a route's own `firstResponseSeconds` overrides the
+    // global window — slow cold starts (agy takes 2–3 min) must not stall.
+    // §17.2 (e2e 8): a `--preset` one-off route has no entry in
+    // `policy.routes` — it borrows the window of ANY policy route on the
+    // same provider, then `firstResponseSecondsByProvider`, then global.
     const firstMsOf = (row: DelegationRow, p: Policy | null) => {
       const own = findRoute(p, row.route)?.firstResponseSeconds;
       if (own !== undefined) return own * 1000;
@@ -5734,6 +5756,9 @@ ${specNextStep}` : ""),
         1000
       );
     };
+    // §16.5: `routes.*.startSeconds` (no turn began) and
+    // `routes.*.idleSeconds` (response silence) — one message each,
+    // never a stop.
     const startMsOf = (row: DelegationRow, p: Policy | null) =>
       (findRoute(p, row.route)?.startSeconds ?? DEFAULT_START_SECONDS) *
       1000;
@@ -6383,14 +6408,16 @@ ${specNextStep}` : ""),
     // `coordinator_watchdog_installed_at` is (re)stamped whenever the
     // setting flips off→on, on a live tick (no restart needed).
     const globalEnabled = tm?.coordinatorWatchdogEnabled !== false;
+    const anyEnabled =
+      globalEnabled || (deps.hasAnyCoordinatorWatchdogEnabled?.() === true);
     const enabledLast = store.metaGet(META_ENABLED_LAST);
-    if (!globalEnabled && !deps.loadPolicyForProject) {
+    if (!anyEnabled) {
       if (enabledLast !== "false") {
         store.metaSet(META_ENABLED_LAST, "false");
       }
       return;
     }
-    if (globalEnabled && enabledLast !== "true") {
+    if (enabledLast !== "true") {
       store.metaSet(META_INSTALLED_AT, String(nowMs));
       store.metaSet(META_ENABLED_LAST, "true");
     }

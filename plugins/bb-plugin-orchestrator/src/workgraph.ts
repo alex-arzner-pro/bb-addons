@@ -82,6 +82,7 @@ import {
 import {
   getNodeTimeoutSeconds,
   getNodeMaxRetries,
+  isSpecLevel,
   pickVerifiedRoute,
   resolveMaxReviewRounds,
   type PolicyLoad,
@@ -507,6 +508,8 @@ export interface DirectActionOptions {
   route?: string;
   actor?: string;
   policy?: Policy | null;
+  /** §41.7: optional sync per-project policy lookup for project-scoped spec/review rules. */
+  policyForProject?: (projectId?: string | null) => Policy | null;
   projectId?: string | null;
   projectsMap?: Record<string, WorkGraphMode>;
   getWorkGraphMode?: (projectId?: string | null) => WorkGraphMode;
@@ -624,9 +627,12 @@ export async function assertGraphAllowsDirectAction(
     // Прямой delegate <KEY> --level spec в strict разрешён исключительно при одновременном выполнении условий:
     // task.node === 'spec', task.status === 'running' и нет активного делегирования (!store.hasActiveDelegation(key)).
     const command = action?.command ?? "delegate";
+    const effectivePolicy = action?.policyForProject
+      ? action.policyForProject(projectId)
+      : action?.policy;
     if (
       command === "delegate" &&
-      action?.level === "spec" &&
+      isSpecLevel(effectivePolicy, action?.level) &&
       task.node === "spec" &&
       task.status === "running" &&
       !store.hasActiveDelegation(key)
@@ -5016,6 +5022,9 @@ export interface RunQueueDeps {
   loadPolicyForProject?: (
     projectId: string | null | undefined,
   ) => Promise<ProjectPolicyLoad>;
+  /** §41.4 п.3: server-scoped set of already-warned invalid projects for the
+   * current `policy + projectConfigs` revision; cleared on settings change. */
+  warnedInvalidProjects?: Set<string>;
   repoRoot?: string;
   mergeBaseBranch?: string | null;
   resolveTaskRepoContext?: (
@@ -5640,7 +5649,7 @@ export async function runRunQueue(
 
   // §41.4 п.3 + §41.7: per-project effective policy cache for this pass.
   const projectPolicyLoads = new Map<string, ProjectPolicyLoad>();
-  const warnedInvalidProjects = new Set<string>();
+  const warnedInvalidProjects = deps.warnedInvalidProjects ?? new Set<string>();
   const resolveTaskPolicyDeps = async (
     projectId: string | null | undefined,
   ): Promise<{ deps: RunQueueDeps; load?: ProjectPolicyLoad } | null> => {

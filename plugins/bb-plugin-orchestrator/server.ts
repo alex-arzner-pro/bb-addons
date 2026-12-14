@@ -1758,6 +1758,30 @@ export async function createPlugin(
     return false;
   };
 
+  const hasAnyCoordinatorWatchdogEnabled = (): boolean => {
+    const parsed = getParsedProjectConfigs();
+    if (parsed.globalLoad.policy?.timing?.coordinatorWatchdogEnabled !== false) {
+      return true;
+    }
+    for (const entry of parsed.projects.values()) {
+      if (entry.load.policy?.timing?.coordinatorWatchdogEnabled === true) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let runQueueWarnedInvalidProjects = new Set<string>();
+  let runQueueWarnedRevisionKey = "";
+  const getRunQueueWarnedInvalidProjects = (): Set<string> => {
+    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
+    if (runQueueWarnedRevisionKey !== key) {
+      runQueueWarnedRevisionKey = key;
+      runQueueWarnedInvalidProjects = new Set<string>();
+    }
+    return runQueueWarnedInvalidProjects;
+  };
+
   const currentRoutePolicy = () => getParsedProjectConfigs().globalLoad;
 
   /** §41.7: sync effective policy for a project; falls back to global policy
@@ -1767,6 +1791,13 @@ export async function createPlugin(
     const resolved = resolveProjectPolicyFromParsed(parsed, projectId);
     return resolved.policy ?? parsed.globalLoad.policy;
   };
+
+  /** §41.4 п.2: strict sync effective policy for admission/dispatch gates;
+   * returns `null` when the project's own layer is invalid (fail-closed). */
+  const strictPolicyForProject = (
+    projectId: string | null | undefined,
+  ): Policy | null =>
+    resolveProjectPolicyFromParsed(getParsedProjectConfigs(), projectId).policy;
 
   const readPresetCatalog = async (): Promise<{
     knownPresets?: Set<string>;
@@ -2154,6 +2185,8 @@ export async function createPlugin(
     cachedProjectConfigsKey = "";
     presetCheckedProjectConfigs = null;
     presetCheckedProjectConfigsKey = "";
+    runQueueWarnedInvalidProjects = new Set<string>();
+    runQueueWarnedRevisionKey = "";
     policyLoad = getParsedProjectConfigs().globalLoad;
     noteCoordinatorFailoverPolicy(
       store,
@@ -2503,7 +2536,7 @@ export async function createPlugin(
     loadPolicy: () => loadPolicy(true),
     loadPolicyForProject: (pid: string | null | undefined) =>
       loadPolicyForProject(pid, true),
-    policyForProject,
+    policyForProject: strictPolicyForProject,
     helpers: (): HelpersSettings => helpersLoad.config,
     callerFacts: helperCallerFacts,
     // Zero-Leak §3.2 п.1 / Б4: the reused environment's host for the
@@ -2558,6 +2591,10 @@ export async function createPlugin(
     runRoleSet(input, helperDeps);
   const helperWatchdog = createHelperWatchdog({
     ...helperDeps,
+    loadPolicy: () => loadPolicy(false),
+    loadPolicyForProject: (pid: string | null | undefined) =>
+      loadPolicyForProject(pid, false),
+    policyForProject,
     callerSend: async (threadId, text) =>
       bb.sdk.threads.send({
         threadId,
@@ -2627,7 +2664,7 @@ export async function createPlugin(
         threads: bb.sdk.threads as unknown as DelegateThreads,
         loadPolicy: () => loadPolicy(true),
         loadPolicyForProject: (pid) => loadPolicyForProject(pid, true),
-        policyForProject,
+        policyForProject: strictPolicyForProject,
         probes,
         primaryHostId,
         gitInstructions: () =>
@@ -4167,7 +4204,7 @@ export async function createPlugin(
     policy: () => currentRoutePolicy().policy,
     loadPolicyForProject: (pid: string | null | undefined) =>
       loadPolicyForProject(pid, false),
-    policyForProject,
+    policyForProject: strictPolicyForProject,
     t,
     now: () => Date.now(),
     unavailableRoutes: () => new Set(policyLoad.unavailableRoutes),
@@ -4568,18 +4605,19 @@ export async function createPlugin(
       // executor evidence alone keeps the regular first adoption.  An
       // existing row follows applyShadowSpecAmendLifecycle (п.3.2): the tip is
       // proven whenever the task carries any post-code evidence.
+      const effPolicy = policyForProject(projectId);
       const synthesizedOpening = existing ? null : synthesizeSpecEvidenceTask(store, input.taskKey, {
-        policy: policyLoad.policy,
+        policy: effPolicy,
         projectId,
         coordinatorThreadId,
       })?.task ?? null;
       const openingTask = existing ??
         (synthesizedOpening && resolveSpecAmendBaselineSha(store, synthesizedOpening) ? synthesizedOpening : null);
-      const openingEvidence = collectSpecPostCodeEvidence(store, input.taskKey, policyLoad.policy, existing);
+      const openingEvidence = collectSpecPostCodeEvidence(store, input.taskKey, effPolicy, existing);
       if (
         openingTask &&
         openingEvidence.anyEvidence &&
-        isSpecLevel(policyLoad.policy, input.level) &&
+        isSpecLevel(effPolicy, input.level) &&
         (openingTask.node !== "spec" || reopening)
       ) {
         let openingPayload: Record<string, unknown> = {};
@@ -4594,7 +4632,7 @@ export async function createPlugin(
           if (!wt?.repoRoot) {
             specAmendOpenFailure = "git-error";
           } else {
-            const tip = await findVerifiedCodeTip(store, cmdRunner, wt.repoRoot, openingTask, policyLoad.policy);
+            const tip = await findVerifiedCodeTip(store, cmdRunner, wt.repoRoot, openingTask, effPolicy);
             if (!tip.ok) {
               specAmendOpenFailure = tip.reason === "ambiguous" ? "ambiguous" : "git-error";
             } else {
@@ -4617,7 +4655,7 @@ export async function createPlugin(
         trackerRoute,
         trackerStatus,
         approvalMode: getApprovalMode(),
-        policy: policyLoad.policy,
+        policy: effPolicy,
         mode,
         now: now(),
         verifiedCodeTip,
@@ -4636,7 +4674,7 @@ export async function createPlugin(
         projectId,
         delegationId: delegationId ?? null,
         mode: projectId ? getWorkGraphMode(projectId) : getWorkGraphMode(),
-        policy: policyLoad.policy,
+        policy: policyForProject(projectId),
         now: now(),
       });
     } catch (e) {
@@ -4662,7 +4700,7 @@ export async function createPlugin(
         taskKey,
         outcome,
         mode: getWorkGraphMode(task.project_id),
-        policy: policyLoad.policy,
+        policy: policyForProject(task.project_id),
         now: now(),
       });
     } catch (e) {
@@ -4772,6 +4810,7 @@ export async function createPlugin(
       policy: policyLoad.policy,
       routePolicy: currentRoutePolicy,
       loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
+      warnedInvalidProjects: getRunQueueWarnedInvalidProjects(),
       projectMaxActiveTasks: (pid) =>
         pid ? getParsedProjectConfigs().projects.get(pid)?.load.maxActiveTasks : undefined,
       getThread: async (threadId) => {
@@ -5025,7 +5064,7 @@ export async function createPlugin(
       }
     } catch {}
     const result = await recoverSpecAmendState(
-      { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyLoad.policy, mode, now },
+      { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyForProject(taskPid ?? task.project_id), mode, now },
       task,
       { actor: isOwner ? "owner" : `coordinator:${callerThreadId}`, codeTip: input.codeTip },
     );
@@ -5111,15 +5150,14 @@ export async function createPlugin(
           delegationProjectId,
           releaseConfig.config,
         ),
-      loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
       // §17.2 (e2e 1): BB's notice can outrun the watchdog's `done` —
       // merge forces the row's sync before judging its status.
       syncRow: (row) => watchdog.syncDelegation(row),
       // §17.2 r26 (PLUG-211 Б3): a task ref resolves by the newest
       // EXECUTOR delegation — review/release-audit rows share the
       // task's delegation list but are never merge targets.
-      isExecutorLevel: (level) =>
-        roleForLevel(level, policyLoad.policy) === "executor",
+      isExecutorLevel: (level, projectId) =>
+        roleForLevel(level, policyForProject(projectId)) === "executor",
       // §17.3 (мелко 2): the protected list is the janitor's
       // `protectedBranches` setting, not the hardcoded default.
       protectedBranches:
@@ -5180,6 +5218,7 @@ export async function createPlugin(
     loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
     policyForProject,
     hasAnyCoordinatorFailoverEnabled,
+    hasAnyCoordinatorWatchdogEnabled,
     dispatch: (row, opts) => dispatchToRoute(row, opts ?? {}, stepsDeps),
     finalize: (row) => finishDispatchSteps(row, stepsDeps),
     retrySetup: (row) => retrySetupSteps(row, stepsDeps),
@@ -5903,7 +5942,7 @@ export async function createPlugin(
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
         now,
-        policy: policyLoad.policy,
+        policy: policyForProject(taskPid),
         cmd: cmdRunner,
         repoRoot: wtCtx?.repoRoot,
         resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
@@ -5931,7 +5970,7 @@ export async function createPlugin(
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
         now,
-        policy: policyLoad.policy,
+        policy: policyForProject(taskPid),
         cmd: cmdRunner,
         resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
       });
@@ -5978,7 +6017,7 @@ export async function createPlugin(
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
         now,
-        policy: policyLoad.policy,
+        policy: policyForProject(taskPid),
         cmd: cmdRunner,
         resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskPid, null),
       });
@@ -6113,7 +6152,7 @@ export async function createPlugin(
           level: params.level,
           route: params.route,
           actor: "shadow:coordinator",
-          policy: policyLoad.policy,
+          policyForProject,
           log: bb.log,
           bbCli,
         });
@@ -6293,7 +6332,7 @@ export async function createPlugin(
           dryRun: params.dryRun === true,
           delegationId: mergeDelegationId,
           actor: "shadow:coordinator",
-          policy: policyLoad.policy,
+          policyForProject,
           log: bb.log,
           bbCli,
         });
@@ -8507,7 +8546,7 @@ export async function createPlugin(
             level,
             route: flag("--route"),
             actor: "shadow:coordinator",
-            policy: policyLoad.policy,
+            policyForProject,
             log: bb.log,
             bbCli,
           });
@@ -8744,7 +8783,7 @@ export async function createPlugin(
             dryRun: argv.includes("--dry-run"),
             delegationId: mergeDelegationId,
             actor: "shadow:coordinator",
-            policy: policyLoad.policy,
+            policyForProject,
             log: bb.log,
             bbCli,
           });
@@ -8853,6 +8892,10 @@ export async function createPlugin(
           const zeroLeakRoutes = Object.entries(effLoad.policy?.routes ?? {}).map(
             ([name, route]) => ({ name, ...effectiveRouteTrust(route) }),
           );
+          // §33.0 п.7 / Zero-Leak §3.2 п.3: the status line of the current
+          // mode plus the live `bwrap` preflight (a fresh probe outside
+          // tests) and the routes held by `sandbox-unavailable:`. While
+          // the sandbox is not implemented this is diagnostics only.
           const diag = await sandboxDiagnostics(store, effLoad.policy, {
             live: process.env.NODE_ENV !== "test",
           }).catch(() => ({ probe: null, heldRoutes: [] as string[] }));
@@ -9023,7 +9066,7 @@ export async function createPlugin(
             command: "release",
             delegationId: store.latestDoneResultByTask(key)?.id ?? null,
             actor: "shadow:coordinator",
-            policy: policyLoad.policy,
+            policyForProject,
             log: bb.log,
             bbCli,
           });
@@ -9699,7 +9742,7 @@ abandoned: ${res.reported
               now,
               hasChecksCommands: hasChecks,
               approvalMode: getApprovalMode(),
-              policy: policyLoad.policy ?? undefined,
+              policy: policyForProject(taskProjId) ?? undefined,
               loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
               resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
               resolveProjectForRepo,
@@ -9856,7 +9899,7 @@ abandoned: ${res.reported
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
             now,
-            policy: policyLoad.policy,
+            policy: policyForProject(taskProjId),
             cmd: cmdRunner,
             resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
           });
@@ -9889,7 +9932,7 @@ abandoned: ${res.reported
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
             now,
-            policy: policyLoad.policy,
+            policy: policyForProject(taskProjId),
             reopen: argv.includes("--reopen"),
             cmd: cmdRunner,
             repoRoot: wtCtx?.repoRoot,
@@ -9922,7 +9965,7 @@ abandoned: ${res.reported
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
             now,
-            policy: policyLoad.policy,
+            policy: policyForProject(taskProjId),
             cmd: cmdRunner,
             repoRoot: wtCtx?.repoRoot ?? ctx.cwd,
             resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
@@ -10004,6 +10047,7 @@ abandoned: ${res.reported
             policy: policyLoad.policy,
             routePolicy: currentRoutePolicy,
             loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
+            warnedInvalidProjects: getRunQueueWarnedInvalidProjects(),
             projectMaxActiveTasks: (pid) =>
               pid ? getParsedProjectConfigs().projects.get(pid)?.load.maxActiveTasks : undefined,
             getThread: async (threadId) => {

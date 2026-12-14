@@ -815,7 +815,13 @@ export async function resolveRepoProjectId(
 ): Promise<RepoProjectResolution> {
   const t = deps.t ?? T_RU;
 
-  // §6 п.1 / §35.7: unified worktree root resolution (`resolveGitWorktreeRoot`).
+  // §6 п.1 / §35.7: единая проверка рабочего корня (`resolveGitWorktreeRoot`).
+  // При `separate-git-dir` это истинный `show-toplevel`, а не каталог
+  // метаданных из первой записи `worktree list`. Сбой проверки (ошибка
+  // `worktree list`, `rev-parse` или realpath) — немедленный отказ §6 п.5 до
+  // `bb project list` и поиска по `origin`: проект настройки неизвестен.
+  // `bare`/связанный worktree с вынесенными метаданными (`noMainWorktree`) —
+  // не сбой, а отсутствие пути: `mainDir = null`, дальше штатный §6 п.3.
   const rootResolution = await resolveGitWorktreeRoot(deps.cmd, repo);
   if (!rootResolution.repoRoot && !rootResolution.noMainWorktree) {
     return {
@@ -857,6 +863,9 @@ export async function resolveRepoProjectId(
   const localHost = deps.localHostId
     ? String((await deps.localHostId()) ?? "")
     : "";
+  // §6 п.2: the project's MAIN path on THIS host — the default
+  // local_path source whose hostId is this host (an unset hostId is a
+  // pre-hostfield record). Secondary sources never count.
   const mainPathOf = (p: BbProjectListItem): string | null => {
     for (const s of p.sources ?? []) {
       if (s.type !== "local_path" || !s.path || s.isDefault !== true) continue;
@@ -908,6 +917,7 @@ export async function resolveRepoProjectId(
     const want = normalizeGitRemoteUrl(remote.stdout);
     if (want) {
       for (const p of projects) {
+        // an explicit `projects` entry is required (§6 п.3)
         if (!p.id || !config?.projects?.[p.id]) continue;
         const their = p.gitRemoteUrl
           ? normalizeGitRemoteUrl(p.gitRemoteUrl)

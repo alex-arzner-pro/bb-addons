@@ -2058,12 +2058,18 @@ export async function runDelegate(
       },
       {
         ...deps,
-        policy: deps.loadPolicyForProject ? () => policy : deps.policy,
-        loadCurrentPolicy: deps.loadPolicyForProject
-          ? async () => (await deps.loadPolicyForProject!(effectiveProjectId)).policy
-          : deps.policy
-            ? undefined
-            : async () => (await deps.loadPolicy()).policy,
+        policy: deps.policyForProject
+          ? () => deps.policyForProject!(effectiveProjectId)
+          : deps.loadPolicyForProject
+            ? () => policy
+            : deps.policy,
+        loadCurrentPolicy: deps.policyForProject
+          ? undefined
+          : deps.loadPolicyForProject
+            ? async () => (await deps.loadPolicyForProject!(effectiveProjectId)).policy
+            : deps.policy
+              ? undefined
+              : async () => (await deps.loadPolicy()).policy,
         unavailableRoutes: load.unavailableRoutes?.length
           ? () => new Set(load.unavailableRoutes)
           : deps.unavailableRoutes,
@@ -2250,11 +2256,13 @@ export async function dispatchToRoute(
     row,
     opts.auditRootDelegationId,
   );
-  const policy = deps.loadPolicyForProject
-    ? (await deps.loadPolicyForProject(rowProjectId)).policy
-    : deps.loadCurrentPolicy
-      ? await deps.loadCurrentPolicy()
-      : deps.policy?.() ?? null;
+  const policy = deps.policyForProject
+    ? deps.policyForProject(rowProjectId)
+    : deps.loadPolicyForProject
+      ? (await deps.loadPolicyForProject(rowProjectId)).policy
+      : deps.loadCurrentPolicy
+        ? await deps.loadCurrentPolicy()
+        : deps.policy?.() ?? null;
   const role = roleForLevel(row.level, policy);
   const policyRoute = row.route.startsWith("preset:")
     ? undefined
@@ -2484,6 +2492,18 @@ export async function dispatchToRoute(
     policyRoute !== undefined && routeCap !== undefined
       ? (): "queued" | "busy-expired" | null => {
           const group = quotaGroupOf(policyRoute, row.route, policy);
+          // A freed slot goes to the first parked row: rows ahead of
+          // this one are the dispatched ones (no queued_at) plus the
+          // claims parked earlier — a newcomer queues behind every
+          // parked row, a parked row only behind older claims. Helpers
+          // on the same quotaGroup occupy a slot like a running row.
+          // A row's queue rank — a dispatched row (-1) is ahead of
+          // everyone; a parked claim keeps its queued_at position; a
+          // row still dispatching (no thread, no queued_at) ranks LAST
+          // so it neither occupies a slot it never claimed nor blocks
+          // parked rows. Two parallel dispatchers tie on MAX and the
+          // lower id wins — the later one queues instead of BOTH
+          // parking behind a phantom.
           const rank = (x: DelegationRow) =>
             x.thread_id !== null
               ? -1
@@ -3411,11 +3431,13 @@ async function dispatchViaSpawn(
     unconfirmedRepository = context.unconfirmedRepository,
   ) => {
     const prepared = await prepareLaunchInputs(context, knownPolicy, deps);
-    const gatePolicy = deps.loadPolicyForProject
-      ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
-      : deps.loadCurrentPolicy
-        ? await deps.loadCurrentPolicy()
-        : deps.policy?.();
+    const gatePolicy = deps.policyForProject
+      ? deps.policyForProject(dispatchRowProjectId)
+      : deps.loadPolicyForProject
+        ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
+        : deps.loadCurrentPolicy
+          ? await deps.loadCurrentPolicy()
+          : deps.policy?.();
     const checked = checkRoute(current, gatePolicy);
     if (!checked) return refusePresetChange();
     const { policy, route } = checked;
@@ -3597,11 +3619,13 @@ async function dispatchViaSpawn(
           ? { targetHostId: defaultHost, projectId: launchProjectId, bypassCache: true }
           : { unresolved: true, projectId: launchProjectId };
   const finalPrepared = await prepareLaunchInputs(liveContext, knownPolicy, deps, launchTarget);
-  const finalPolicyRead = deps.loadPolicyForProject
-    ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
-    : deps.loadCurrentPolicy
-      ? await deps.loadCurrentPolicy()
-      : deps.policy?.();
+  const finalPolicyRead = deps.policyForProject
+    ? deps.policyForProject(dispatchRowProjectId)
+    : deps.loadPolicyForProject
+      ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
+      : deps.loadCurrentPolicy
+        ? await deps.loadCurrentPolicy()
+        : deps.policy?.();
   const finalCheck = checkRoute(finalPreset, finalPolicyRead);
   if (!finalCheck) return refusePresetChange();
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
@@ -3692,11 +3716,13 @@ async function dispatchViaSpawn(
     );
     // Keep the final policy check, release verification, and spawn in the
     // same turn. Only an asynchronous policy loader needs a final await.
-    const preSpawnPolicyRead = deps.loadPolicyForProject
-      ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
-      : deps.loadCurrentPolicy
-        ? await deps.loadCurrentPolicy()
-        : deps.policy?.();
+    const preSpawnPolicyRead = deps.policyForProject
+      ? deps.policyForProject(dispatchRowProjectId)
+      : deps.loadPolicyForProject
+        ? (await deps.loadPolicyForProject(dispatchRowProjectId)).policy
+        : deps.loadCurrentPolicy
+          ? await deps.loadCurrentPolicy()
+          : deps.policy?.();
     const preSpawnCheck = checkRoute(
       finalPreset, preSpawnPolicyRead,
     );

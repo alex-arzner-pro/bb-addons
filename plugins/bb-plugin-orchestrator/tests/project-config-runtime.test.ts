@@ -18,7 +18,12 @@ import { createPlugin } from "../server.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { createCmd, type CmdRunner } from "../src/cmd.js";
 import { runDelegate, type DelegateDeps, type DelegateThreads } from "../src/delegate.js";
-import { runHelper, type HelperCallerFacts, type HelperDeps } from "../src/helper.js";
+import {
+  createHelperWatchdog,
+  runHelper,
+  type HelperCallerFacts,
+  type HelperDeps,
+} from "../src/helper.js";
 import { createT } from "../src/i18n/index.js";
 import { runMerge, type MergeDeps } from "../src/merge.js";
 import {
@@ -51,7 +56,11 @@ import {
   noteCoordinatorFailoverPolicy,
   type WatchdogThreadDto,
 } from "../src/watchdog.js";
-import { runEnqueue, runRunQueue } from "../src/workgraph.js";
+import {
+  assertGraphAllowsDirectAction,
+  runEnqueue,
+  runRunQueue,
+} from "../src/workgraph.js";
 import { withReleaseRepoBinding } from "../src/zero-leak-gate.js";
 import { makeTempDir } from "./helpers/temp.js";
 
@@ -940,7 +949,10 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
   const makeMergeFixture = (opts: {
     hasProjectConfigs: boolean;
     resolveRepoProject?: MergeDeps["resolveRepoProject"];
-    loadPolicyForProject?: MergeDeps["loadPolicyForProject"];
+    mergeAutofix?: boolean;
+    delegateFn?: MergeDeps["delegate"];
+    resultSha?: string;
+    resultBranch?: string;
   }) => {
     const store = makeStore();
     const row = store.insert({
@@ -953,10 +965,16 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
       provider: "claude-code",
       round: 1,
     });
-    store.setRoundResult(row.id, { sha: featSha, branch: "feat/task", commits: 1, dirty: false, envId: null });
+    store.setRoundResult(row.id, {
+      sha: opts.resultSha ?? featSha,
+      branch: opts.resultBranch ?? "feat/task",
+      commits: 1,
+      dirty: false,
+      envId: null,
+    });
     store.setStatus(row.id, "done");
     const warnings: string[] = [];
-    const seenPolicyPids: (string | null | undefined)[] = [];
+    const delegateCalls: Parameters<MergeDeps["delegate"]>[0][] = [];
     const deps: MergeDeps = {
       store,
       bbCli,
@@ -967,18 +985,18 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
       environment: async () => ({ path: innerRepo }),
       threads: { send: async () => undefined },
       callerIsCoordinator: async () => true,
-      delegate: async () => ({ delegationId: 99, threadId: "thr_fix" }),
+      delegate: async (arg) => {
+        delegateCalls.push(arg);
+        if (opts.delegateFn) return opts.delegateFn(arg);
+        return { delegationId: 99, threadId: "thr_fix" };
+      },
       hasProjectConfigs: () => opts.hasProjectConfigs,
       resolveRepoProject: opts.resolveRepoProject,
-      loadPolicyForProject: async (pid) => {
-        seenPolicyPids.push(pid);
-        if (opts.loadPolicyForProject) return opts.loadPolicyForProject(pid);
-        return { ...BASE_GLOBAL_LOAD, projectId: pid ?? null, source: "global" };
-      },
+      mergeAutofix: () => opts.mergeAutofix === true,
       log: { warn: (m) => warnings.push(m) },
       t: T,
     };
-    return { store, row, warnings, seenPolicyPids, deps };
+    return { store, row, warnings, delegateCalls, deps };
   };
 
   // (a) Empty projectConfigs → resolveRepoProject is NOT called
@@ -1013,7 +1031,6 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
       !e.message.includes("example.invalid") &&
       e.message.includes("proj_alpha"),
   );
-  assert.equal(mFail.seenPolicyPids.length, 0);
 
   // (c) Non-empty projectConfigs + ambiguity → fail-closed repo-project-unresolved
   const mAmbig = makeMergeFixture({
@@ -1029,7 +1046,6 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
     () => runMerge({ ref: String(mAmbig.row.id), callerThreadId: "thr_example1", dryRun: true }, mAmbig.deps),
     (e: any) => e.code === "repo-project-unresolved",
   );
-  assert.equal(mAmbig.seenPolicyPids.length, 0);
 
   // (d) Non-empty projectConfigs + clean no-match → warns and falls back to delegation.project_id
   const mNoMatch = makeMergeFixture({
@@ -1045,7 +1061,6 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
     mNoMatch.deps,
   );
   assert.equal(nmOut.ok, true);
-  assert.deepEqual(mNoMatch.seenPolicyPids, ["proj_alpha"]);
   assert.ok(mNoMatch.warnings.some((w) => w.includes("proj_alpha")));
 
   // (e) Non-empty projectConfigs + nested repo resolves proj_beta → wins over proj_alpha with warning, 0 leaks snapshot
@@ -1058,9 +1073,72 @@ test("PLUG-532 (P5) nested repo resolution, zero leaks snapshot in merge, origin
     mNested.deps,
   );
   assert.equal(nestedOut.ok, true);
-  assert.deepEqual(mNested.seenPolicyPids, ["proj_beta"]);
   assert.ok(mNested.warnings.some((w) => w.includes("proj_beta") && w.includes("proj_alpha")));
   assert.equal(existsSync(join(innerRepo, ".git", "orchestrator-leaks.json")), false);
+
+  // (f) Merge autofix: empty projectConfigs omits `projectId` (bit-for-bit legacy);
+  //     non-empty projectConfigs passes resolved `projectId` (proj_beta) and only autofix
+  //     refuses with `project-policy-invalid` (a clean finished result still merges).
+  execFileSync("git", ["-C", innerRepo, "checkout", "-b", "coord-work"], { stdio: "pipe" });
+  writeFileSync(join(innerRepo, "conflict.txt"), "coord version\n");
+  execFileSync("git", ["-C", innerRepo, "add", "conflict.txt"], { stdio: "pipe" });
+  execFileSync("git", ["-C", innerRepo, "commit", "-m", "coord change"], { stdio: "pipe" });
+  execFileSync("git", ["-C", innerRepo, "checkout", "-b", "feat/conflict", "HEAD~1"], { stdio: "pipe" });
+  writeFileSync(join(innerRepo, "conflict.txt"), "exec version\n");
+  execFileSync("git", ["-C", innerRepo, "add", "conflict.txt"], { stdio: "pipe" });
+  execFileSync("git", ["-C", innerRepo, "commit", "-m", "exec conflict change"], { stdio: "pipe" });
+  const conflictSha = execFileSync("git", ["-C", innerRepo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", innerRepo, "checkout", "coord-work"], { stdio: "pipe" });
+
+  const mAutofixEmpty = makeMergeFixture({
+    hasProjectConfigs: false,
+    mergeAutofix: true,
+    resultSha: conflictSha,
+    resultBranch: "feat/conflict",
+  });
+  const afEmptyRes = await runMerge(
+    { ref: String(mAutofixEmpty.row.id), callerThreadId: "thr_example1", into: "coord-work" },
+    mAutofixEmpty.deps,
+  );
+  assert.equal("mergeStatus" in afEmptyRes && afEmptyRes.mergeStatus, "fix-delegated");
+  assert.equal(mAutofixEmpty.delegateCalls.length, 1);
+  assert.equal("projectId" in mAutofixEmpty.delegateCalls[0]!, false);
+
+  const mAutofixNested = makeMergeFixture({
+    hasProjectConfigs: true,
+    mergeAutofix: true,
+    resultSha: conflictSha,
+    resultBranch: "feat/conflict",
+    resolveRepoProject: (r, d) => resolveRepoProjectId({ cmd: realCmd, bbCli, t: T }, r, d, relCfg.config),
+    delegateFn: async () => {
+      throw Object.assign(new Error("project-policy-invalid: projectConfigs.proj_beta.policy"), {
+        code: "project-policy-invalid",
+      });
+    },
+  });
+  const afNestedRes = await runMerge(
+    { ref: String(mAutofixNested.row.id), callerThreadId: "thr_example1", into: "coord-work" },
+    mAutofixNested.deps,
+  );
+  assert.equal("mergeStatus" in afNestedRes && afNestedRes.mergeStatus, "conflict");
+  assert.equal(mAutofixNested.delegateCalls.length, 1);
+  assert.equal(mAutofixNested.delegateCalls[0]!.projectId, "proj_beta");
+  const afRow = mAutofixNested.store.get(mAutofixNested.row.id)!;
+  assert.ok(
+    mAutofixNested.store.findSetupError(afRow, "merge-autofix")?.message.includes("project-policy-invalid"),
+  );
+
+  // Clean finished result merges even when the project has an invalid policy layer
+  const mCleanWithBrokenLayer = makeMergeFixture({
+    hasProjectConfigs: true,
+    resolveRepoProject: (r, d) => resolveRepoProjectId({ cmd: realCmd, bbCli, t: T }, r, d, relCfg.config),
+  });
+  const cleanMerged = await runMerge(
+    { ref: String(mCleanWithBrokenLayer.row.id), callerThreadId: "thr_example1", into: "coord-work" },
+    mCleanWithBrokenLayer.deps,
+  );
+  assert.equal("mergeStatus" in cleanMerged && cleanMerged.mergeStatus, "merged");
+  execFileSync("git", ["-C", innerRepo, "checkout", "main"], { stdio: "pipe" });
 
   // 6. Task linked to proj_beta delegated from proj_alpha thread → uses proj_beta policy
   const pcBetaRoute = JSON.stringify({
@@ -1655,4 +1733,657 @@ test("PLUG-532 (P3 & P6) runHelper project route/--preset and runRelease project
   assert.equal(relSpawns.length, 0);
   assert.equal(relStore.activeReleaseByTask("REL-1"), undefined);
   assert.notEqual(baseSha, headSha);
+});
+
+test("PLUG-532 (P6) coordinatorWatchdog anyEnabled: early return when false with loadPolicyForProject + off→on restamps installed_at", async () => {
+  const store = makeStore();
+  let nowMs = T0;
+  let globalEnabled = false;
+  let alphaEnabled = false;
+
+  const buildGlobal = () => {
+    const raw = JSON.stringify({
+      ...BASE_POLICY_OBJ,
+      timing: {
+        coordinatorWatchdogEnabled: globalEnabled,
+        coordinatorIdleMinutes: 10,
+      },
+    });
+    return {
+      raw,
+      load: parsePolicy(raw, undefined, undefined, T),
+    };
+  };
+
+  const buildParsed = () => {
+    const g = buildGlobal();
+    const pc = alphaEnabled
+      ? JSON.stringify({
+          proj_alpha: {
+            policy: { timing: { coordinatorWatchdogEnabled: true } },
+          },
+        })
+      : "";
+    return parseProjectConfigs(pc, g.load, { globalRawText: g.raw, t: T });
+  };
+
+  const hasAnyWatchdog = () => {
+    const p = buildParsed();
+    if (p.globalLoad.policy?.timing?.coordinatorWatchdogEnabled !== false) return true;
+    for (const entry of p.projects.values()) {
+      if (entry.load.policy?.timing?.coordinatorWatchdogEnabled === true) return true;
+    }
+    return false;
+  };
+
+  store.setThreadRole("thr_coord_a", "orchestrator", "owner");
+  store.coordinatorWatchdogEnsure("thr_coord_a");
+  store.coordinatorWatchdogPatch("thr_coord_a", { idle_since: T0 - 5_000 });
+  // Active delegation exists for thr_coord_a — if coordinatorPass did NOT return early,
+  // it would clear idle_since and call threads.get.
+  const activeRow = store.insert({
+    taskKey: "CW-ACTIVE",
+    projectId: "proj_alpha",
+    coordinatorThreadId: "thr_coord_a",
+    level: "simple",
+    route: "simple",
+    preset: "simple",
+    provider: "claude-code",
+    round: 1,
+  });
+  store.setThreadInfo(activeRow.id, "thr_exec_cw");
+  store.setStatus(activeRow.id, "running");
+
+  let threadGetCalls = 0;
+  const sends: Array<{ threadId: string; text: string }> = [];
+  const wd = createWatchdog({
+    store,
+    bbCli: makePresetBbCli().cli,
+    threads: {
+      get: async ({ threadId }) => {
+        threadGetCalls++;
+        return { id: threadId, status: "idle", projectId: "proj_alpha", createdAt: T0 - 60_000 };
+      },
+      stop: async () => undefined,
+      update: async () => undefined,
+      send: async ({ threadId, input }) => {
+        sends.push({ threadId, text: String((input as any)?.[0]?.text ?? "") });
+      },
+      output: async () => ({ output: "" }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [], delete: async () => undefined },
+    },
+    loadPolicy: async () => buildParsed().globalLoad,
+    loadPolicyForProject: async (pid) => resolveProjectPolicyFromParsed(buildParsed(), pid),
+    policyForProject: (pid) => {
+      const p = buildParsed();
+      return resolveProjectPolicyFromParsed(p, pid).policy ?? p.globalLoad.policy;
+    },
+    hasAnyCoordinatorWatchdogEnabled: hasAnyWatchdog,
+    dispatch: async () => ({ threadId: "thr_reissued", status: "running", setupErrors: [] }),
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    enqueue: (fn) => fn(),
+    now: () => nowMs,
+    t: T,
+  });
+
+  // 1. Both global=false and projectConfigs empty → early return with loadPolicyForProject wired!
+  await wd.checkTimers();
+  assert.equal(store.metaGet("coordinator_watchdog_enabled_last"), "false");
+  assert.equal(threadGetCalls, 0, "must not read threads when coordinatorWatchdog is disabled everywhere");
+  assert.equal(
+    store.coordinatorWatchdogGet("thr_coord_a")?.idle_since,
+    T0 - 5_000,
+    "must not reset idle_since or delete watch row on early return",
+  );
+
+  // Mark activeRow done during the disabled window
+  store.setStatus(activeRow.id, "done");
+
+  // 2. Flip project layer off → on (global stays false) → anyEnabled flips false → true and restamps installed_at
+  alphaEnabled = true;
+  nowMs = T0 + 60_000;
+  await wd.checkTimers();
+  assert.equal(store.metaGet("coordinator_watchdog_enabled_last"), "true");
+  assert.equal(store.metaGet("coordinator_watchdog_installed_at"), String(T0 + 60_000));
+  assert.equal(sends.length, 0, "delegation finished during disabled window stays history");
+
+  // 3. Flip layer off again → enabled_last becomes false; flip global on → restamps installed_at
+  alphaEnabled = false;
+  nowMs = T0 + 120_000;
+  await wd.checkTimers();
+  assert.equal(store.metaGet("coordinator_watchdog_enabled_last"), "false");
+
+  globalEnabled = true;
+  nowMs = T0 + 180_000;
+  await wd.checkTimers();
+  assert.equal(store.metaGet("coordinator_watchdog_enabled_last"), "true");
+  assert.equal(store.metaGet("coordinator_watchdog_installed_at"), String(T0 + 180_000));
+});
+
+test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, assertGraphAllowsDirectAction, and watchdog specReviewNextStep", async () => {
+  const globalRaw = JSON.stringify({
+    ...BASE_POLICY_OBJ,
+    maxReviewRounds: 5,
+    levels: {
+      ...BASE_POLICY_OBJ.levels,
+      spec: { description: "Spec", chain: ["medium"], autoFallback: true },
+    },
+  });
+  const globalLoad = parsePolicy(globalRaw, undefined, undefined, T);
+  const projectConfigsRaw = JSON.stringify({
+    proj_alpha: {
+      policy: {
+        maxReviewRounds: 2,
+        levels: {
+          "spec-alpha": { role: "spec", description: "Alpha spec", chain: ["medium"], autoFallback: true },
+        },
+      },
+    },
+  });
+  const parsed = parseProjectConfigs(projectConfigsRaw, globalLoad, {
+    globalRawText: globalRaw,
+    t: T,
+  });
+  const policyFor = (pid?: string | null) =>
+    resolveProjectPolicyFromParsed(parsed, pid).policy ?? parsed.globalLoad.policy;
+
+  // 1. assertGraphAllowsDirectAction recognizes project-layer role:"spec" level for proj_alpha only
+  const gateStore = makeStore();
+  gateStore.insertTask(
+    {
+      taskKey: "SPEC-A",
+      projectId: "proj_alpha",
+      coordinatorThreadId: "thr_example1",
+      route: "feature",
+      level: "medium",
+      priority: 10,
+      confirmationMode: "auto",
+      actor: "owner",
+    },
+    T0,
+  );
+  gateStore.transitionTask(
+    {
+      taskKey: "SPEC-A",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "spec",
+      toStatus: "running",
+      actor: "run-queue",
+      reason: "dispatch",
+    },
+    T0,
+  );
+  await assertGraphAllowsDirectAction(gateStore, "SPEC-A", "strict", {
+    command: "delegate",
+    level: "spec-alpha",
+    policyForProject: policyFor,
+  });
+
+  gateStore.insertTask(
+    {
+      taskKey: "SPEC-B",
+      projectId: "proj_beta",
+      coordinatorThreadId: "thr_example1",
+      route: "feature",
+      level: "medium",
+      priority: 10,
+      confirmationMode: "auto",
+      actor: "owner",
+    },
+    T0,
+  );
+  gateStore.transitionTask(
+    {
+      taskKey: "SPEC-B",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "spec",
+      toStatus: "running",
+      actor: "run-queue",
+      reason: "dispatch",
+    },
+    T0,
+  );
+  await assert.rejects(
+    () =>
+      assertGraphAllowsDirectAction(gateStore, "SPEC-B", "strict", {
+        command: "delegate",
+        level: "spec-alpha",
+        policyForProject: policyFor,
+      }),
+    (e: any) => e.code === "graph-managed",
+  );
+
+  // 2. Live plugin host: CLI `reject` & `resume` use project's `isSpecLevel`
+  //    (`spec-alpha` has role:"spec" in proj_alpha only) AND `run-queue` uses
+  //    project's `maxReviewRounds` (2 in proj_alpha vs 5 in proj_beta).
+  const dir = makeTempDir("orch-maxrounds-");
+  const { cli: hostCli } = makePresetBbCli({
+    linkedProjectByTask: { "MR-A": "proj_alpha", "MR-B": "proj_beta", "MR-R": "proj_alpha" },
+  });
+  const host = createFakePluginHost({
+    dataDir: dir,
+    settings: {
+      policy: globalRaw,
+      projectConfigs: projectConfigsRaw,
+      workGraph: "strict",
+    },
+  });
+  await createPlugin(host.bb, { bbCli: hostCli, now: () => T0 });
+  const db = host.bb.storage.database();
+  const hostStore = new DelegationStore(db);
+  for (const [key, pid, status] of [
+    ["MR-A", "proj_alpha", "running"],
+    ["MR-B", "proj_beta", "running"],
+    ["MR-R", "proj_alpha", "blocked"],
+  ] as const) {
+    hostStore.insertTask(
+      {
+        taskKey: key,
+        projectId: pid,
+        coordinatorThreadId: "thr_example1",
+        route: "feature",
+        level: "medium",
+        priority: 10,
+        confirmationMode: "auto",
+        actor: "owner",
+      },
+      T0,
+    );
+    hostStore.transitionTask(
+      {
+        taskKey: key,
+        expectedNode: "start",
+        expectedStatus: "queued",
+        toNode: "spec_review",
+        toStatus: status,
+        actor: "run-queue",
+        reason: "to spec_review",
+      },
+      T0,
+    );
+    // Record a completed `spec-alpha` delegation with a commit:
+    // - In proj_alpha, `spec-alpha` has role:"spec" → NOT executor code evidence →
+    //   reject/resume into `spec` does NOT demand a git code tip.
+    // - In proj_beta, `spec-alpha` is NOT a spec level → treated as executor code
+    //   evidence → reject into `spec` requires verified code tip and fails closed (`git-error`).
+    const d = hostStore.insert({
+      taskKey: key,
+      projectId: pid,
+      coordinatorThreadId: "thr_example1",
+      level: "spec-alpha",
+      route: "medium",
+      preset: "medium",
+      provider: "codex",
+      round: 1,
+    });
+    hostStore.setRoundResult(d.id, {
+      sha: "c".repeat(40),
+      branch: `feat/${key.toLowerCase()}`,
+      commits: 1,
+      dirty: false,
+      envId: null,
+    });
+    hostStore.setStatus(d.id, "done");
+  }
+
+  const prevThreadEnv = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    // Reject MR-A (proj_alpha): `spec-alpha` recognized as spec level → returns to spec/running cleanly!
+    const rejAlpha = await host.harness.runCli(
+      ["reject", "MR-A", "--target", "spec", "--reason", "needs fix", "--json"],
+      { cwd: dir },
+    );
+    assert.equal(rejAlpha.exitCode, 0, rejAlpha.stdout + rejAlpha.stderr);
+    const rejAlphaJson = JSON.parse(rejAlpha.stdout);
+    assert.equal(rejAlphaJson.task.node, "spec");
+    assert.equal(rejAlphaJson.task.status, "running");
+
+    // Reject MR-B (proj_beta): `spec-alpha` NOT a spec level in proj_beta → treated as code evidence → git-error!
+    const rejBeta = await host.harness.runCli(
+      ["reject", "MR-B", "--target", "spec", "--reason", "needs fix", "--json"],
+      { cwd: dir },
+    );
+    assert.equal(rejBeta.exitCode, 1);
+    const rejBetaJson = JSON.parse(rejBeta.stdout);
+    assert.equal(rejBetaJson.error.code, "git-error");
+
+    // Resume MR-R (proj_alpha, blocked → spec): `spec-alpha` recognized as spec level → returns to spec/running cleanly!
+    const resAlpha = await host.harness.runCli(
+      ["resume", "MR-R", "--target", "spec", "--json"],
+      { cwd: dir },
+    );
+    assert.equal(resAlpha.exitCode, 0, resAlpha.stdout + resAlpha.stderr);
+    const resAlphaJson = JSON.parse(resAlpha.stdout);
+    assert.equal(resAlphaJson.task.node, "spec");
+    assert.equal(resAlphaJson.task.status, "running");
+  } finally {
+    if (prevThreadEnv !== undefined) process.env.BB_THREAD_ID = prevThreadEnv;
+  }
+
+  // 2b. runRunQueue uses project's maxReviewRounds (2 in proj_alpha → blocked vs 5 in proj_beta → spec/running)
+  const rqDb = new Database(":memory:");
+  for (const m of MIGRATIONS) rqDb.exec(m);
+  const rqStore = new DelegationStore(rqDb);
+  for (const [key, pid, tid] of [
+    ["RQR-A", "proj_alpha", "thr_rqr_a"],
+    ["RQR-B", "proj_beta", "thr_rqr_b"],
+  ] as const) {
+    rqStore.insertTask(
+      {
+        taskKey: key,
+        projectId: pid,
+        coordinatorThreadId: "thr_example1",
+        route: "feature",
+        level: "medium",
+        priority: 10,
+        confirmationMode: "auto",
+        actor: "owner",
+      },
+      T0,
+    );
+    rqStore.transitionTask(
+      {
+        taskKey: key,
+        expectedNode: "start",
+        expectedStatus: "queued",
+        toNode: "spec_review",
+        toStatus: "running",
+        actor: "run-queue",
+        reason: "spec_review",
+        updates: {
+          payload: JSON.stringify({
+            spec_review_verdict: "CHANGES",
+            spec_review_blockers: 1,
+          }),
+        },
+      },
+      T0,
+    );
+    rqDb.prepare("UPDATE task_queue SET spec_review_rounds = 1 WHERE task_key = ?").run(key);
+  }
+  await runRunQueue({
+    store: rqStore,
+    policy: parsed.globalLoad.policy,
+    loadPolicyForProject: async (pid) => resolveProjectPolicyFromParsed(parsed, pid),
+    workGraphMode: "strict",
+    maxActiveTasks: 5,
+    cmd: createCmd(),
+    repoRoot: dir,
+    now: () => T0 + 5_000,
+    dispatchNode: async () => ({ ok: true }),
+  });
+  // proj_alpha (maxReviewRounds=2, rounds=1 → 1+1 >= 2): blocked!
+  assert.equal(rqStore.getTask("RQR-A")?.node, "spec_review");
+  assert.equal(rqStore.getTask("RQR-A")?.status, "blocked");
+  // proj_beta (maxReviewRounds=5, rounds=1 → 1+1 < 5): returns to spec/running!
+  assert.equal(rqStore.getTask("RQR-B")?.node, "spec");
+  assert.equal(rqStore.getTask("RQR-B")?.status, "running");
+
+  // 3. Watchdog `specReviewNextStep` uses project's maxReviewRounds (2 vs 5)
+  const wdDb = new Database(":memory:");
+  for (const m of MIGRATIONS) wdDb.exec(m);
+  const wdStore = new DelegationStore(wdDb);
+  for (const [key, pid, tid] of [
+    ["WD-A", "proj_alpha", "thr_rev_a"],
+    ["WD-B", "proj_beta", "thr_rev_b"],
+  ] as const) {
+    wdStore.insertTask(
+      {
+        taskKey: key,
+        projectId: pid,
+        coordinatorThreadId: "thr_example1",
+        route: "feature",
+        level: "medium",
+        priority: 10,
+        confirmationMode: "auto",
+        actor: "owner",
+      },
+      T0,
+    );
+    wdStore.transitionTask(
+      {
+        taskKey: key,
+        expectedNode: "start",
+        expectedStatus: "queued",
+        toNode: "spec_review",
+        toStatus: "running",
+        actor: "run-queue",
+        reason: "spec_review",
+      },
+      T0,
+    );
+    const del = wdStore.insert({
+      taskKey: key,
+      projectId: pid,
+      coordinatorThreadId: "thr_example1",
+      level: "review",
+      route: "review",
+      preset: "review",
+      provider: "claude-code",
+      round: 1,
+      attach: JSON.stringify({
+        kind: "spec_review",
+        baseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+      }),
+    });
+    wdStore.setThreadInfo(del.id, tid);
+    wdStore.setStatus(del.id, "running");
+    wdStore.setTurnStarted(del.id, T0);
+    // Advance spec_review_rounds to 1
+    wdDb.prepare("UPDATE task_queue SET spec_review_rounds = 1 WHERE task_key = ?").run(key);
+  }
+  const wdSends: Array<{ threadId: string; text: string }> = [];
+  let wdNow = T0 + 10_000;
+  const wdBaseCli = makePresetBbCli().cli;
+  const wdCli: BbCli = {
+    run: async (args, opts) => {
+      if (args[0] === "thread" && args[1] === "show") {
+        const tid = args[2] ?? "";
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            thread: {
+              id: tid,
+              status: "idle",
+              parentThreadId: "thr_example1",
+              labels: [],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return wdBaseCli.run(args, opts);
+    },
+  };
+  const wd = createWatchdog({
+    store: wdStore,
+    bbCli: wdCli,
+    threads: {
+      get: async ({ threadId }) => ({ id: threadId, status: "idle" }),
+      stop: async () => undefined,
+      update: async () => undefined,
+      send: async ({ threadId, input }) => {
+        wdSends.push({ threadId, text: String((input as any)?.[0]?.text ?? "") });
+      },
+      output: async () => ({ output: 'ревью спеки\n{"verdict":"CHANGES","blockers":1}' }),
+      events: {
+        list: async ({ threadId, afterSeq, order }) => {
+          if (threadId !== "thr_rev_a" && threadId !== "thr_rev_b") return [];
+          const all = [
+            { seq: 1, type: "turn/started", createdAt: T0, data: {} },
+            { seq: 2, type: "turn/completed", createdAt: T0 + 10, data: { status: "completed" } },
+          ];
+          const minSeq = afterSeq ? Number(afterSeq) : 0;
+          const filtered = all.filter((e) => e.seq > minSeq);
+          return order === "desc" ? filtered.slice().reverse() : filtered;
+        },
+      },
+      queuedMessages: { list: async () => [], delete: async () => undefined },
+    },
+    loadPolicy: async () => parsed.globalLoad,
+    loadPolicyForProject: async (pid) => resolveProjectPolicyFromParsed(parsed, pid),
+    policyForProject: policyFor,
+    workGraphMode: () => "strict",
+    dispatch: async () => ({ threadId: "thr_reissued", status: "running", setupErrors: [] }),
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    enqueue: (fn) => fn(),
+    now: () => wdNow,
+    t: T,
+  });
+  await wd.onThreadEvents({ thread: { id: "thr_rev_a", status: "active" }, sequence: 2 });
+  await wd.onThreadIdle({ id: "thr_rev_a", status: "idle" });
+  await wd.onThreadEvents({ thread: { id: "thr_rev_b", status: "active" }, sequence: 2 });
+  await wd.onThreadIdle({ id: "thr_rev_b", status: "idle" });
+  await wd.reconcile();
+  wdNow += 121_000;
+  await wd.reconcile();
+  const alphaMsg = wdSends.filter((s) => s.text.includes("WD-A")).map((s) => s.text).join("\n");
+  const betaMsg = wdSends.filter((s) => s.text.includes("WD-B")).map((s) => s.text).join("\n");
+  assert.ok(alphaMsg.includes("WD-A") && alphaMsg.includes("Следующий шаг"), `expected WD-A result message, got: ${alphaMsg}`);
+  assert.ok(betaMsg.includes("WD-B") && betaMsg.includes("Следующий шаг"), `expected WD-B result message, got: ${betaMsg}`);
+  // proj_alpha (maxReviewRounds=2, rounds=1 → 1+1 >= 2): neutral strict hint (no `reject --target spec`)
+  assert.ok(!alphaMsg.includes("reject WD-A --target spec"), `expected neutral hint for proj_alpha, got: ${alphaMsg}`);
+  // proj_beta (maxReviewRounds=5, rounds=1 → 1+1 < 5): manual return hint (`reject WD-B --target spec`)
+  assert.ok(betaMsg.includes("reject WD-B --target spec"), `expected return hint for proj_beta, got: ${betaMsg}`);
+});
+
+test("PLUG-532 (P6) delegate & helperWatchdog avoid repeated loadPolicyForProject calls and run-queue deduplicates warnedInvalidProjects per revision", async () => {
+  // 1. runDelegate with policyForProject calls loadPolicyForProject ONCE (not 4+ times inside dispatch steps)
+  const pc = JSON.stringify({
+    proj_alpha: {
+      policy: {
+        firstResponseSeconds: 45,
+      },
+    },
+  });
+  const delFix = makeDelegateFixture(pc, { "PERF-1": "proj_alpha" });
+  let delLoadCalls = 0;
+  const origDelLoad = delFix.deps.loadPolicyForProject!;
+  delFix.deps.loadPolicyForProject = async (pid) => {
+    delLoadCalls++;
+    return origDelLoad(pid);
+  };
+  await runDelegate(
+    { taskKey: "PERF-1", level: "medium", caller: makeCaller("proj_alpha") },
+    delFix.deps,
+  );
+  assert.equal(delLoadCalls, 1, "dispatch steps must use sync policyForProject instead of re-calling loadPolicyForProject");
+
+  // 2. helperWatchdog.checkTimers() with policyForProject does NOT call loadPolicyForProject per tick
+  const parsed = parseProjectConfigs(pc, BASE_GLOBAL_LOAD, {
+    globalRawText: BASE_POLICY_TEXT,
+    t: T,
+  });
+  const hStore = makeStore();
+  const hRow = hStore.insertHelperChecked(
+    {
+      callerThreadId: "thr_example1",
+      coordinatorThreadId: "thr_example1",
+      projectId: "proj_alpha",
+      level: "simple",
+      route: "simple",
+      preset: "simple",
+      title: "quick check",
+    },
+    { perCaller: 3 },
+  );
+  hStore.setHelperThread(hRow.id, "thr_h_perf");
+  hStore.setHelperStatus(hRow.id, "running");
+  hStore.setHelperTurnStarted(hRow.id, T0);
+  let helperLoadCalls = 0;
+  const hWd = createHelperWatchdog({
+    store: hStore,
+    threads: {
+      spawn: async () => ({ id: "thr_x" }),
+      get: async ({ threadId }) => ({ id: threadId, status: "active" }),
+      stop: async () => undefined,
+      send: async () => undefined,
+      list: async () => [],
+      events: { list: async () => [] },
+      updatePluginMetadata: async () => undefined,
+    },
+    enqueue: (fn) => fn(),
+    loadPolicy: async () => parsed.globalLoad,
+    loadPolicyForProject: async (pid) => {
+      helperLoadCalls++;
+      return resolveProjectPolicyFromParsed(parsed, pid);
+    },
+    policyForProject: (pid) =>
+      resolveProjectPolicyFromParsed(parsed, pid).policy ?? parsed.globalLoad.policy,
+    helpers: () => ({ maxActive: 3, defaultLevel: "simple" }),
+    callerFacts: async () => ({
+      threadId: "thr_example1",
+      projectId: "proj_alpha",
+      environmentId: "env_1",
+      parentThreadId: null,
+      title: "Coord",
+      originPluginId: null,
+    }),
+    presetShow: async () => ({ providerId: "claude-code" }),
+    callerSend: async () => undefined,
+    now: () => T0 + 10_000,
+    t: T,
+  });
+  await hWd.checkTimers();
+  await hWd.checkTimers();
+  assert.equal(helperLoadCalls, 0, "helperWatchdog ticks must use sync policyForProject without re-calling loadPolicyForProject");
+
+  // 3. runRunQueue deduplicates warnedInvalidProjects across ticks on the same settings revision
+  const rqStore = makeStore();
+  rqStore.insertTask(
+    {
+      taskKey: "DEDUP-1",
+      projectId: "proj_broken",
+      coordinatorThreadId: "thr_example1",
+      route: "fix",
+      level: "simple",
+      priority: 10,
+      confirmationMode: "auto",
+      actor: "owner",
+    },
+    T0,
+  );
+  const brokenParsed = parseProjectConfigs(
+    JSON.stringify({ proj_broken: { unknownField: 1 } }),
+    BASE_GLOBAL_LOAD,
+    { globalRawText: BASE_POLICY_TEXT, t: T },
+  );
+  const warns: string[] = [];
+  const sharedWarned = new Set<string>();
+  const runPass = (warnedSet: Set<string>) =>
+    runRunQueue({
+      store: rqStore,
+      policy: brokenParsed.globalLoad.policy,
+      loadPolicyForProject: async (pid) => resolveProjectPolicyFromParsed(brokenParsed, pid),
+      warnedInvalidProjects: warnedSet,
+      workGraphMode: "strict",
+      maxActiveTasks: 3,
+      now: () => T0,
+      log: { warn: (m) => warns.push(m) },
+    });
+
+  await runPass(sharedWarned);
+  await runPass(sharedWarned);
+  await runPass(sharedWarned);
+  assert.equal(
+    warns.filter((w) => w.includes("proj_broken")).length,
+    1,
+    "broken project warning must be emitted once per settings revision",
+  );
+
+  // Settings revision change clears/replaces the set → warns once again
+  sharedWarned.clear();
+  await runPass(sharedWarned);
+  assert.equal(
+    warns.filter((w) => w.includes("proj_broken")).length,
+    2,
+    "new settings revision must emit warning again",
+  );
 });

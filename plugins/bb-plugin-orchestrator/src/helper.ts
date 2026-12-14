@@ -836,9 +836,11 @@ export async function runHelper(
       );
       const fresh = await readHelperPreset(deps, route.preset);
       const liveCaller = await deps.callerFacts(input.threadId!);
-      const livePolicy = deps.loadPolicyForProject
-        ? (await deps.loadPolicyForProject(caller.projectId)).policy
-        : (await deps.loadPolicy()).policy;
+      const livePolicy = deps.policyForProject
+        ? deps.policyForProject(caller.projectId)
+        : deps.loadPolicyForProject
+          ? (await deps.loadPolicyForProject(caller.projectId)).policy
+          : (await deps.loadPolicy()).policy;
       const liveRoute = livePolicy?.routes[route.routeName];
       verifyHelperRoute(route.routeName, liveRoute, fresh, deps.t);
       if (!sameHelperPreset(verifiedPreset, fresh)) {
@@ -1493,7 +1495,11 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
         .catch(() => ({ policy: null }) as PolicyLoad);
       const projectPolicies = new Map<string, Policy | null>();
       const policyForHelper = async (r: HelperRow): Promise<Policy | null> => {
-        if (!deps.loadPolicyForProject || !r.project_id) return globalLoad.policy;
+        if (!r.project_id) return globalLoad.policy;
+        if (deps.policyForProject) {
+          return deps.policyForProject(r.project_id) ?? globalLoad.policy;
+        }
+        if (!deps.loadPolicyForProject) return globalLoad.policy;
         if (!projectPolicies.has(r.project_id)) {
           const loaded = await deps
             .loadPolicyForProject(r.project_id)
