@@ -432,9 +432,8 @@ export interface DelegateDeps {
    * delegation — the executor's worktree scans staged diffs against
    * these rules from its first commit. Best-effort. */
   leaksSnapshot?: (repo: string, projectId: string) => void | Promise<void>;
-  /** §2.2 git rules, read fresh at dispatch so edits and reissues see the
-   * current setting (the server resolves built-in values to `language`). */
-  gitInstructions?: () => string | undefined;
+  /** §2.2 + §41.9 п.4: git rules, read fresh at dispatch (per-project with global fallback). */
+  gitInstructions?: (projectId?: string | null) => string | undefined;
   /** §20.2 (r33): clock override for tests. */
   now?: () => number;
   /** §2.3 r24: parsed policy for the level→role map; absent = name rule. */
@@ -451,7 +450,11 @@ export interface DelegateDeps {
   resolveProject?: (
     projectId: string,
   ) => Promise<ResolvedProject | null> | ResolvedProject | null;
-  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  approvalMode?:
+    | "auto"
+    | "manual"
+    | ((projectId?: string | null) => "auto" | "manual" | null)
+    | null;
   /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
   workerPoolHealth?: WorkerPoolHealth;
   /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
@@ -509,7 +512,11 @@ export interface DispatchStepsDeps {
   resolveProject?: (
     projectId: string,
   ) => Promise<ResolvedProject | null> | ResolvedProject | null;
-  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  approvalMode?:
+    | "auto"
+    | "manual"
+    | ((projectId?: string | null) => "auto" | "manual" | null)
+    | null;
   /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
   workerPoolHealth?: WorkerPoolHealth;
   /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
@@ -1945,6 +1952,7 @@ export async function runDelegate(
       presetName,
       workGraphMode: mode,
       approvalMode: deps.approvalMode,
+      projectId: effectiveProjectId,
       specBeforeCode: params.specBeforeCode,
       repoRoot: deps.repoRoot,
       task: taskRow ?? undefined,
@@ -2343,6 +2351,7 @@ export async function dispatchToRoute(
         presetName,
         workGraphMode: mode,
         approvalMode: deps.approvalMode,
+        projectId: effectiveProj ?? rowProjectId,
         specBeforeCode: opts.specBeforeCode,
         repoRoot: taskRepoRoot,
         task: taskRow,
@@ -2609,7 +2618,9 @@ export async function dispatchToRoute(
         .filter(Boolean)
         .join("\n\n") || undefined;
     instructions = mergeDispatchInstructions(
-      role === "researcher" || role === "architect" ? undefined : deps.gitInstructions?.(),
+      role === "researcher" || role === "architect"
+        ? undefined
+        : deps.gitInstructions?.(rowProjectId),
       extra,
       row.continue_from && role !== "researcher"
         ? role === "auditor" || role === "architect"

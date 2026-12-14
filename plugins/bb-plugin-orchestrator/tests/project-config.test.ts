@@ -613,7 +613,8 @@ test("PLUG-532 (P1) unknown keys and Wave 2 field validation", () => {
   assert.deepEqual(validWave2.load.errors, []);
   assert.deepEqual(validWave2.load.policy, load.policy);
   assert.equal(validWave2.helpersParsed?.maxActive, 2);
-  assert.equal(validWave2.inactiveFields.length, 8);
+  // §41.9 п.12 (r34.56): Wave 2 behavioral fields are active; inactiveFields is always empty.
+  assert.deepEqual(validWave2.inactiveFields, []);
 
   const helpersZero = resolveEffectivePolicy(
     text,

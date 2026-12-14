@@ -247,7 +247,7 @@ export interface HelperDeps {
   ): Promise<ProjectPolicyLoad>;
   /** §41.7: optional sync per-project policy lookup for cross-project quota accounting. */
   policyForProject?(projectId: string | null | undefined): Policy | null;
-  helpers(): HelpersSettings;
+  helpers(projectId?: string | null): HelpersSettings;
   callerFacts(threadId: string): Promise<HelperCallerFacts>;
   /** Zero-Leak §3.2 п.1 / Б4: the host of the reused environment (the
    * helper runs there) — the live probe must verify THAT host. `null` —
@@ -434,7 +434,7 @@ async function resolveRoute(
   snapshot: VerifiedHelperPreset;
   executionMode: ZeroLeakExecutionMode;
 }> {
-  const cfg = deps.helpers();
+  const cfg = deps.helpers(projectId);
   const held = deps.store.heldGroups(deps.now?.() ?? Date.now(), zl.sandbox.holdScope);
   const canonHeld = new Set(
     [...held].map((h) => canonicalQuotaGroup(h, policy)),
@@ -789,7 +789,7 @@ export async function runHelper(
         "helpers run inside the caller's environment — the caller must be running",
       );
     }
-    const cfg = deps.helpers();
+    const cfg = deps.helpers(caller.projectId);
     const delegation = deps.store.byThreadId(input.threadId!);
     const row = deps.store.insertHelperChecked(
       {

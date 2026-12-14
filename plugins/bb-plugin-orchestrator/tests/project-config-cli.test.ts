@@ -200,8 +200,9 @@ test("PLUG-532 (P7) project-config show (all & --project) reports layer, policy,
   assert.equal(alphaBody.policy.routes.medium.firstResponseSeconds, 240);
   assert.deepEqual(alphaBody.projectLimits, { maxActive: 2 });
   assert.equal(alphaBody.maxActiveTasks, 1);
-  assert.deepEqual(alphaBody.inactiveFields, ["approvalMode"]);
-  assert.match(alphaBody.inactiveFieldsNote, /Волне 2/);
+  // §41.9 п.12 (r34.56): Wave 2 behavioral fields are active; inactiveFields is always empty and inactiveFieldsNote is absent.
+  assert.deepEqual(alphaBody.inactiveFields, []);
+  assert.equal("inactiveFieldsNote" in alphaBody, false);
 
   // validate --project proj_beta → exit 1, project-policy-invalid
   const valBeta = await host.harness.runCli([

@@ -90,6 +90,7 @@ function RoleApprovalMenu() {
   const effectivePid = projectId || resolvedProjectId;
   const rawWorkGraph = values?.workGraph;
   const rawWorkGraphProjects = values?.workGraphProjects;
+  const rawProjectConfigs = values?.projectConfigs;
 
   // Client project override directly derived from settings
   const projectOverride = useMemo(() => {
@@ -101,7 +102,7 @@ function RoleApprovalMenu() {
   // Reset serverWorkGraph when settings change so stale cache doesn't stick
   useEffect(() => {
     setServerWorkGraph(null);
-  }, [rawWorkGraph, rawWorkGraphProjects]);
+  }, [rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs]);
 
   const report = (next: RoleId) => {
     setRole(next);
@@ -119,9 +120,22 @@ function RoleApprovalMenu() {
   const switchMode = (nextMode: "auto" | "manual") => {
     setMode(nextMode);
     if (role === "orchestrator") {
+      const targetPid = isThread ? undefined : (projectId ?? undefined);
       void rpc
         .call("setProjectApprovalMode", { projectId: effectivePid, mode: nextMode })
-        .catch(() => {});
+        .catch(() => {
+          void rpc
+            .call("projectApprovalMode", {
+              projectId: targetPid,
+              threadId: threadId ?? undefined,
+            })
+            .then((res) => {
+              setMode(res?.mode ?? null);
+              if (res?.workGraph) setServerWorkGraph(normalizeWorkGraphMode(res.workGraph));
+              if (res?.projectId) setResolvedProjectId(res.projectId);
+            })
+            .catch(() => {});
+        });
     } else if (role === "executor" && taskKey) {
       void rpc
         .call("setTaskConfirmationMode", { taskKey, mode: nextMode })
@@ -179,7 +193,7 @@ function RoleApprovalMenu() {
         .call("projectApprovalMode", { projectId: targetPid, threadId: threadId ?? undefined })
         .then((res) => {
           if (!alive) return;
-          if (res?.mode) setMode(res.mode);
+          setMode(res?.mode ?? null);
           if (res?.workGraph) setServerWorkGraph(normalizeWorkGraphMode(res.workGraph));
           if (res?.projectId) setResolvedProjectId(res.projectId);
         })
@@ -216,7 +230,7 @@ function RoleApprovalMenu() {
       alive = false;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
-  }, [projectId, threadId, isThread, role, rawWorkGraph, rawWorkGraphProjects, effectivePid]);
+  }, [projectId, threadId, isThread, role, rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs, effectivePid]);
 
   // Determine if workGraph is active: effective project mode (server is canonical source of truth; falls back to client project override and normalized global) (§29.2, §32.2)
   const workGraphVal = computeEffectiveWorkGraphMode(

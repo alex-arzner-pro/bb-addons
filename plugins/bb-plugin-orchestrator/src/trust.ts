@@ -31,15 +31,24 @@ const hashEntry = (v: unknown): string =>
     .digest("hex")
     .slice(0, 16);
 
-/** §18.4/§18.5: карта «ключ → хеш» исполняемых настроек. Хуки —
- * контекст `plugin` (настройка плагина, а не слой release-конфига). */
+/** §18.4/§18.5 + §41.9 п.10: карта «ключ → хеш» исполняемых настроек. Хуки —
+ * контекст `plugin`, команды проверок слоёв `projectConfigs` — контекст `projectConfigs:`. */
 export function execSettingsFingerprint(
   cfg: ReleaseConfig | null,
   hooks?: readonly EventHookSetting[] | null,
+  projectChecks?: Readonly<Record<string, readonly string[]>> | null,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const h of hooks ?? []) {
     out[`${HOOKS_KEY_PREFIX}${h.name}`] = hashEntry(h);
+  }
+  if (projectChecks) {
+    for (const [id, cmds] of Object.entries(projectChecks)) {
+      cmds.forEach((cmd, i) => {
+        out[`${PROJECT_CONFIGS_KEY_PREFIX}${id}:checks.commands[${i}]`] =
+          hashEntry(cmd);
+      });
+    }
   }
   if (!cfg) return out;
   const layer = (ctx: string, l: ReleaseProjectLayer) => {
@@ -103,6 +112,12 @@ export function execSettingsChangedKeys(store: DelegationStore): string[] {
  * и частью `release` при покомпонентной сверке. */
 export const HOOKS_KEY_PREFIX = "plugin:eventHooks:";
 
+/** §41.9 п.10: префикс ключей команд проверок слоёв `projectConfigs` в снимке доверия. */
+export const PROJECT_CONFIGS_KEY_PREFIX = "projectConfigs:";
+
+/** §41.9 п.10: маркер инициализации ключей `projectConfigs:` — обновление с r34.55 проходит молча. */
+export const PROJECT_CONFIGS_INIT_KEY = `${PROJECT_CONFIGS_KEY_PREFIX}\0init`;
+
 /** §18.5 (ревью заход 3): при битом документе `eventHooks` в снимок
  * вместо ключей хуков ложится этот маркер с хешем сырой строки —
  * NUL в имени не совпадает ни с одним допустимым именем хука
@@ -116,8 +131,12 @@ export async function checkExecSettings(deps: {
   cfg: ReleaseConfig | null;
   /** §18.5: действующие хуки — часть снимка доверия. */
   hooks?: readonly EventHookSetting[] | null;
+  /** §41.9 п.10: карта «проект → policy.checks.commands» всех слоёв сырого `projectConfigs`. */
+  projectChecks?: Readonly<Record<string, readonly string[]>> | null;
   /** Документ `release` не парсится — его часть снимка не сверяем. */
   cfgBroken?: boolean;
+  /** §41.9 п.10: документ `projectConfigs` не парсится — прежние ключи `projectConfigs:` переносятся как есть. */
+  projectConfigsBroken?: boolean;
   /** Документ `eventHooks` не парсится — хуки не запускаются, а в
    * снимок вместо ключей хуков ложится маркер `HOOKS_BROKEN_KEY` с
    * хешем `hooksRaw`: «хороший → битый» и каждая правка битого
@@ -135,7 +154,9 @@ export async function checkExecSettings(deps: {
   const next = execSettingsFingerprint(
     deps.cfgBroken ? null : deps.cfg,
     deps.hooksBroken ? null : deps.hooks,
+    deps.projectConfigsBroken ? null : deps.projectChecks,
   );
+  next[PROJECT_CONFIGS_INIT_KEY] = "1";
   // §18.5 (ревью заход 3): битый `eventHooks` — не перенос прежних
   // ключей (так «хороший → битый» был бы незаметен), а маркер с хешем
   // сырой строки: ключи хуков сняты, маркер добавлен, каждая правка
@@ -154,18 +175,42 @@ export async function checkExecSettings(deps: {
   } catch {
     /* битый снимок — как первый */
   }
-  // Сломанный `release` не отключает сверку хуков и не имитирует
-  // «всё убрали»: его прежние ключи переносятся в снимок как есть.
-  // Битый `eventHooks` так не обрабатываем — там маркер (выше), иначе
-  // переход «хороший → битый» был бы незаметен.
+  // §41.9 п.10: перенос при битом `release` пропускает ключи `HOOKS_KEY_PREFIX`
+  // и `PROJECT_CONFIGS_KEY_PREFIX`; перенос при `projectConfigsBroken` берёт
+  // только ключи `PROJECT_CONFIGS_KEY_PREFIX` (переносы не пересекаются).
   if (deps.cfgBroken) {
     for (const [k, v] of Object.entries(prev)) {
-      if (!(k in next) && !k.startsWith(HOOKS_KEY_PREFIX)) next[k] = v;
+      if (
+        !(k in next) &&
+        !k.startsWith(HOOKS_KEY_PREFIX) &&
+        !k.startsWith(PROJECT_CONFIGS_KEY_PREFIX)
+      ) {
+        next[k] = v;
+      }
     }
     deps.warn?.(`orchestrator: ${t("trust.cfgBroken")}`);
   }
+  if (deps.projectConfigsBroken) {
+    for (const [k, v] of Object.entries(prev)) {
+      if (!(k in next) && k.startsWith(PROJECT_CONFIGS_KEY_PREFIX)) {
+        next[k] = v;
+      }
+    }
+  }
   if (deps.hooksBroken) {
     deps.warn?.(`orchestrator: ${t("trust.hooksBroken")}`);
+  }
+  // §41.9 п.10: обновление с r34.55 (снимок без маркера `PROJECT_CONFIGS_INIT_KEY`):
+  // ключи `projectConfigs:` текущего снимка переносятся в прежний до сравнения,
+  // чтобы обновление прошло молча.
+  let migratedProjectConfigsInit = false;
+  if (!(PROJECT_CONFIGS_INIT_KEY in prev)) {
+    migratedProjectConfigsInit = true;
+    for (const [k, v] of Object.entries(next)) {
+      if (k.startsWith(PROJECT_CONFIGS_KEY_PREFIX)) {
+        prev[k] = v;
+      }
+    }
   }
   const changes: ExecSettingsChange[] = [];
   for (const [k, v] of Object.entries(next)) {
@@ -174,7 +219,12 @@ export async function checkExecSettings(deps: {
   for (const [k, v] of Object.entries(prev)) {
     if (!(k in next)) changes.push({ key: k, prev: v, next: "" });
   }
-  if (!changes.length) return [];
+  if (!changes.length) {
+    if (migratedProjectConfigsInit) {
+      deps.store.metaSet(SNAPSHOT_KEY, JSON.stringify(next));
+    }
+    return [];
+  }
   deps.store.metaSet(SNAPSHOT_KEY, JSON.stringify(next));
   deps.store.metaSet(CHANGES_KEY, JSON.stringify(changes));
   const names = changes.map((c) => c.key).join(", ");

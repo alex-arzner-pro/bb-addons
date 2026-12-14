@@ -26,12 +26,18 @@ import {
 } from "./policy.js";
 import {
   handoffPathError,
+  NO_ROLE,
   parseRoleTexts,
+  PICKABLE_ROLE_IDS,
   reviewLevelName,
+  ROLE_INSTRUCTIONS_MAX,
+  roleInstructions,
   WINDOW_ROLE_IDS,
   type CustomizableRoleId,
+  type RoleId,
 } from "./roles.js";
 import type { DelegationRow, DelegationStore } from "./store.js";
+import type { WorkGraphMode } from "./workgraph-mode.js";
 import { attachReleaseRepoBinding } from "./zero-leak-gate.js";
 
 /** Closed set of top-level keys allowed in a `ProjectConfigLayer` (§41.1 п.3). */
@@ -48,7 +54,7 @@ export const ALLOWED_LAYER_KEYS = new Set<string>([
   "maxActiveTasks",
 ]);
 
-/** Wave 2 behavioral fields: validated in Wave 1, inactive until PLUG-533 (§41.1, §41.9). */
+/** Wave 2 behavioral fields — active since r34.56 / PLUG-533 (§41.9). */
 export const WAVE2_LAYER_FIELDS = [
   "approvalMode",
   "workGraph",
@@ -182,6 +188,8 @@ export interface ResolveEffectivePolicyOptions {
   t?: T;
   handoffPath?: string;
   approvalMode?: "auto" | "manual" | null;
+  /** §41.9 п.5: global `roleTexts` additions for merged role budget validation. */
+  globalRoleTexts?: Partial<Record<CustomizableRoleId, string>>;
   excludedPublicProjects?: ReadonlySet<string>;
 }
 
@@ -196,6 +204,35 @@ export interface ParseProjectConfigsOptions {
   t?: T;
   handoffPath?: string;
   approvalMode?: "auto" | "manual" | null;
+  /** §41.9 п.5: global `roleTexts` additions for merged role budget validation. */
+  globalRoleTexts?: Partial<Record<CustomizableRoleId, string>>;
+}
+
+/** §41.9: resolved global behavioral inputs passed to `resolveProjectBehavior`. */
+export interface ProjectBehaviorGlobals {
+  approvalMode: "auto" | "manual" | null;
+  defaultRole: RoleId | typeof NO_ROLE | undefined;
+  roleTexts: Partial<Record<CustomizableRoleId, string>>;
+  gitInstructions: string | undefined;
+  handoffPath: string;
+  mergeAutofix: boolean;
+  helpers: HelpersSettings;
+}
+
+/** §41.9: effective behavioral values for a project. */
+export interface ProjectBehavior {
+  /** `"project"` when a valid layer exists, `"global"` when none/projectless, `"invalid"` when layer/JSON is broken. */
+  source: "project" | "global" | "invalid";
+  approvalMode: "auto" | "manual" | null;
+  /** §41.9 п.7: `"project"` only when the valid layer sets a non-empty `approvalMode`. */
+  approvalModeSource: "project" | "global" | "invalid";
+  workGraph: WorkGraphMode | undefined;
+  defaultRole: RoleId | typeof NO_ROLE | undefined;
+  roleTexts: Partial<Record<CustomizableRoleId, string>>;
+  gitInstructions: string | undefined;
+  handoffPath: string;
+  mergeAutofix: boolean;
+  helpers: HelpersSettings;
 }
 
 const isRecord = (x: unknown): x is Record<string, unknown> =>
@@ -368,6 +405,7 @@ export function resolveEffectivePolicy(
   const parsedLayer: ProjectConfigLayer = {};
 
   // Check unknown top-level keys & null values (§41.1 п.3).
+  // §41.9 п.12 (r34.56): all Wave 2 behavioral fields are now active; `inactiveFields` is always empty.
   for (const [key, val] of Object.entries(rawLayer)) {
     if (!ALLOWED_LAYER_KEYS.has(key)) {
       err(`${basePath}.${key}`, t("pol.projectUnknownKey", { key }));
@@ -376,9 +414,6 @@ export function resolveEffectivePolicy(
     if (val === null) {
       err(`${basePath}.${key}`, t("pol.projectNullNotAllowed"));
       continue;
-    }
-    if ((WAVE2_LAYER_FIELDS as readonly string[]).includes(key)) {
-      inactiveFields.push(key);
     }
   }
 
@@ -1060,43 +1095,114 @@ export function resolveEffectivePolicy(
     err(prefixPolicyPath(pid, e.path), e.message);
   }
 
-  // Validate `roleTexts` (Wave 2 field) using the effective review level & handoffPath.
+  // §41.9 п.6: validate layer's own `helpers.defaultLevel` against the merged project policy levels.
+  if (
+    helpersParsed?.defaultLevel &&
+    mergedLoad.policy &&
+    !mergedLoad.policy.levels[helpersParsed.defaultLevel]
+  ) {
+    err(
+      `${basePath}.helpers.defaultLevel`,
+      `unknown level "${helpersParsed.defaultLevel}"`,
+    );
+  }
+
+  // Validate `roleTexts` (§41.9 пп. 4–5) with effective project substitutions and merged global roleTexts.
+  const effHandoffPath =
+    typeof parsedLayer.handoffPath === "string" &&
+    parsedLayer.handoffPath.trim()
+      ? parsedLayer.handoffPath.trim()
+      : opts.handoffPath;
+  const effReviewLevel = reviewLevelName(mergedLoad.policy ?? globalPolicy);
+  const effApprovalMode =
+    parsedLayer.approvalMode === "auto" ||
+    parsedLayer.approvalMode === "manual"
+      ? parsedLayer.approvalMode
+      : opts.approvalMode;
+
+  const reportedRoleTextKeys = new Set<string>();
+  let layerRoleTextsValid = true;
   if (rawLayer.roleTexts !== undefined && rawLayer.roleTexts !== null) {
     const rt = rawLayer.roleTexts;
     if (!isRecord(rt)) {
       err(`${basePath}.roleTexts`, t("role.notObject"));
+      layerRoleTextsValid = false;
     } else {
       for (const [k, fv] of Object.entries(rt)) {
         if (fv === null) {
           err(`${basePath}.roleTexts.${k}`, t("pol.projectNullNotAllowed"));
+          reportedRoleTextKeys.add(k);
+          layerRoleTextsValid = false;
         }
       }
       const rtLoad = parseRoleTexts(JSON.stringify(rt), {
-        handoffPath:
-          typeof parsedLayer.handoffPath === "string" &&
-          parsedLayer.handoffPath.trim()
-            ? parsedLayer.handoffPath.trim()
-            : opts.handoffPath,
-        reviewLevel: reviewLevelName(mergedLoad.policy ?? globalPolicy),
+        handoffPath: effHandoffPath,
+        reviewLevel: effReviewLevel,
         t,
-        approvalMode:
-          parsedLayer.approvalMode === "auto" ||
-          parsedLayer.approvalMode === "manual"
-            ? parsedLayer.approvalMode
-            : opts.approvalMode,
+        approvalMode: effApprovalMode,
       });
       for (const re of rtLoad.errors) {
         const subKey = re.path.startsWith("roleTexts.")
           ? re.path.slice("roleTexts.".length)
           : "";
         if (subKey && rt[subKey] === null) continue;
+        if (subKey) reportedRoleTextKeys.add(subKey);
         err(
           subKey ? `${basePath}.roleTexts.${subKey}` : `${basePath}.roleTexts`,
           re.message,
         );
       }
-      if (rtLoad.errors.length === 0) {
-        parsedLayer.roleTexts = rtLoad.texts;
+      if (rtLoad.errors.length === 0 && layerRoleTextsValid) {
+        // §41.9 п.4: preserve explicit empty-after-trim keys as `""` so they cancel inherited global roleTexts.
+        const preserved: Partial<Record<CustomizableRoleId, string>> = {
+          ...rtLoad.texts,
+        };
+        for (const [k, fv] of Object.entries(rt)) {
+          if (
+            (PICKABLE_ROLE_IDS as readonly string[]).includes(k) &&
+            typeof fv === "string" &&
+            fv.trim() === ""
+          ) {
+            preserved[k as CustomizableRoleId] = "";
+          }
+        }
+        parsedLayer.roleTexts = preserved;
+      } else {
+        layerRoleTextsValid = false;
+      }
+    }
+  }
+
+  // §41.9 п.5: check ROLE_INSTRUCTIONS_MAX (2500) on merged roleTexts (including inherited global roleTexts
+  // that may exceed 2500 under this layer's handoffPath / reviewLevel / approvalMode).
+  const globalRt = opts.globalRoleTexts;
+  if (globalRt) {
+    const rawRtObj = isRecord(rawLayer.roleTexts) ? rawLayer.roleTexts : null;
+    for (const role of PICKABLE_ROLE_IDS) {
+      if (reportedRoleTextKeys.has(role)) continue;
+      let effectiveExtra: string | undefined;
+      if (rawRtObj && Object.prototype.hasOwnProperty.call(rawRtObj, role)) {
+        const val = rawRtObj[role];
+        if (typeof val === "string") {
+          effectiveExtra = val.trim() || undefined;
+        }
+      } else {
+        const gVal = globalRt[role];
+        effectiveExtra = typeof gVal === "string" ? gVal.trim() || undefined : undefined;
+      }
+      if (!effectiveExtra) continue;
+      const composedLen = roleInstructions(role, {
+        extra: effectiveExtra,
+        handoffPath: effHandoffPath,
+        reviewLevel: effReviewLevel,
+        approvalMode: effApprovalMode,
+        t,
+      }).length;
+      if (composedLen > ROLE_INSTRUCTIONS_MAX) {
+        err(
+          `${basePath}.roleTexts.${role}`,
+          t("role.tooLong", { max: ROLE_INSTRUCTIONS_MAX }),
+        );
       }
     }
   }
@@ -1252,6 +1358,7 @@ export function parseProjectConfigs(
       t,
       handoffPath: opts.handoffPath,
       approvalMode: opts.approvalMode,
+      globalRoleTexts: opts.globalRoleTexts,
     });
 
     if (res.load.policy === null && globalLoad.policy !== null) {
@@ -1566,4 +1673,255 @@ export function unsetLayerPath(
     }
   }
   return Object.keys(clone).length > 0 ? clone : null;
+}
+
+/**
+ * §41.9 п.6: normalize a layer's `helpers` patch before merging over globals.
+ * `maxPerCaller` overrides `maxActive` within the layer (matching `parseHelpersSettings`),
+ * and `maxPerCaller` itself is stripped so only `{ maxActive?, defaultLevel? }` merges.
+ */
+function normalizeLayerHelpers(
+  layerHelpers: ProjectConfigLayer["helpers"] | undefined,
+): Partial<HelpersSettings> {
+  if (!layerHelpers) return {};
+  const out: Partial<HelpersSettings> = {};
+  if (typeof layerHelpers.maxActive === "number") {
+    out.maxActive = layerHelpers.maxActive;
+  }
+  if (typeof layerHelpers.maxPerCaller === "number") {
+    out.maxActive = layerHelpers.maxPerCaller;
+  }
+  if (
+    typeof layerHelpers.defaultLevel === "string" &&
+    layerHelpers.defaultLevel.trim()
+  ) {
+    out.defaultLevel = layerHelpers.defaultLevel.trim();
+  }
+  return out;
+}
+
+/**
+ * §41.9: Pure behavioral resolver for a project.
+ * Reads values ONLY from a valid layer (`entry.load.policy !== null && entry.layer !== null`).
+ * Invalid layers or broken top-level JSON fall back to `globals` with `source: "invalid"`.
+ */
+export function resolveProjectBehavior(
+  parsed: ParsedProjectConfigs,
+  projectId: string | null | undefined,
+  globals: ProjectBehaviorGlobals,
+): ProjectBehavior {
+  const globalResult = (source: "global" | "invalid"): ProjectBehavior => ({
+    source,
+    approvalMode: globals.approvalMode,
+    approvalModeSource: source,
+    workGraph: undefined,
+    defaultRole: globals.defaultRole,
+    roleTexts: { ...globals.roleTexts },
+    gitInstructions: globals.gitInstructions,
+    handoffPath: globals.handoffPath,
+    mergeAutofix: globals.mergeAutofix,
+    helpers: { ...globals.helpers },
+  });
+
+  const pid =
+    typeof projectId === "string" && projectId.trim() ? projectId.trim() : null;
+  if (!pid) return globalResult("global");
+  if (!parsed.valid) return globalResult("invalid");
+
+  const entry = parsed.projects.get(pid);
+  if (!entry) return globalResult("global");
+  if (!entry.load.policy || !entry.layer) return globalResult("invalid");
+
+  const layer = entry.layer;
+
+  // approvalMode: non-empty layer value overrides global; "" means inherit.
+  const layerApproval: "auto" | "manual" | null =
+    layer.approvalMode === "auto" || layer.approvalMode === "manual"
+      ? layer.approvalMode
+      : null;
+  const approvalMode: "auto" | "manual" | null =
+    layerApproval ?? globals.approvalMode;
+  const approvalModeSource: "project" | "global" =
+    layerApproval !== null ? "project" : "global";
+
+  // roleTexts: merge over globals, then drop explicit "" cancellations (§41.9 п.4).
+  const mergedRoleTexts: Partial<Record<CustomizableRoleId, string>> = {
+    ...globals.roleTexts,
+    ...(layer.roleTexts ?? {}),
+  };
+  for (const k of Object.keys(mergedRoleTexts) as CustomizableRoleId[]) {
+    const v = mergedRoleTexts[k];
+    if (typeof v !== "string" || !v.trim()) {
+      delete mergedRoleTexts[k];
+    }
+  }
+
+  // handoffPath: non-empty layer value overrides global.
+  const layerHandoff =
+    typeof layer.handoffPath === "string" ? layer.handoffPath.trim() : "";
+  const handoffPath = layerHandoff || globals.handoffPath;
+
+  // gitInstructions: presence of key in layer (including "") overrides global.
+  const gitInstructions =
+    layer.gitInstructions !== undefined
+      ? layer.gitInstructions
+      : globals.gitInstructions;
+
+  // mergeAutofix: boolean in layer overrides global.
+  const mergeAutofix =
+    typeof layer.mergeAutofix === "boolean"
+      ? layer.mergeAutofix
+      : globals.mergeAutofix;
+
+  // defaultRole: layer value overrides global.
+  const defaultRole =
+    layer.defaultRole !== undefined ? layer.defaultRole : globals.defaultRole;
+
+  // helpers: normalize layer (`maxPerCaller` → `maxActive`), then shallow-merge over global config.
+  const helpers: HelpersSettings = {
+    ...globals.helpers,
+    ...normalizeLayerHelpers(layer.helpers),
+  };
+
+  return {
+    source: "project",
+    approvalMode,
+    approvalModeSource,
+    workGraph: layer.workGraph,
+    defaultRole,
+    roleTexts: mergedRoleTexts,
+    gitInstructions,
+    handoffPath,
+    mergeAutofix,
+    helpers,
+  };
+}
+
+/**
+ * §41.9 пп. 8–10: extract `policy.checks.commands` string array from a raw or
+ * parsed project layer, or `undefined` when absent / not a string array.
+ */
+export function extractLayerChecksCommands(
+  rawLayer: unknown,
+): string[] | undefined {
+  if (!isRecord(rawLayer)) return undefined;
+  const src =
+    "rawLayer" in rawLayer && isRecord((rawLayer as Record<string, unknown>).rawLayer)
+      ? ((rawLayer as Record<string, unknown>).rawLayer as Record<string, unknown>)
+      : rawLayer;
+  const pol = src.policy;
+  if (!isRecord(pol)) return undefined;
+  const chk = pol.checks;
+  if (!isRecord(chk)) return undefined;
+  const cmds = chk.commands;
+  if (
+    Array.isArray(cmds) &&
+    cmds.every((s): s is string => typeof s === "string")
+  ) {
+    return [...cmds];
+  }
+  return undefined;
+}
+
+/**
+ * Canonical sorted copy of `{ [projectId]: string[] }` for deterministic hashing
+ * (`checksHash`) and persistence (`projectconfigs_accepted_checks`).
+ */
+export function canonicalProjectChecksMap(
+  checks: Readonly<Record<string, readonly string[]>>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const key of Object.keys(checks).sort()) {
+    out[key] = [...checks[key]!];
+  }
+  return out;
+}
+
+/**
+ * §41.9 п.9: returns true when a project layer declares `policy.checks.commands`
+ * that does not match the owner-accepted copy for that project.
+ */
+export function isProjectChecksUntrusted(
+  layer: ParsedProjectLayer | ProjectConfigLayer | Record<string, unknown> | null | undefined,
+  accepted:
+    | readonly string[]
+    | Readonly<Record<string, readonly string[]>>
+    | null
+    | undefined,
+  projectId?: string | null,
+): boolean {
+  const layerCmds = extractLayerChecksCommands(layer);
+  if (layerCmds === undefined) return false;
+  const pid =
+    projectId ??
+    (layer && isRecord(layer) && typeof (layer as Record<string, unknown>).projectId === "string"
+      ? ((layer as Record<string, unknown>).projectId as string)
+      : null);
+  const accCmds: readonly string[] | undefined = Array.isArray(accepted)
+    ? accepted
+    : accepted && typeof accepted === "object" && pid
+      ? (accepted as Readonly<Record<string, readonly string[]>>)[pid]
+      : undefined;
+  if (accCmds === undefined) return true;
+  return JSON.stringify(layerCmds) !== JSON.stringify(accCmds);
+}
+
+/**
+ * §41.9 п.9: substitute owner-accepted `policy.checks.commands` (or global
+ * `policy.checks.commands`, or none) into an untrusted project's effective policy
+ * so unconfirmed commands never execute until the owner clicks Keep.
+ */
+export function applyAcceptedProjectChecks(
+  load: ProjectPolicyLoad,
+  layer: ParsedProjectLayer | ProjectConfigLayer | Record<string, unknown> | null | undefined,
+  accepted:
+    | readonly string[]
+    | Readonly<Record<string, readonly string[]>>
+    | null
+    | undefined,
+  globalPolicy: Policy | null | undefined,
+): ProjectPolicyLoad {
+  if (!load.policy) return load;
+  const layerCmds = extractLayerChecksCommands(layer);
+  if (layerCmds === undefined) return load;
+
+  const accCmds: readonly string[] | undefined = Array.isArray(accepted)
+    ? accepted
+    : accepted && typeof accepted === "object" && load.projectId
+      ? (accepted as Readonly<Record<string, readonly string[]>>)[load.projectId]
+      : undefined;
+
+  if (
+    accCmds !== undefined &&
+    JSON.stringify(layerCmds) === JSON.stringify(accCmds)
+  ) {
+    return load;
+  }
+
+  const replacement =
+    accCmds !== undefined
+      ? [...accCmds]
+      : globalPolicy?.checks?.commands
+        ? [...globalPolicy.checks.commands]
+        : undefined;
+
+  const nextChecks = { ...(load.policy.checks ?? {}) };
+  if (replacement !== undefined) {
+    nextChecks.commands = replacement;
+  } else {
+    delete nextChecks.commands;
+  }
+
+  const hasChecks = Object.keys(nextChecks).length > 0;
+  const nextPolicy: Policy = { ...load.policy };
+  if (hasChecks) {
+    nextPolicy.checks = nextChecks;
+  } else {
+    delete nextPolicy.checks;
+  }
+
+  return {
+    ...load,
+    policy: nextPolicy,
+  };
 }

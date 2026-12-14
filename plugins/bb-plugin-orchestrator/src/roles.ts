@@ -470,11 +470,11 @@ export interface RoleDecisionProbes {
    * `["handoff", "external-compact"]`.
    */
   userThreadPlugins?(): readonly string[];
-  /** §19.3: the configurable default role (the `defaultRole` setting),
-   * `none` included. An absent probe means the r33 default —
-   * `executor`; a returned `undefined` means the setting is INVALID —
+  /** §19.3 + §41.9 п.3: the configurable default role (the `defaultRole` setting,
+   * or per-project layer override), `none` included. An absent probe means the
+   * r33 default — `executor`; a returned `undefined` means the setting is INVALID —
    * a `needs-configuration` state, no role is written. */
-  defaultRole?(): RoleId | typeof NO_ROLE | undefined;
+  defaultRole?(projectId?: string | null): RoleId | typeof NO_ROLE | undefined;
   /** §19.1: a `helper#<id>` spawn title is verified against the helpers
    * table before the helper role is written (a faked title alone does
    * not get it). */
@@ -558,7 +558,7 @@ export function decideRole(
   // setting picks the fallback — `executor` by default, `none`
   // allowed, an invalid value = needs-configuration (no role written).
   const defaultRole: RoleId | typeof NO_ROLE | undefined =
-    probes.defaultRole === undefined ? "executor" : probes.defaultRole();
+    probes.defaultRole === undefined ? "executor" : probes.defaultRole(facts.projectId);
 
   // 1. A thread created by `bb tasks dispatch` — or spawned by this
   //    plugin itself (§4 r30 д: `originPluginId = "orchestrator"`) — is

@@ -263,11 +263,11 @@ export interface AgentConfigDeps {
    */
   policyOk?: boolean;
   /**
-   * §18.6: the effective role text — built-in body + `roleTexts` addition
-   * + mandatory tail, `{handoff}`/`{review}` substituted. Defaults to the
-   * role's static `instructions` (the plugin defaults).
+   * §18.6 + §41.9 п.4: the effective role text — built-in body + `roleTexts`
+   * addition + mandatory tail, `{handoff}`/`{review}` substituted per project.
+   * Defaults to the role's static `instructions` (the plugin defaults).
    */
-  roleInstructions?(role: RoleId): string;
+  roleInstructions?(role: RoleId, projectId?: string | null): string;
   /** §18.1 (PLUG-247a): the skill ids to declare — default the English
    * set (tests and bare calls keep the historical names). */
   skills?: SkillSet;
@@ -339,7 +339,7 @@ export function buildAgentConfiguration(
     };
     if (deps.injectInstructions) {
       config.instructions =
-        deps.roleInstructions?.(role.id) ?? role.instructions;
+        deps.roleInstructions?.(role.id, context.project?.id) ?? role.instructions;
     }
     return config;
   }
@@ -358,7 +358,7 @@ export function buildAgentConfiguration(
     // Budget: instruction ≤ 2500 + rule ≤ 1500 + separator ≤ 4096.
     const coordinatorRole = role ?? ROLES.orchestrator;
     const roleText =
-      deps.roleInstructions?.(coordinatorRole.id) ??
+      deps.roleInstructions?.(coordinatorRole.id, context.project?.id) ??
       coordinatorRole.instructions;
     config.instructions = `${roleText}
 

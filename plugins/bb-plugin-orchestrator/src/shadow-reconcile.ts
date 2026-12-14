@@ -1311,7 +1311,7 @@ export function shadowObserveStoreEvent(
   doc: Record<string, unknown>,
   deps: {
     getMode: (projectId?: string | null) => WorkGraphMode;
-    policy?: () => Policy | null | undefined;
+    policy?: (projectId?: string | null) => Policy | null | undefined;
     now?: () => number;
   },
 ): void {
@@ -1321,7 +1321,7 @@ export function shadowObserveStoreEvent(
   if (!task) return;
   if (deps.getMode(task.project_id) !== "shadow") return;
   if (task.status === "done" || task.status === "cancelled") return;
-  const policy = deps.policy?.() ?? null;
+  const policy = deps.policy?.(task.project_id) ?? null;
   const now = deps.now?.() ?? Date.now();
 
   if (kind === "review.verdict") {

@@ -5091,6 +5091,7 @@ async function runReleaseSteps(
       policy: ctx.policyLoad.policy,
       workGraphMode: effectiveWorkGraphMode,
       approvalMode: deps.stepsDeps?.approvalMode ?? null,
+      projectId: ctx.settingsProjectId,
     });
     // §17.3 (ревью PLUG-214): the tip the gate vetted — the checks
     // window (up to CHECK_TIMEOUT_MS) is long enough for a revived

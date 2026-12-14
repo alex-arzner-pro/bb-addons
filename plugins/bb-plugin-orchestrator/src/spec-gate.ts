@@ -50,13 +50,21 @@ export function isShaMatch(a?: string | null, b?: string | null): boolean {
 
 export function resolveEffectiveApprovalMode(params: {
   taskConfirmationMode?: string | null;
-  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  approvalMode?:
+    | "auto"
+    | "manual"
+    | ((projectId?: string | null) => "auto" | "manual" | null)
+    | null;
+  projectId?: string | null;
   route?: string | null;
 }): "auto" | "manual" | null {
   if (params.taskConfirmationMode === "auto" || params.taskConfirmationMode === "manual") {
     return params.taskConfirmationMode;
   }
-  const resolved = typeof params.approvalMode === "function" ? params.approvalMode() : params.approvalMode;
+  const resolved =
+    typeof params.approvalMode === "function"
+      ? params.approvalMode(params.projectId)
+      : params.approvalMode;
   if (resolved === "auto" || resolved === "manual") {
     return resolved;
   }
@@ -1188,7 +1196,12 @@ export interface VerifySpecGateInput {
   task?: TaskQueueRow | null;
   payload?: any;
   specBeforeCode?: boolean;
-  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  approvalMode?:
+    | "auto"
+    | "manual"
+    | ((projectId?: string | null) => "auto" | "manual" | null)
+    | null;
+  projectId?: string | null;
   /** §32.5.9 (r34.24, PLUG-447): shadow-mode observer pass — validate without mutating task_spec_contracts or task_queue. */
   readOnly?: boolean;
   /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
@@ -1208,7 +1221,12 @@ export interface VerifyReleaseDocumentsInput {
   policy?: Policy | null;
   workGraphMode?: WorkGraphMode;
   task?: any;
-  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  approvalMode?:
+    | "auto"
+    | "manual"
+    | ((projectId?: string | null) => "auto" | "manual" | null)
+    | null;
+  projectId?: string | null;
   /** §31.9 (PLUG-456): настраиваемый каталог контрактов приёмки */
   acceptanceDir?: string;
 }
@@ -2134,6 +2152,7 @@ export async function verifySpecBeforeCodeGate(
   const effectiveApprovalMode = resolveEffectiveApprovalMode({
     taskConfirmationMode: taskConfMode,
     approvalMode: input.approvalMode,
+    projectId: input.projectId ?? (taskRow as any)?.project_id ?? null,
     route: (taskRow as any)?.route ?? (input.task as any)?.route,
   });
   const isAutoMode = effectiveApprovalMode === "auto";
@@ -2977,7 +2996,11 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   };
   reviewVerdict?: { verdict?: string; blockers?: number | null } | null;
   cmd?: CmdRunner;
-  approvalMode?: "auto" | "manual" | (() => "auto" | "manual" | null) | null;
+  approvalMode?:
+    | "auto"
+    | "manual"
+    | ((projectId?: string | null) => "auto" | "manual" | null)
+    | null;
   policy?: Policy | null;
   project?: any;
   resolveProject?: (projectId: string) => any;
@@ -3050,6 +3073,7 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   const effectiveMode = resolveEffectiveApprovalMode({
     taskConfirmationMode: (taskRow as any)?.confirmation_mode,
     approvalMode: opts.approvalMode ?? null,
+    projectId: taskPid,
     route: (taskRow as any)?.route,
   });
   if (effectiveMode !== "auto") {
@@ -3378,6 +3402,7 @@ async function releaseSpecDriftHint(
       (input.task as any)?.confirmation_mode ??
       (input.task as any)?.confirmationMode,
     approvalMode: input.approvalMode ?? null,
+    projectId: input.projectId ?? (taskRow as any)?.project_id ?? null,
     route: (taskRow as any)?.route ?? (input.task as any)?.route,
   });
   if (effectiveMode === "manual") {

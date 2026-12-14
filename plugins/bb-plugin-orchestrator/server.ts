@@ -219,15 +219,20 @@ import {
   writeLeaksSnapshot,
 } from "./src/release.js";
 import {
+  applyAcceptedProjectChecks,
+  canonicalProjectChecksMap,
+  extractLayerChecksCommands,
+  isProjectChecksUntrusted,
   parseProjectConfigs,
   policyLoadRefusalError,
   resolveEffectiveProjectId,
+  resolveProjectBehavior,
   resolveProjectPolicyFromParsed,
   setLayerPath,
   unsetLayerPath,
-  WAVE2_LAYER_FIELDS,
   type CliProjectSource,
   type ParsedProjectConfigs,
+  type ProjectBehavior,
   type ProjectPolicyLoad,
 } from "./src/project-config.js";
 import {
@@ -316,6 +321,7 @@ import {
   parseTaskPayload,
 } from "./src/shadow-reconcile.js";
 import {
+  effectiveWorkGraphProjectsMap,
   expiredWorkGraphOverrides,
   hasStrictWorkGraph,
   parseWorkGraphOverrides,
@@ -367,6 +373,7 @@ export const rpcContract = defineRpcContract({
       mode: z.enum(["auto", "manual"]).nullable(),
       workGraph: z.enum(["off", "shadow", "strict"]).optional(),
       projectId: z.string().nullable().optional(),
+      source: z.enum(["project", "global", "invalid"]).optional(),
     }),
   },
   setProjectApprovalMode: {
@@ -545,7 +552,7 @@ export const rpcContract = defineRpcContract({
  * executor; an invalid setting reports `null`. */
 export function pendingRoleRpc(
   store: DelegationStore,
-  defaultRole?: () => "none" | RoleId | undefined,
+  defaultRole?: (projectId?: string | null) => "none" | RoleId | undefined,
 ) {
   return {
     setPendingRole({
@@ -570,7 +577,7 @@ export function pendingRoleRpc(
           ? (remembered as "none" | "orchestrator" | "executor" | "auditor")
           : undefined;
       if (picked !== undefined) return { role: picked };
-      const fallback = defaultRole?.();
+      const fallback = defaultRole?.(projectId);
       return {
         role:
           fallback === "none" ||
@@ -970,10 +977,23 @@ export async function createPlugin(
   });
 
   let currentSettings = await settings.get();
-  // §32.5.6 (PLUG-398): истёкшие переопределения не действуют сразу,
-  // удаление ключа — expireWorkGraphOverrides (такт run-queue).
-  const getWorkGraphProjectsMap = (): Record<string, WorkGraphMode> =>
-    parseWorkGraphProjects(currentSettings.workGraphProjects, now());
+  // §32.5.6 (PLUG-398) + §41.9 п.1 (PLUG-533): склеенная карта режимов графа:
+  // активные переопределения `workGraphProjects` поверх постоянных режимов слоёв `projectConfigs`.
+  const getWorkGraphProjectsMap = (): Record<string, WorkGraphMode> => {
+    const parsed = getParsedProjectConfigs();
+    const layerModes: Record<string, WorkGraphMode> = {};
+    if (parsed.valid) {
+      for (const [pid, entry] of parsed.projects.entries()) {
+        if (entry.load.policy && entry.layer?.workGraph) {
+          layerModes[pid] = entry.layer.workGraph;
+        }
+      }
+    }
+    return effectiveWorkGraphProjectsMap(
+      layerModes,
+      parseWorkGraphProjects(currentSettings.workGraphProjects, now()),
+    );
+  };
   const getWorkGraphMode = (projectId?: string | null): WorkGraphMode =>
     resolveWorkGraphMode(
       projectId,
@@ -982,13 +1002,19 @@ export async function createPlugin(
     );
   const getMaxActiveTasks = (): number =>
     Math.max(1, Number(currentSettings.maxActiveTasks) || 1);
-  const getApprovalMode = (): "auto" | "manual" | null => {
+  const globalApprovalMode = (): "auto" | "manual" | null => {
     const raw = currentSettings.approvalMode;
     if (raw === "auto" || raw === "manual") return raw;
     return null;
   };
+  const getApprovalMode = (projectId?: string | null): "auto" | "manual" | null => {
+    if (typeof projectId === "string" && projectId.trim()) {
+      return projectBehavior(projectId).approvalMode;
+    }
+    return globalApprovalMode();
+  };
 
-  // §32.3 (PLUG-360): Отслеживание критических настроек и защита шлюзов
+  // §32.3 (PLUG-360) + §41.9 п.8 (PLUG-533): Отслеживание критических настроек и защита шлюзов
   const CRITICAL_SETTINGS = [
     "workGraph",
     "workGraphProjects",
@@ -997,19 +1023,69 @@ export async function createPlugin(
     "cacheProfiles",
     "workerPool",
     "allowRemoteWorkers",
+    "projectConfigs",
   ] as const;
   type CriticalSetting = (typeof CRITICAL_SETTINGS)[number];
 
+  interface ValueBoundMenuIntent {
+    expected: string;
+    expiresAt: number;
+    revert: boolean;
+  }
   const menuIntents = new Map<CriticalSetting, number>();
+  const projectConfigsMenuIntents: ValueBoundMenuIntent[] = [];
   const revertIntents = new Set<CriticalSetting>();
+  let lastConsumedProjectConfigsRevert = false;
   /** §32.5.6: причина собственной смены настройки для события §32.3 п. 4. */
   const pendingSettingReasons = new Map<CriticalSetting, string>();
 
-  function recordMenuIntent(setting: CriticalSetting, ttlMs: number = 10_000): void {
-    menuIntents.set(setting, now() + ttlMs);
+  function recordMenuIntent(
+    setting: CriticalSetting,
+    ttlMs: number = 10_000,
+    expected?: string,
+    opts?: { revert?: boolean },
+  ): void {
+    const expiresAt = now() + ttlMs;
+    if (setting === "projectConfigs") {
+      const currentNow = now();
+      for (let i = projectConfigsMenuIntents.length - 1; i >= 0; i--) {
+        if (projectConfigsMenuIntents[i]!.expiresAt < currentNow) {
+          projectConfigsMenuIntents.splice(i, 1);
+        }
+      }
+      projectConfigsMenuIntents.push({
+        expected: expected ?? "",
+        expiresAt,
+        revert: opts?.revert === true,
+      });
+      return;
+    }
+    menuIntents.set(setting, expiresAt);
   }
 
-  function checkAndConsumeMenuIntent(setting: CriticalSetting): "menu" | "outside_menu" {
+  function checkAndConsumeMenuIntent(
+    setting: CriticalSetting,
+    nextVal?: unknown,
+  ): "menu" | "outside_menu" {
+    if (setting === "projectConfigs") {
+      lastConsumedProjectConfigsRevert = false;
+      const currentNow = now();
+      for (let i = projectConfigsMenuIntents.length - 1; i >= 0; i--) {
+        if (projectConfigsMenuIntents[i]!.expiresAt < currentNow) {
+          projectConfigsMenuIntents.splice(i, 1);
+        }
+      }
+      const target = String(nextVal ?? "");
+      const idx = projectConfigsMenuIntents.findIndex(
+        (e) => e.expected === target,
+      );
+      if (idx !== -1) {
+        const matched = projectConfigsMenuIntents.splice(idx, 1)[0]!;
+        lastConsumedProjectConfigsRevert = matched.revert;
+        return "menu";
+      }
+      return "outside_menu";
+    }
     const expiresAt = menuIntents.get(setting);
     if (expiresAt !== undefined && expiresAt >= now()) {
       menuIntents.delete(setting);
@@ -1176,11 +1252,20 @@ export async function createPlugin(
     return setting === "workerPool" || setting === "allowRemoteWorkers";
   }
 
+  function isProjectConfigsSetting(setting: CriticalSetting): boolean {
+    return setting === "projectConfigs";
+  }
+
   function settingRevMetaKey(setting: CriticalSetting): string {
+    if (isProjectConfigsSetting(setting)) {
+      return `projectconfigs_setting_rev:${setting}`;
+    }
     return isWorkerPoolSetting(setting)
       ? `workerpool_setting_rev:${setting}`
       : `keepalive_setting_rev:${setting}`;
   }
+
+  const ACCEPTED_PROJECT_CHECKS_KEY = "projectconfigs_accepted_checks";
 
   function settingAcceptedMetaKey(setting: CriticalSetting): string {
     return `workerpool_accepted:${setting}`;
@@ -1200,11 +1285,126 @@ export async function createPlugin(
     return createHash("sha256").update(value).digest("hex");
   }
 
+  function readAcceptedProjectChecks(): Record<string, string[]> | null {
+    const raw = store?.metaGet(ACCEPTED_PROJECT_CHECKS_KEY);
+    if (raw === undefined) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {};
+      }
+      const out: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (
+          Array.isArray(v) &&
+          v.every((s): s is string => typeof s === "string")
+        ) {
+          out[k] = [...v];
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function writeAcceptedProjectChecks(
+    map: Readonly<Record<string, readonly string[]>>,
+  ): void {
+    store?.metaSet(
+      ACCEPTED_PROJECT_CHECKS_KEY,
+      JSON.stringify(canonicalProjectChecksMap(map)),
+    );
+  }
+
+  function validProjectChecksMap(
+    parsed: ParsedProjectConfigs,
+  ): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    if (!parsed.valid) return out;
+    for (const [pid, entry] of parsed.projects.entries()) {
+      if (!entry.load.policy) continue;
+      const cmds = extractLayerChecksCommands(entry.rawLayer);
+      if (cmds !== undefined) {
+        out[pid] = cmds;
+      }
+    }
+    return canonicalProjectChecksMap(out);
+  }
+
+  function projectChecksHash(
+    checksMap: Readonly<Record<string, readonly string[]>>,
+  ): string {
+    return settingValueHash(
+      JSON.stringify(canonicalProjectChecksMap(checksMap)),
+    );
+  }
+
+  function listUntrustedCheckProjects(
+    parsed: ParsedProjectConfigs,
+    accepted: Record<string, string[]> | null,
+  ): string[] {
+    if (!parsed.valid) return [];
+    const out: string[] = [];
+    for (const [pid, entry] of parsed.projects.entries()) {
+      if (!entry.load.policy) continue;
+      if (isProjectChecksUntrusted(entry, accepted, pid)) {
+        out.push(pid);
+      }
+    }
+    return out.sort();
+  }
+
+  function buildRevertedChecksProjectConfigs(
+    rawText: string,
+    untrustedPids: readonly string[],
+    accepted: Record<string, string[]> | null,
+  ): string {
+    const trimmed = rawText.trim();
+    if (!trimmed) return "";
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return rawText;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return rawText;
+    }
+    const dict: Record<string, unknown> = structuredClone(
+      parsed as Record<string, unknown>,
+    );
+    for (const pid of untrustedPids) {
+      const layer = dict[pid];
+      if (!layer || typeof layer !== "object" || Array.isArray(layer)) continue;
+      const acc = accepted?.[pid];
+      if (acc !== undefined) {
+        dict[pid] = setLayerPath(
+          layer as Record<string, unknown>,
+          "policy.checks.commands",
+          [...acc],
+        );
+      } else {
+        const nextLayer = unsetLayerPath(
+          layer as Record<string, unknown>,
+          "policy.checks.commands",
+        );
+        if (nextLayer === null) {
+          delete dict[pid];
+        } else {
+          dict[pid] = nextLayer;
+        }
+      }
+    }
+    return Object.keys(dict).length ? JSON.stringify(dict, null, 2) : "";
+  }
+
   async function createCriticalSettingAlertCard(
     setting: CriticalSetting,
     oldValue: unknown,
     newValue: unknown,
     revision?: number,
+    extra?: { checksHash?: string; untrustedProjects?: string[] },
   ): Promise<void> {
     const threadId = await resolveAlertThreadId();
     if (!threadId) {
@@ -1217,13 +1417,31 @@ export async function createPlugin(
     const newValStr = String(newValue ?? "");
     const keepaliveSetting = isKeepAliveSetting(setting);
     const workerPoolSetting = isWorkerPoolSetting(setting);
-    const versionedSetting = keepaliveSetting || workerPoolSetting;
-    const cardRevision = versionedSetting ? (revision ?? bumpSettingRevision(setting)) : 0;
-    const title = keepaliveSetting
-      ? t("keepalive.settingCard.title", { setting })
-      : workerPoolSetting
-        ? t("pool.settingCard.title", { setting })
-        : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
+    const projectConfigsSetting = isProjectConfigsSetting(setting);
+    const versionedSetting =
+      keepaliveSetting || workerPoolSetting || projectConfigsSetting;
+    const cardRevision = versionedSetting
+      ? (revision ?? bumpSettingRevision(setting))
+      : 0;
+    const cardChecksHash = projectConfigsSetting
+      ? (extra?.checksHash ??
+        projectChecksHash(
+          validProjectChecksMap(parseProjectConfigsForRaw(newValStr)),
+        ))
+      : "";
+    const cardUntrustedProjects = projectConfigsSetting
+      ? (extra?.untrustedProjects ??
+        listUntrustedCheckProjects(
+          parseProjectConfigsForRaw(newValStr),
+          readAcceptedProjectChecks(),
+        ))
+      : [];
+    const title =
+      keepaliveSetting || projectConfigsSetting
+        ? t("keepalive.settingCard.title", { setting })
+        : workerPoolSetting
+          ? t("pool.settingCard.title", { setting })
+          : `⚠️ Настройка ${setting} оркестратора изменена вне меню плагина (было: ${oldValStr}, стало: ${newValStr})`;
 
     const payload = {
       setting,
@@ -1232,6 +1450,12 @@ export async function createPlugin(
       source: "outside_menu",
       ...(versionedSetting
         ? { revision: cardRevision, newValueHash: settingValueHash(newValStr) }
+        : {}),
+      ...(projectConfigsSetting
+        ? {
+            checksHash: cardChecksHash,
+            untrustedProjects: cardUntrustedProjects,
+          }
         : {}),
     };
 
@@ -1248,6 +1472,18 @@ export async function createPlugin(
                 const freshSettings = await settings.get();
                 const currentValue = String((freshSettings as Record<string, unknown>)[setting] ?? "");
                 const currentRevision = settingRevision(setting);
+                if (projectConfigsSetting) {
+                  const canKeep =
+                    projectChecksHash(
+                      validProjectChecksMap(parseProjectConfigsForRaw(currentValue)),
+                    ) === cardChecksHash;
+                  const canRevert =
+                    currentRevision === cardRevision &&
+                    settingValueHash(currentValue) === settingValueHash(newValStr);
+                  return !canKeep && !canRevert
+                    ? { title: t("keepalive.settingCard.stale") }
+                    : {};
+                }
                 const stale =
                   currentRevision !== cardRevision ||
                   settingValueHash(currentValue) !== settingValueHash(newValStr);
@@ -1268,6 +1504,60 @@ export async function createPlugin(
           const isKeep = action === "keep" || action === "accepted";
           const isRevert = action === "revert" || action === "reverted";
           if (!isKeep && !isRevert) return;
+
+          if (projectConfigsSetting) {
+            const freshSettings = await settings.get();
+            const currentValue = String(
+              (freshSettings as Record<string, unknown>)[setting] ?? "",
+            );
+            const currentRevision = settingRevision(setting);
+            const currentChecksMap = validProjectChecksMap(
+              parseProjectConfigsForRaw(currentValue),
+            );
+            const currentChecksHash = projectChecksHash(currentChecksMap);
+            if (isKeep) {
+              if (currentChecksHash !== cardChecksHash) {
+                store.recordTaskEvent(
+                  "setting.card_stale",
+                  {
+                    setting,
+                    cardRevision,
+                    currentRevision,
+                    action: "keep",
+                  },
+                  now(),
+                );
+                return;
+              }
+              writeAcceptedProjectChecks(currentChecksMap);
+              return;
+            }
+            const canRevert =
+              currentRevision === cardRevision &&
+              settingValueHash(currentValue) === settingValueHash(newValStr);
+            if (!canRevert) {
+              store.recordTaskEvent(
+                "setting.card_stale",
+                {
+                  setting,
+                  cardRevision,
+                  currentRevision,
+                  action: "revert",
+                },
+                now(),
+              );
+              return;
+            }
+            revertIntents.add(setting);
+            recordMenuIntent(setting, 10_000, oldValStr || "", { revert: true });
+            try {
+              await settings.experimental_set({ projectConfigs: oldValStr || null });
+              currentSettings.projectConfigs = oldValStr;
+            } finally {
+              revertIntents.delete(setting);
+            }
+            return;
+          }
 
           if (versionedSetting) {
             const freshSettings = await settings.get();
@@ -1605,16 +1895,22 @@ export async function createPlugin(
     helperByThreadId: (threadId) => store.helperByThreadId(threadId),
   };
 
-  // §19.3 (r33): the configurable default — `executor` when unset,
-  // `none` allowed; an INVALID value is `undefined` — the
+  // §19.3 (r33) + §41.9 п.3 (PLUG-533): the configurable default — `executor`
+  // when unset, `none` allowed; an INVALID global value is `undefined` — the
   // needs-configuration state (no role is written, the journal warns).
-  const defaultRole = (): RoleId | "none" | undefined => {
+  const globalDefaultRole = (): RoleId | "none" | undefined => {
     const v = currentSettings.defaultRole;
     if (v === undefined || v === "") return "executor";
     if (v === NO_ROLE) return NO_ROLE;
     return isRoleId(v) && v !== "helper" && v !== "release-auditor"
       ? v
       : undefined;
+  };
+  const defaultRole = (projectId?: string | null): RoleId | "none" | undefined => {
+    if (typeof projectId === "string" && projectId.trim()) {
+      return projectBehavior(projectId).defaultRole;
+    }
+    return globalDefaultRole();
   };
 
   // §13.2 п.1-2: the role decision's read side — synchronous SQLite only,
@@ -1683,18 +1979,58 @@ export async function createPlugin(
    * preset list degrades to a warning so a CLI hiccup cannot make a good
    * policy look invalid (§2).
    */
-  // §18.6: handoffPath — одна строка ≤ 256 символов; невалидное
+  // §18.6 + §41.9 п.4: handoffPath — одна строка ≤ 256 символов; невалидное
   // значение игнорируется (действует умолчание) и видно в status.
-  const handoffPath = (): string => {
+  const globalHandoffPath = (): string => {
     const p = currentSettings.handoffPath?.trim();
     return p && !handoffPathError(p) ? p : DEFAULT_HANDOFF_PATH;
   };
+  const handoffPath = (projectId?: string | null): string => {
+    if (typeof projectId === "string" && projectId.trim()) {
+      return projectBehavior(projectId).handoffPath;
+    }
+    return globalHandoffPath();
+  };
+
+  // §18.6 (PLUG-249) + §41.9 п.5: parse global `roleTexts` and `helpers` before
+  // `parseProjectConfigs` so per-project budget & behavior resolution always see them.
+  const parseRoleTextsNow = (policyForReview?: Policy | null) =>
+    parseRoleTexts(currentSettings.roleTexts ?? "", {
+      handoffPath: globalHandoffPath(),
+      reviewLevel: reviewLevelName(
+        policyForReview !== undefined ? policyForReview : policyLoad?.policy,
+      ),
+      t,
+      approvalMode: globalApprovalMode(),
+    });
+  const initialGlobalPolicy = parsePolicy(
+    currentSettings.policy ?? "",
+    undefined,
+    undefined,
+    t,
+  );
+  let roleTextsLoad = parseRoleTextsNow(initialGlobalPolicy.policy);
+  for (const e of roleTextsLoad.errors) {
+    bb.log.warn(`orchestrator roleTexts: ${e.path}: ${e.message}`);
+  }
+  let helpersLoad = parseHelpersSettings(
+    currentSettings.helpers ?? "",
+    t,
+  );
+  for (const e of helpersLoad.errors) {
+    bb.log.warn(`orchestrator helpers: ${e.path}: ${e.message}`);
+  }
 
   let cachedProjectConfigsKey = "";
   let cachedProjectConfigs: ParsedProjectConfigs | null = null;
   let presetCheckedProjectConfigsKey = "";
   let presetCheckedProjectConfigs: ParsedProjectConfigs | null = null;
   let lastLoggedProjectConfigsKey = "";
+  let untrustedChecksLoggedKey = "";
+  let untrustedChecksLoggedPids = new Set<string>();
+
+  const projectConfigsCacheKey = (): string =>
+    `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}\0${currentSettings.handoffPath ?? ""}\0${currentSettings.approvalMode ?? ""}\0${currentSettings.roleTexts ?? ""}`;
 
   const buildParsedProjectConfigs = (
     globalLoad: PolicyLoad,
@@ -1717,13 +2053,24 @@ export async function createPlugin(
         presetDetails: opts?.presetDetails,
         knownProjectIds: opts?.knownProjectIds,
         t,
-        handoffPath: handoffPath(),
-        approvalMode: getApprovalMode(),
+        handoffPath: globalHandoffPath(),
+        approvalMode: globalApprovalMode(),
+        globalRoleTexts: roleTextsLoad.texts,
       },
     );
 
+  const parseProjectConfigsForRaw = (raw: string): ParsedProjectConfigs => {
+    const baseGlobal = parsePolicy(
+      currentSettings.policy ?? "",
+      undefined,
+      undefined,
+      t,
+    );
+    return buildParsedProjectConfigs(baseGlobal, { rawOverride: raw });
+  };
+
   const getParsedProjectConfigs = (): ParsedProjectConfigs => {
-    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
+    const key = projectConfigsCacheKey();
     if (
       presetCheckedProjectConfigs &&
       presetCheckedProjectConfigsKey === key
@@ -1748,6 +2095,55 @@ export async function createPlugin(
       }
     }
     return cachedProjectConfigs;
+  };
+
+  const projectBehavior = (
+    projectId: string | null | undefined,
+  ): ProjectBehavior =>
+    resolveProjectBehavior(getParsedProjectConfigs(), projectId, {
+      approvalMode: globalApprovalMode(),
+      defaultRole: globalDefaultRole(),
+      roleTexts: roleTextsLoad.texts,
+      gitInstructions: currentSettings.gitInstructions,
+      handoffPath: globalHandoffPath(),
+      mergeAutofix: currentSettings.mergeAutofix === true,
+      helpers: helpersLoad.config,
+    });
+
+  const logUntrustedProjectChecksOnce = (pid: string): void => {
+    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}\0${store.metaGet(ACCEPTED_PROJECT_CHECKS_KEY) ?? ""}`;
+    if (untrustedChecksLoggedKey !== key) {
+      untrustedChecksLoggedKey = key;
+      untrustedChecksLoggedPids = new Set<string>();
+    }
+    if (!untrustedChecksLoggedPids.has(pid)) {
+      untrustedChecksLoggedPids.add(pid);
+      bb.log.warn(
+        `orchestrator projectConfigs: ${pid}: policy.checks.commands not confirmed by owner; using last accepted commands`,
+      );
+    }
+  };
+
+  /** §41.9 п.9: resolve effective project policy and enforce owner-accepted `policy.checks.commands`. */
+  const resolveTrustedProjectPolicy = (
+    parsed: ParsedProjectConfigs,
+    projectId: string | null | undefined,
+  ): ProjectPolicyLoad => {
+    const resolved = resolveProjectPolicyFromParsed(parsed, projectId);
+    if (!resolved.policy || !resolved.projectId) return resolved;
+    const entry = parsed.projects.get(resolved.projectId);
+    if (!entry) return resolved;
+    const accepted = readAcceptedProjectChecks();
+    if (accepted === null) return resolved;
+    if (isProjectChecksUntrusted(entry, accepted, resolved.projectId)) {
+      logUntrustedProjectChecksOnce(resolved.projectId);
+    }
+    return applyAcceptedProjectChecks(
+      resolved,
+      entry,
+      accepted,
+      parsed.globalLoad.policy,
+    );
   };
 
   const hasAnyCoordinatorFailoverEnabled = (): boolean => {
@@ -1775,7 +2171,7 @@ export async function createPlugin(
   let runQueueWarnedInvalidProjects = new Set<string>();
   let runQueueWarnedRevisionKey = "";
   const getRunQueueWarnedInvalidProjects = (): Set<string> => {
-    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
+    const key = projectConfigsCacheKey();
     if (runQueueWarnedRevisionKey !== key) {
       runQueueWarnedRevisionKey = key;
       runQueueWarnedInvalidProjects = new Set<string>();
@@ -1785,20 +2181,20 @@ export async function createPlugin(
 
   const currentRoutePolicy = () => getParsedProjectConfigs().globalLoad;
 
-  /** §41.7: sync effective policy for a project; falls back to global policy
+  /** §41.7 + §41.9 п.9: sync effective policy for a project; falls back to global policy
    * when a project's layer is invalid (timers/timeout resolver keep running). */
   const policyForProject = (projectId: string | null | undefined): Policy | null => {
     const parsed = getParsedProjectConfigs();
-    const resolved = resolveProjectPolicyFromParsed(parsed, projectId);
+    const resolved = resolveTrustedProjectPolicy(parsed, projectId);
     return resolved.policy ?? parsed.globalLoad.policy;
   };
 
-  /** §41.4 п.2: strict sync effective policy for admission/dispatch gates;
+  /** §41.4 п.2 + §41.9 п.9: strict sync effective policy for admission/dispatch gates;
    * returns `null` when the project's own layer is invalid (fail-closed). */
   const strictPolicyForProject = (
     projectId: string | null | undefined,
   ): Policy | null =>
-    resolveProjectPolicyFromParsed(getParsedProjectConfigs(), projectId).policy;
+    resolveTrustedProjectPolicy(getParsedProjectConfigs(), projectId).policy;
 
   const readPresetCatalog = async (): Promise<{
     knownPresets?: Set<string>;
@@ -1846,7 +2242,7 @@ export async function createPlugin(
     knownProjectIds?: ReadonlySet<string>,
   ): Promise<ParsedProjectConfigs> => {
     if (!checkPresets && !knownProjectIds) return getParsedProjectConfigs();
-    const key = `${currentSettings.policy ?? ""}\0${currentSettings.projectConfigs ?? ""}`;
+    const key = projectConfigsCacheKey();
     const catalog = checkPresets ? await readPresetCatalog() : {};
     const baseGlobal = parsePolicy(
       currentSettings.policy ?? "",
@@ -1879,7 +2275,7 @@ export async function createPlugin(
     checkPresets = false,
   ): Promise<ProjectPolicyLoad> => {
     const parsed = await loadParsedProjectConfigs(checkPresets);
-    return resolveProjectPolicyFromParsed(parsed, projectId);
+    return resolveTrustedProjectPolicy(parsed, projectId);
   };
 
   // Structural validation only — nothing may block plugin load on the CLI.
@@ -1901,34 +2297,27 @@ export async function createPlugin(
     return release;
   };
   let releaseConfig = loadReleaseSettings();
-  // §18.6 (PLUG-249): roleTexts — дополнение к текстам ролей; битый
-  // документ игнорируется целиком и виден в status/needs-configuration.
-  /** Предел 2500 проверяется на итоговом тексте с РЕАЛЬНЫМИ
-   * подстановками — текущими handoffPath и именем уровня ревью из
-   * политики, а не умолчаниями. */
-  const parseRoleTextsNow = () =>
-    parseRoleTexts(currentSettings.roleTexts ?? "", {
-      handoffPath: handoffPath(),
-      reviewLevel: reviewLevelName(policyLoad.policy),
-      t,
-      approvalMode: getApprovalMode(),
-    });
-  let roleTextsLoad = parseRoleTextsNow();
-  for (const e of roleTextsLoad.errors) {
-    bb.log.warn(`orchestrator roleTexts: ${e.path}: ${e.message}`);
-  }
-  /** §18.6: эффективный текст роли — тело + roleTexts + обязательный
-   * хвост; {handoff} из настройки, {review} — имя уровня по политике. */
-  const roleTextFor = (id: RoleId): string => {
+  /** §18.6 + §41.9 п.4: эффективный текст роли — тело + слитые roleTexts + обязательный
+   * хвост; {handoff}, {review} и approvalMode — по проекту треда с фоллбэком на глобальные. */
+  const roleTextFor = (id: RoleId, projectId?: string | null): string => {
+    const behavior =
+      typeof projectId === "string" && projectId.trim()
+        ? projectBehavior(projectId)
+        : null;
+    const effPolicy =
+      typeof projectId === "string" && projectId.trim()
+        ? policyForProject(projectId)
+        : policyLoad.policy;
     const opts = {
-      handoffPath: handoffPath(),
-      reviewLevel: reviewLevelName(policyLoad.policy),
-      approvalMode: getApprovalMode(),
+      handoffPath: behavior ? behavior.handoffPath : globalHandoffPath(),
+      reviewLevel: reviewLevelName(effPolicy),
+      approvalMode: behavior ? behavior.approvalMode : globalApprovalMode(),
     };
+    const texts = behavior ? behavior.roleTexts : roleTextsLoad.texts;
     const extra =
       id === "release-auditor" || id === "helper" || id === "researcher"
         ? undefined
-        : (roleTextsLoad.texts as Record<string, string | undefined>)[id];
+        : (texts as Record<string, string | undefined>)[id];
     const text = roleInstructions(id, { extra, ...opts, t });
     // Подстановки могли вырасти уже после разбора (смена политики,
     // handoffPath) — текст за пределом 2500 теряет дополнение, чтобы
@@ -2057,17 +2446,46 @@ export async function createPlugin(
       );
     }
   };
-  // §18.4 (PLUG-245): доверие по снимку исполняемых настроек —
+  // §41.9 п.10: extract raw `policy.checks.commands` from all layers (including invalid layers)
+  // for `checkExecSettings`, flagging syntax/shape errors via `broken`.
+  const extractRawProjectChecks = (
+    raw: string | undefined,
+  ): { checks: Record<string, string[]>; broken: boolean } => {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) return { checks: {}, broken: false };
+    let doc: unknown;
+    try {
+      doc = JSON.parse(trimmed);
+    } catch {
+      return { checks: {}, broken: true };
+    }
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+      return { checks: {}, broken: true };
+    }
+    const checks: Record<string, string[]> = {};
+    for (const [pid, rawLayer] of Object.entries(doc as Record<string, unknown>)) {
+      const cmds = extractLayerChecksCommands(rawLayer);
+      if (cmds !== undefined) {
+        checks[pid] = cmds;
+      }
+    }
+    return { checks, broken: false };
+  };
+
+  // §18.4 (PLUG-245) + §41.9 п.10: доверие по снимку исполняемых настроек —
   // первый снимок молча, расхождение — строка координаторам с
   // незавершённой работой + список ключей в plugin_meta (значений нет).
-  const execSettingsCheck = () =>
-    checkExecSettings({
+  const execSettingsCheck = () => {
+    const pcChecks = extractRawProjectChecks(currentSettings.projectConfigs);
+    return checkExecSettings({
       store,
       cfg: releaseConfig.config,
       hooks: hooksLoad.hooks,
-      // §18.5 (ревью Б2): сверка идёт по частям — битый `release` не
-      // отключает проверку хуков и наоборот.
+      projectChecks: pcChecks.checks,
+      // §18.5 (ревью Б2) + §41.9 п.10: сверка идёт по частям — битый `release` не
+      // отключает проверку хуков/projectConfigs и наоборот.
       cfgBroken: releaseConfig.errors.length > 0,
+      projectConfigsBroken: pcChecks.broken,
       hooksBroken: hooksLoad.errors.length > 0,
       // §18.5 (ревью заход 3): сырая строка — хеш маркера битого
       // документа в снимке доверия.
@@ -2084,6 +2502,43 @@ export async function createPlugin(
     }).catch((e) =>
       bb.log.warn(`orchestrator exec-settings: ${describeError(e)}`),
     );
+  };
+
+  // §41.9 п.8 «Старт плагина»: инициализация принятой копии `projectconfigs_accepted_checks`
+  // (молча при первом старте) или одна стартовая карточка при наличии недоверенных слоёв.
+  {
+    const parsedAtStart = getParsedProjectConfigs();
+    const existingAccepted = readAcceptedProjectChecks();
+    if (existingAccepted === null) {
+      writeAcceptedProjectChecks(validProjectChecksMap(parsedAtStart));
+    } else {
+      const untrustedAtStart = listUntrustedCheckProjects(
+        parsedAtStart,
+        existingAccepted,
+      );
+      if (untrustedAtStart.length > 0) {
+        const currentRaw = currentSettings.projectConfigs ?? "";
+        const revertedRaw = buildRevertedChecksProjectConfigs(
+          currentRaw,
+          untrustedAtStart,
+          existingAccepted,
+        );
+        const startChecksHash = projectChecksHash(
+          validProjectChecksMap(parsedAtStart),
+        );
+        void createCriticalSettingAlertCard(
+          "projectConfigs",
+          revertedRaw,
+          currentRaw,
+          settingRevision("projectConfigs"),
+          {
+            checksHash: startChecksHash,
+            untrustedProjects: untrustedAtStart,
+          },
+        );
+      }
+    }
+  }
 
   refreshStatus();
   maybeCheckPresets();
@@ -2097,11 +2552,12 @@ export async function createPlugin(
     cacheProfiles: currentSettings.cacheProfiles ?? "",
     workerPool: currentSettings.workerPool ?? "",
     allowRemoteWorkers: currentSettings.allowRemoteWorkers ?? "",
+    projectConfigs: currentSettings.projectConfigs ?? "",
   };
 
   settings.onChange((next: any, prev?: any) => {
     currentSettings = next;
-    // §32.3 (PLUG-360): Отслеживание критических настроек
+    // §32.3 (PLUG-360) + §41.9 п.8 (PLUG-533): Отслеживание критических настроек
     for (const key of CRITICAL_SETTINGS) {
       const prevVal =
         prev && prev[key] !== undefined
@@ -2109,13 +2565,15 @@ export async function createPlugin(
           : (lastKnownSettings[key] ?? (key === "workGraph" ? "off" : ""));
       const nextVal = next[key] ?? (key === "workGraph" ? "off" : "");
       if (String(prevVal ?? "") !== String(nextVal ?? "")) {
-        const source = checkAndConsumeMenuIntent(key);
-        const wasRevert = revertIntents.delete(key);
+        const source = checkAndConsumeMenuIntent(key, nextVal);
+        const wasRevert =
+          revertIntents.delete(key) ||
+          (isProjectConfigsSetting(key) && lastConsumedProjectConfigsRevert);
         const at = now();
         const reason = source === "menu" ? pendingSettingReasons.get(key) : undefined;
         pendingSettingReasons.delete(key);
         store.recordSettingChangeEvent(key, prevVal, nextVal, source, at, reason ? { reason } : undefined);
-        if (isKeepAliveSetting(key) || isWorkerPoolSetting(key)) {
+        if (isKeepAliveSetting(key) || isWorkerPoolSetting(key) || isProjectConfigsSetting(key)) {
           bumpSettingRevision(key);
         }
         if (source === "menu" && !wasRevert && isWorkerPoolSetting(key)) {
@@ -2135,7 +2593,43 @@ export async function createPlugin(
             workerPoolHealth.stopPolling();
           }
         }
-        if (source === "outside_menu") {
+        if (isProjectConfigsSetting(key)) {
+          const prevStr = String(prevVal ?? "");
+          const nextStr = String(nextVal ?? "");
+          const prevChecksHash = projectChecksHash(
+            validProjectChecksMap(parseProjectConfigsForRaw(prevStr)),
+          );
+          const nextParsed = parseProjectConfigsForRaw(nextStr);
+          const nextChecksHash = projectChecksHash(
+            validProjectChecksMap(nextParsed),
+          );
+          const checksHashChanged = prevChecksHash !== nextChecksHash;
+          const accepted = readAcceptedProjectChecks();
+          const untrusted = listUntrustedCheckProjects(nextParsed, accepted);
+          if (source === "outside_menu" || (!wasRevert && checksHashChanged)) {
+            void createCriticalSettingAlertCard(
+              key,
+              prevVal,
+              nextVal,
+              settingRevision(key),
+              { checksHash: nextChecksHash, untrustedProjects: untrusted },
+            );
+          } else if (wasRevert && untrusted.length > 0) {
+            // §41.9 п.8: after revert, untrusted projects still remain → one startup-style card.
+            const revertedRaw = buildRevertedChecksProjectConfigs(
+              nextStr,
+              untrusted,
+              accepted,
+            );
+            void createCriticalSettingAlertCard(
+              key,
+              revertedRaw,
+              nextVal,
+              settingRevision(key),
+              { checksHash: nextChecksHash, untrustedProjects: untrusted },
+            );
+          }
+        } else if (source === "outside_menu") {
           void createCriticalSettingAlertCard(key, prevVal, nextVal, settingRevision(key));
         }
       }
@@ -2148,6 +2642,7 @@ export async function createPlugin(
       cacheProfiles: next.cacheProfiles ?? "",
       workerPool: next.workerPool ?? "",
       allowRemoteWorkers: next.allowRemoteWorkers ?? "",
+      projectConfigs: next.projectConfigs ?? "",
     };
 
     // §32.5.6 п. 4: срок off не дольше 24 ч от записи.
@@ -2182,12 +2677,28 @@ export async function createPlugin(
         );
       }
     }
+    const freshBaseGlobal = parsePolicy(
+      currentSettings.policy ?? "",
+      undefined,
+      undefined,
+      t,
+    );
+    roleTextsLoad = parseRoleTextsNow(freshBaseGlobal.policy);
+    for (const e of roleTextsLoad.errors) {
+      bb.log.warn(`orchestrator roleTexts: ${e.path}: ${e.message}`);
+    }
+    helpersLoad = parseHelpersSettings(currentSettings.helpers ?? "", t);
+    for (const e of helpersLoad.errors) {
+      bb.log.warn(`orchestrator helpers: ${e.path}: ${e.message}`);
+    }
     cachedProjectConfigs = null;
     cachedProjectConfigsKey = "";
     presetCheckedProjectConfigs = null;
     presetCheckedProjectConfigsKey = "";
     runQueueWarnedInvalidProjects = new Set<string>();
     runQueueWarnedRevisionKey = "";
+    untrustedChecksLoggedKey = "";
+    untrustedChecksLoggedPids = new Set<string>();
     policyLoad = getParsedProjectConfigs().globalLoad;
     noteCoordinatorFailoverPolicy(
       store,
@@ -2216,14 +2727,6 @@ export async function createPlugin(
     for (const e of hooksLoad.errors) {
       bb.log.warn(`orchestrator eventHooks: ${e.path}: ${e.message}`);
     }
-    roleTextsLoad = parseRoleTextsNow();
-    for (const e of roleTextsLoad.errors) {
-      bb.log.warn(`orchestrator roleTexts: ${e.path}: ${e.message}`);
-    }
-    helpersLoad = parseHelpersSettings(currentSettings.helpers ?? "", t);
-    for (const e of helpersLoad.errors) {
-      bb.log.warn(`orchestrator helpers: ${e.path}: ${e.message}`);
-    }
     // §19.3: an unnameable defaultRole is a needs-configuration state —
     // no role is assigned while it stands.
     if (
@@ -2245,7 +2748,7 @@ export async function createPlugin(
   });
 
   const instructionsText = (projectId?: string | null) => {
-    const resolved = resolveProjectPolicyFromParsed(
+    const resolved = resolveTrustedProjectPolicy(
       getParsedProjectConfigs(),
       projectId,
     );
@@ -2336,7 +2839,7 @@ export async function createPlugin(
         instructionsText(context.project?.id),
         policyLoad.policy !== null && defaultRole() !== undefined,
         userPlugins(),
-        roleTextFor("orchestrator"),
+        roleTextFor("orchestrator", context.project?.id),
         skillSet(lang),
       );
     }
@@ -2523,13 +3026,6 @@ export async function createPlugin(
       list: (a) => bb.sdk.threads.events.list(a as never) as never,
     },
   };
-  let helpersLoad = parseHelpersSettings(
-    currentSettings.helpers ?? "",
-    t,
-  );
-  for (const e of helpersLoad.errors) {
-    bb.log.warn(`orchestrator helpers: ${e.path}: ${e.message}`);
-  }
   const helperDeps = {
     store,
     threads: helperThreads,
@@ -2538,7 +3034,8 @@ export async function createPlugin(
     loadPolicyForProject: (pid: string | null | undefined) =>
       loadPolicyForProject(pid, true),
     policyForProject: strictPolicyForProject,
-    helpers: (): HelpersSettings => helpersLoad.config,
+    helpers: (pid?: string | null): HelpersSettings =>
+      projectBehavior(pid).helpers,
     callerFacts: helperCallerFacts,
     // Zero-Leak §3.2 п.1 / Б4: the reused environment's host for the
     // host-bound live probe (`null` when it cannot be read → fail-closed).
@@ -2668,8 +3165,8 @@ export async function createPlugin(
         policyForProject: strictPolicyForProject,
         probes,
         primaryHostId,
-        gitInstructions: () =>
-          effectiveGitInstructions(currentSettings.gitInstructions, t),
+        gitInstructions: (pid?: string | null) =>
+          effectiveGitInstructions(projectBehavior(pid ?? taskPid).gitInstructions, t),
         cmd,
         localHostId,
         leaksSnapshot,
@@ -4200,8 +4697,8 @@ export async function createPlugin(
     cmd,
     localHostId,
     leaksSnapshot,
-    gitInstructions: () =>
-        effectiveGitInstructions(currentSettings.gitInstructions, t),
+    gitInstructions: (pid?: string | null) =>
+      effectiveGitInstructions(projectBehavior(pid).gitInstructions, t),
     policy: () => currentRoutePolicy().policy,
     loadPolicyForProject: (pid: string | null | undefined) =>
       loadPolicyForProject(pid, false),
@@ -4541,7 +5038,7 @@ export async function createPlugin(
   store.eventObserver = (kind, doc) =>
     shadowObserveStoreEvent(store, kind, doc, {
       getMode: getWorkGraphMode,
-      policy: () => policyLoad.policy,
+      policy: (pid) => policyForProject(pid),
       now,
     });
 
@@ -4655,7 +5152,7 @@ export async function createPlugin(
         branch: row?.result_branch ?? null,
         trackerRoute,
         trackerStatus,
-        approvalMode: getApprovalMode(),
+        approvalMode: getApprovalMode(projectId),
         policy: effPolicy,
         mode,
         now: now(),
@@ -4845,6 +5342,7 @@ export async function createPlugin(
       resolveProjectForRepo,
       t,
       approvalMode: getApprovalMode() ?? undefined,
+      approvalModeForProject: (pid) => getApprovalMode(pid),
       requestOwnerGateInteraction,
       log: bb.log,
       resolveTaskRepoContext: async (task) => {
@@ -5163,7 +5661,7 @@ export async function createPlugin(
       // `protectedBranches` setting, not the hardcoded default.
       protectedBranches:
         janitorConfig().config?.protectedBranches ?? undefined,
-      mergeAutofix: () => currentSettings.mergeAutofix === true,
+      mergeAutofix: (pid?: string | null) => projectBehavior(pid).mergeAutofix,
       // §14 `--mark-merged` (r34.1): the upstream seams.
       upstream: {
         projects: async () =>
@@ -5814,18 +6312,111 @@ export async function createPlugin(
           if (t?.projectId) pid = t.projectId;
         } catch {}
       }
+      const behavior = projectBehavior(pid);
       return {
-        mode: getApprovalMode(),
+        mode: behavior.approvalMode,
         workGraph: getWorkGraphMode(pid),
         projectId: pid ?? null,
+        source: behavior.approvalModeSource,
       };
     },
     async setProjectApprovalMode(input) {
-      recordMenuIntent("approvalMode");
-      const modeVal = input.mode ?? "";
-      await settings.experimental_set({ approvalMode: modeVal || null });
-      currentSettings.approvalMode = modeVal;
-      return { ok: true as const };
+      const pid =
+        typeof input.projectId === "string" && input.projectId.trim()
+          ? input.projectId.trim()
+          : null;
+      if (!pid) {
+        recordMenuIntent("approvalMode");
+        const modeVal = input.mode ?? "";
+        await settings.experimental_set({ approvalMode: modeVal || null });
+        currentSettings.approvalMode = modeVal;
+        return { ok: true as const };
+      }
+      return await enqueue(async () => {
+        const rawCurrent = currentSettings.projectConfigs ?? "";
+        const trimmed = rawCurrent.trim();
+        let dict: Record<string, unknown> = {};
+        if (trimmed) {
+          let parsedRaw: unknown;
+          try {
+            parsedRaw = JSON.parse(trimmed);
+          } catch (e) {
+            throw new OrchestratorError(
+              "project-policy-invalid",
+              `project-policy-invalid: projectConfigs: ${describeError(e)}`,
+              "run `bb orchestrator project-config reset --all` to clear broken JSON",
+            );
+          }
+          if (
+            typeof parsedRaw !== "object" ||
+            parsedRaw === null ||
+            Array.isArray(parsedRaw)
+          ) {
+            throw new OrchestratorError(
+              "project-policy-invalid",
+              "project-policy-invalid: projectConfigs: must be a JSON object",
+              "run `bb orchestrator project-config reset --all` to clear broken JSON",
+            );
+          }
+          dict = { ...(parsedRaw as Record<string, unknown>) };
+        }
+        const existingLayer = dict[pid];
+        if (
+          existingLayer !== undefined &&
+          (typeof existingLayer !== "object" ||
+            existingLayer === null ||
+            Array.isArray(existingLayer))
+        ) {
+          throw new OrchestratorError(
+            "project-policy-invalid",
+            `project-policy-invalid: projectConfigs.${pid}: must be an object`,
+            `bb orchestrator project-config validate --project ${pid}`,
+          );
+        }
+        if (input.mode === "auto" || input.mode === "manual") {
+          dict[pid] = {
+            ...((existingLayer as Record<string, unknown> | undefined) ?? {}),
+            approvalMode: input.mode,
+          };
+        } else if (existingLayer !== undefined) {
+          const nextLayer = { ...(existingLayer as Record<string, unknown>) };
+          delete nextLayer.approvalMode;
+          if (Object.keys(nextLayer).length === 0) {
+            delete dict[pid];
+          } else {
+            dict[pid] = nextLayer;
+          }
+        }
+        const nextText = Object.keys(dict).length
+          ? JSON.stringify(dict, null, 2)
+          : "";
+        const baseGlobal = parsePolicy(
+          currentSettings.policy ?? "",
+          undefined,
+          undefined,
+          t,
+        );
+        const validated = buildParsedProjectConfigs(baseGlobal, {
+          rawOverride: nextText,
+        });
+        const targetEntry = validated.projects.get(pid);
+        if (targetEntry && targetEntry.load.errors.length > 0) {
+          const first = targetEntry.load.errors[0]!;
+          throw new OrchestratorError(
+            "project-policy-invalid",
+            `project-policy-invalid: ${first.path}: ${first.message}`,
+            `bb orchestrator project-config validate --project ${pid}`,
+          );
+        }
+        // §41.9 п.7 шаг 4: пропуск записи и метки, если канонический JSON не изменился.
+        if (nextText === rawCurrent) {
+          return { ok: true as const };
+        }
+        recordMenuIntent("projectConfigs", 10_000, nextText);
+        await settings.experimental_set({ projectConfigs: nextText });
+        currentSettings.projectConfigs = nextText;
+        return { ok: true as const };
+      });
     },
     async setSettingIntent(input) {
       revertIntents.delete(input.setting);
@@ -7417,12 +8008,16 @@ export async function createPlugin(
                 : getParsedProjectConfigs();
 
             if (projectId) {
-              const effLoad = resolveProjectPolicyFromParsed(parsed, projectId);
+              const effLoad = resolveTrustedProjectPolicy(parsed, projectId);
               const entry = parsed.projects.get(projectId);
-              const inactiveFields = entry?.inactiveFields ?? [];
-              const inactiveFieldsNote = inactiveFields.length
-                ? "подключится в Волне 2"
-                : undefined;
+              const inactiveFields: string[] = [];
+              const acceptedChecks = readAcceptedProjectChecks();
+              const untrustedChecks = Boolean(
+                entry &&
+                  entry.load.policy &&
+                  acceptedChecks !== null &&
+                  isProjectChecksUntrusted(entry, acceptedChecks, projectId),
+              );
               const allWarnings = [
                 ...cliWarnings,
                 ...effLoad.warnings,
@@ -7446,7 +8041,7 @@ export async function createPlugin(
                   projectLimits: effLoad.projectLimits ?? null,
                   maxActiveTasks: effLoad.maxActiveTasks ?? null,
                   inactiveFields,
-                  ...(inactiveFieldsNote ? { inactiveFieldsNote } : {}),
+                  untrustedChecks,
                   errors: effLoad.errors,
                   warnings: allWarnings,
                 };
@@ -7459,8 +8054,8 @@ export async function createPlugin(
                 if (effLoad.maxActiveTasks !== undefined) {
                   out += `maxActiveTasks: ${effLoad.maxActiveTasks}\n`;
                 }
-                if (inactiveFields.length) {
-                  out += `inactiveFields (${inactiveFieldsNote}): ${inactiveFields.join(", ")}\n`;
+                if (untrustedChecks) {
+                  out += `untrustedChecks: true (policy.checks.commands awaiting owner confirmation)\n`;
                 }
                 for (const e of effLoad.errors) out += `error ${e.path}: ${e.message}\n`;
                 for (const w of allWarnings) out += `warning ${w.path}: ${w.message}\n`;
@@ -7515,7 +8110,6 @@ export async function createPlugin(
                     projectSource,
                     source: effLoad.source,
                     inactiveFields,
-                    ...(inactiveFieldsNote ? { inactiveFieldsNote } : {}),
                     warnings: allWarnings,
                     unavailableRoutes: effLoad.unavailableRoutes,
                   })
@@ -7530,12 +8124,22 @@ export async function createPlugin(
             }
 
             // No project resolved → show/validate ALL layers.
+            const acceptedChecksAll = readAcceptedProjectChecks();
+            const untrustedProjects =
+              acceptedChecksAll !== null
+                ? listUntrustedCheckProjects(parsed, acceptedChecksAll)
+                : [];
             const layersSummary = [...parsed.projects.entries()].map(
               ([pid, entry]) => ({
                 projectId: pid,
                 valid: entry.load.errors.length === 0 && entry.load.policy !== null,
                 firstError: entry.load.errors[0] ?? null,
-                inactiveFields: entry.inactiveFields,
+                inactiveFields: [] as string[],
+                untrustedChecks: Boolean(
+                  entry.load.policy &&
+                    acceptedChecksAll !== null &&
+                    isProjectChecksUntrusted(entry, acceptedChecksAll, pid),
+                ),
                 warningsCount: entry.load.warnings.length,
               }),
             );
@@ -7554,6 +8158,7 @@ export async function createPlugin(
                   valid: parsed.valid,
                   projectConfigs: parsed.rawDict,
                   layers: layersSummary,
+                  untrustedProjects,
                   errors: allErrors,
                   warnings: allWarnings,
                   raw: currentSettings.projectConfigs ?? "",
@@ -7565,6 +8170,9 @@ export async function createPlugin(
                   : "{}\n";
               for (const s of layersSummary) {
                 out += `${s.projectId}: ${s.valid ? "valid" : `invalid (${s.firstError?.path}: ${s.firstError?.message})`}\n`;
+              }
+              if (untrustedProjects.length) {
+                out += `untrustedProjects: ${untrustedProjects.join(", ")}\n`;
               }
               if (parsed.jsonError) {
                 out += `error ${parsed.jsonError.path}: ${parsed.jsonError.message}\n`;
@@ -8866,7 +9474,7 @@ export async function createPlugin(
           if (sub === "validate") policyLoad = parsed.globalLoad;
 
           const effLoad: ProjectPolicyLoad = projectId
-            ? resolveProjectPolicyFromParsed(parsed, projectId)
+            ? resolveTrustedProjectPolicy(parsed, projectId)
             : { ...parsed.globalLoad, projectId: null, source: "global" };
 
           const extraWarnings: PolicyIssue[] = [...cliWarnings];
@@ -9742,7 +10350,7 @@ abandoned: ${res.reported
               mergeBaseBranch: wtCtx.mergeBaseBranch,
               now,
               hasChecksCommands: hasChecks,
-              approvalMode: getApprovalMode(),
+              approvalMode: getApprovalMode(taskProjId),
               policy: policyForProject(taskProjId) ?? undefined,
               loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
               resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
@@ -10080,6 +10688,7 @@ abandoned: ${res.reported
             resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
             resolveProjectForRepo,
             approvalMode: getApprovalMode() ?? undefined,
+            approvalModeForProject: (pid) => getApprovalMode(pid),
             requestOwnerGateInteraction,
             log: bb.log,
             resolveTaskRepoContext: async (task) => {

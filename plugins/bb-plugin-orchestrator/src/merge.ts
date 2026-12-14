@@ -171,8 +171,8 @@ export interface MergeDeps {
    */
   isExecutorLevel?(level: string, projectId?: string | null): boolean;
   protectedBranches?: readonly string[];
-  /** §16.6 `mergeAutofix` setting — off by default (report only). */
-  mergeAutofix?: () => boolean;
+  /** §16.6 + §41.9 п.6: `mergeAutofix` setting (per-project with global fallback) — off by default (report only). */
+  mergeAutofix?: (projectId?: string | null) => boolean;
   /** §14 `--mark-merged` (r34.1): upstream-verification seams — bb
    * projects (for `projectRepoPath`), the host id, the release
    * config, and the settings-project resolver (defaults to the real
@@ -905,8 +905,8 @@ export async function runMerge(
       conflictFiles: conflictFiles ?? [],
     };
 
-    // §16.6: autofix needs the `mergeAutofix` setting AND no --no-autofix.
-    const autofix = (deps.mergeAutofix?.() ?? false) && !params.noAutofix;
+    // §16.6 + §41.9 п.6: autofix needs the effective `mergeAutofix` setting AND no --no-autofix.
+    const autofix = (deps.mergeAutofix?.(effectiveProjectId) ?? false) && !params.noAutofix;
     if (!autofix) {
       await notifyCoordinator(
         row,

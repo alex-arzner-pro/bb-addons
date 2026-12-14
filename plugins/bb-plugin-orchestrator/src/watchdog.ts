@@ -548,17 +548,15 @@ export interface WatchdogDeps {
    * the contract fixation on an approved spec review. Absent → no fixation
    * (the gate creates the contract lazily, §31.9 п. 7). */
   cmd?: CmdRunner;
-  /** §32.5.7 (PLUG-447): the global `approvalMode` setting, read lazily —
-   * `manual` (effective) forbids the fixation (§31.9 п. 5). */
-  approvalMode?(): "auto" | "manual" | null;
+  /** §32.5.7 + §41.9 п.2: effective `approvalMode` setting (per-project with global fallback). */
+  approvalMode?(projectId?: string | null): "auto" | "manual" | null;
   /** §31.9 п. 2 (PLUG-447): the current policy (`specBeforeCode`), read
    * lazily from the live `policyLoad`; absent → `loadPolicy()`. */
   policy?(): Policy | null;
   project?: any;
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
-  /** §18.6: the handoff path for the §16.5 compaction reminder —
-   * read lazily so a settings change applies without a reload. */
-  handoffPath?(): string;
+  /** §18.6 + §41.9 п.4: handoff path (per-project with global fallback). */
+  handoffPath?(projectId?: string | null): string;
   /** §5.6 п. 1.1 (PLUG-453): optional path to SQLite tasks database. */
   tasksDbPath?: string;
   /** §5.6 п. 1.1 (PLUG-453): bb.server.experimental_dataDir if available. */
@@ -5173,7 +5171,7 @@ ${specNextStep}` : ""),
       .filter((row) => row.status === "auditing" || row.status === "publishing");
     const keys = [...new Set([...delegations, ...releases].map((row) => row.task_key))].slice(0, 10);
     const dataDir = deps.experimentalDataDir || process.env.BB_DATA_DIR;
-    const template = deps.handoffPath?.() ?? DEFAULT_HANDOFF_PATH;
+    const template = deps.handoffPath?.(state.projectId) ?? DEFAULT_HANDOFF_PATH;
     const path = dataDir ? template.replaceAll("$BB_THREAD_STORAGE",
       () => join(dataDir, "thread-storage", id)) : "";
     return t("wd.coordFailoverInstructions", {
@@ -7473,6 +7471,10 @@ ${specNextStep}` : ""),
       const parts = Object.entries(counts)
         .map(([st, n]) => `${st}: ${n}`)
         .join(", ");
+      const coordProjectId =
+        store.listActive().find((r) => r.coordinator_thread_id === coordId)?.project_id ??
+        coord.projectId ??
+        null;
       try {
         await deps.threads.send({
           threadId: coordId,
@@ -7483,7 +7485,7 @@ ${specNextStep}` : ""),
               text:
                 t("wd.compactReminder", {
                   parts: parts || t("wd.none"),
-                  handoff: deps.handoffPath?.() ?? DEFAULT_HANDOFF_PATH,
+                  handoff: deps.handoffPath?.(coordProjectId) ?? DEFAULT_HANDOFF_PATH,
                 }),
               mentions: [],
             },

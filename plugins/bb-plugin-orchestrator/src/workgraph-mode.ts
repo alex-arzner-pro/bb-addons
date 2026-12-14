@@ -149,6 +149,21 @@ export function rewriteWorkGraphProjects(
   return { value: JSON.stringify(out), capped, removed };
 }
 
+/**
+ * §41.9 п.1 (PLUG-533): merges permanent layer modes (`projectConfigs[*].workGraph`)
+ * with active (unexpired) overrides (`workGraphProjects`).
+ * Priority: active `workGraphProjects[id]` > `projectConfigs[id].workGraph` > global.
+ */
+export function effectiveWorkGraphProjectsMap(
+  layerModes?: Record<string, WorkGraphMode> | null,
+  overrides?: Record<string, WorkGraphMode> | null,
+): Record<string, WorkGraphMode> {
+  return {
+    ...(layerModes ?? {}),
+    ...(overrides ?? {}),
+  };
+}
+
 /** §32.2 (PLUG-361): Resolves effective workGraph mode: project override if valid, else global mode (defaulting to 'off'). */
 export function resolveWorkGraphMode(
   projectId?: string | null,

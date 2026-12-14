@@ -5044,6 +5044,10 @@ export interface RunQueueDeps {
     delegationProjectId?: string | null,
   ) => Promise<ResolvedProject | null> | ResolvedProject | null;
   approvalMode?: "auto" | "manual" | null;
+  /** §41.9 п.2: per-project approvalMode resolver; absent → `deps.approvalMode`. */
+  approvalModeForProject?: (
+    projectId: string | null | undefined,
+  ) => "auto" | "manual" | null;
   getThread?: (threadId: string) => Promise<{ status?: string } | null>;
   stopThread?: (threadId: string) => Promise<void>;
   dispatchNode?: (
@@ -5643,13 +5647,22 @@ export async function runRunQueue(
   const transitions: TaskTransitionRow[] = [];
   let advancedCount = 0;
 
-  // §41.4 п.3 + §41.7: per-project effective policy cache for this pass.
+  // §41.4 п.3 + §41.7 + §41.9 п.2: per-project effective policy & approvalMode cache for this pass.
   const projectPolicyLoads = new Map<string, ProjectPolicyLoad>();
   const warnedInvalidProjects = deps.warnedInvalidProjects ?? new Set<string>();
+  const applyProjectApprovalMode = (
+    base: RunQueueDeps,
+    pid: string | null | undefined,
+  ): RunQueueDeps =>
+    base.approvalModeForProject
+      ? { ...base, approvalMode: base.approvalModeForProject(pid) }
+      : base;
   const resolveTaskPolicyDeps = async (
     projectId: string | null | undefined,
   ): Promise<{ deps: RunQueueDeps; load?: ProjectPolicyLoad } | null> => {
-    if (!deps.loadPolicyForProject) return { deps };
+    if (!deps.loadPolicyForProject) {
+      return { deps: applyProjectApprovalMode(deps, projectId) };
+    }
     const key = projectId?.trim() ?? "";
     let load = projectPolicyLoads.get(key);
     if (!load) {
@@ -5670,15 +5683,18 @@ export async function runRunQueue(
         }
         return null;
       }
-      return { load, deps };
+      return { load, deps: applyProjectApprovalMode(deps, projectId) };
     }
     return {
       load,
-      deps: {
-        ...deps,
-        policy: load.policy,
-        routePolicy: () => load!,
-      },
+      deps: applyProjectApprovalMode(
+        {
+          ...deps,
+          policy: load.policy,
+          routePolicy: () => load!,
+        },
+        projectId,
+      ),
     };
   };
 
