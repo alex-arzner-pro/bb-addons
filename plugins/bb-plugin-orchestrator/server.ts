@@ -1624,8 +1624,9 @@ export async function createPlugin(
     pendingRole: (projectId) => store.pendingRole(projectId),
     activeDelegationByTaskKey: (taskKey) =>
       store.activeByTaskKey(taskKey),
-    // §16.7: level→role map + "invalid policy → root chat gets no role".
-    policy: () => policyLoad.policy,
+    // §16.7, §41.7: level→role map (project effective policy with global fallback) +
+    // "invalid policy → root chat gets no role".
+    policy: (projectId?: string | null) => policyForProject(projectId),
     // §17.1 r26 (PLUG-211 Б2): plugins continuing a human chat.
     userThreadPlugins: () => userPlugins(),
     // §19.3-19.5 (r33): configured default, helper titles, the foreign

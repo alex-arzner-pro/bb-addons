@@ -450,14 +450,18 @@ export interface RoleDecisionProbes {
   helperByThreadId?(threadId: string): unknown;
   threadFacts?(threadId: string): { projectId: string | null; parentThreadId?: string | null } | undefined;
   pendingRole(projectId: string): string | undefined;
-  activeDelegationByTaskKey(taskKey: string): { level: string } | undefined;
+  activeDelegationByTaskKey(
+    taskKey: string,
+  ): { level: string; project_id?: string | null } | undefined;
   /**
    * The live parsed policy (in-memory, sync — the hook may not call out).
    * Drives the §2.3 level→role map; `null` while the policy is invalid
    * (§16.7: a root chat then gets no role — only the setup skill).
+   * Accepts an optional `projectId` (§41.7) so project-layer level roles
+   * resolve against that project's effective policy.
    * Absent probe = behave as before (valid, name-based role mapping).
    */
-  policy?(): Policy | null;
+  policy?(projectId?: string | null): Policy | null;
   /**
    * §17.1 r26 (PLUG-211 Б2): plugin ids whose threads continue a human
    * chat (session handoff, chat compaction into a new thread) — their
@@ -477,6 +481,7 @@ export interface RoleDecisionProbes {
   helperById?(id: number): {
     status: string;
     level?: string | null;
+    project_id?: string | null;
   } | undefined;
   /** §19.5: manual children of role threads pass only for the operator
    * allowlist of `originPluginId`s (the `allowForeignChildren`
@@ -568,17 +573,24 @@ export function decideRole(
     if (helperId !== null) {
       const helper = probes.helperById?.(helperId);
       if (helper) {
-        // §21.2: a helper on a researcher-role level is a researcher —
+        // §21.2, §41.7: a helper on a researcher-role level is a researcher —
         // internet research without project tools.
-        return levelRole(probes.policy?.(), helper.level ?? "") ===
-          "researcher"
+        return levelRole(
+          probes.policy?.(helper.project_id ?? facts.projectId),
+          helper.level ?? "",
+        ) === "researcher"
           ? "researcher"
           : "helper";
       }
     }
     const key = taskKeyFromTitle(facts.title);
     const row = key ? probes.activeDelegationByTaskKey(key) : undefined;
-    if (row) return roleForLevel(row.level, probes.policy?.());
+    if (row) {
+      return roleForLevel(
+        row.level,
+        probes.policy?.(row.project_id ?? facts.projectId),
+      );
+    }
     // §39.2 Trap A (PLUG-510): lazy auto-spawned root coordinator has
     // originPluginId === "orchestrator" during its first message.dispatch hook.
     if (

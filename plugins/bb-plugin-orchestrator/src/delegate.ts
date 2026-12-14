@@ -4182,7 +4182,10 @@ export async function finishDispatchSteps(
   // may already have guessed from the title alone; a corrected role
   // applies from the next session build. Display metadata mirrors it
   // (§13.2 п.4) — `thread_roles` stays the source of truth.
-  const role = opts.role ?? roleForLevel(row.level, deps.policy?.());
+  const rowPolicy =
+    deps.policyForProject?.(delegationEffectiveProjectId(store, row)) ??
+    deps.policy?.();
+  const role = opts.role ?? roleForLevel(row.level, rowPolicy);
   try {
     store.setThreadRole(threadId, role, "delegate");
   } catch (e) {
@@ -4400,11 +4403,14 @@ export async function retrySetupSteps(
       errors.push({ step: "bypass-mode", message: msg });
     }
   }
+  const rowPolicy =
+    deps.policyForProject?.(delegationEffectiveProjectId(store, row)) ??
+    deps.policy?.();
   if (recorded.has("thread-role")) {
     await attempt("thread-role", async () => {
       store.setThreadRole(
         threadId,
-        roleForLevel(row.level, deps.policy?.()),
+        roleForLevel(row.level, rowPolicy),
         "delegate",
       );
     });
@@ -4413,7 +4419,7 @@ export async function retrySetupSteps(
     await attempt("role-metadata", () =>
       deps.threads.updatePluginMetadata!({
         threadId,
-        set: { role: roleForLevel(row.level, deps.policy?.()) },
+        set: { role: roleForLevel(row.level, rowPolicy) },
       }),
     );
   }

@@ -17,7 +17,14 @@ import {
 import { createPlugin } from "../server.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { createCmd, type CmdRunner } from "../src/cmd.js";
-import { runDelegate, type DelegateDeps, type DelegateThreads } from "../src/delegate.js";
+import {
+  finishDispatchSteps,
+  retrySetupSteps,
+  runDelegate,
+  type DelegateDeps,
+  type DelegateThreads,
+  type DispatchStepsDeps,
+} from "../src/delegate.js";
 import {
   createHelperWatchdog,
   runHelper,
@@ -45,6 +52,7 @@ import {
   settingsProjectId,
   type ReleaseDeps,
 } from "../src/release.js";
+import { decideRole } from "../src/roles.js";
 import {
   isSpecBeforeCodeEnforced,
   verifyReleaseDocumentsGate,
@@ -1862,7 +1870,7 @@ test("PLUG-532 (P6) coordinatorWatchdog anyEnabled: early return when false with
   assert.equal(store.metaGet("coordinator_watchdog_installed_at"), String(T0 + 180_000));
 });
 
-test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, assertGraphAllowsDirectAction, and watchdog specReviewNextStep", async () => {
+test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, literal spec in assertGraphAllowsDirectAction, and watchdog specReviewNextStep", async () => {
   const globalRaw = JSON.stringify({
     ...BASE_POLICY_OBJ,
     maxReviewRounds: 5,
@@ -1889,7 +1897,9 @@ test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, asse
   const policyFor = (pid?: string | null) =>
     resolveProjectPolicyFromParsed(parsed, pid).policy ?? parsed.globalLoad.policy;
 
-  // 1. assertGraphAllowsDirectAction recognizes project-layer role:"spec" level for proj_alpha only
+  // 1. assertGraphAllowsDirectAction keeps the literal `level === "spec"` recovery
+  //    exception (§32.1 п.1 / §31.9 п.5 / §41.10): literal `"spec"` passes, custom
+  //    `"spec-alpha"` stays blocked in strict mode.
   const gateStore = makeStore();
   gateStore.insertTask(
     {
@@ -1918,9 +1928,18 @@ test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, asse
   );
   await assertGraphAllowsDirectAction(gateStore, "SPEC-A", "strict", {
     command: "delegate",
-    level: "spec-alpha",
+    level: "spec",
     policyForProject: policyFor,
   });
+  await assert.rejects(
+    () =>
+      assertGraphAllowsDirectAction(gateStore, "SPEC-A", "strict", {
+        command: "delegate",
+        level: "spec-alpha",
+        policyForProject: policyFor,
+      }),
+    (e: any) => e.code === "graph-managed",
+  );
 
   gateStore.insertTask(
     {
@@ -2386,4 +2405,450 @@ test("PLUG-532 (P6) delegate & helperWatchdog avoid repeated loadPolicyForProjec
     2,
     "new settings revision must emit warning again",
   );
+});
+
+test("PLUG-532 (P6) project-layer level roles in decideRole/hook, finishDispatchSteps/retrySetupSteps, and watchdog isAuditorDelegationRow", async () => {
+  const projectConfigsRaw = JSON.stringify({
+    proj_alpha: {
+      policy: {
+        levels: {
+          "audit-alpha": {
+            role: "auditor",
+            description: "Alpha auditor",
+            chain: ["review"],
+            autoFallback: true,
+          },
+          "research-alpha": {
+            role: "researcher",
+            description: "Alpha researcher",
+            chain: ["simple"],
+            autoFallback: true,
+          },
+        },
+      },
+    },
+  });
+  const parsed = parseProjectConfigs(projectConfigsRaw, BASE_GLOBAL_LOAD, {
+    globalRawText: BASE_POLICY_TEXT,
+    t: T,
+  });
+  const policyFor = (pid?: string | null) =>
+    resolveProjectPolicyFromParsed(parsed, pid).policy ?? parsed.globalLoad.policy;
+
+  // 1. decideRole: delegation on project-layer auditor level & helper on project-layer researcher level
+  const baseFacts = {
+    status: "pending",
+    originPluginId: "orchestrator",
+    sourceThreadId: null,
+    parentThreadId: "thr_example1",
+    attempt: "start-turn",
+    origin: null,
+  };
+  assert.equal(
+    decideRole(
+      {
+        ...baseFacts,
+        threadId: "thr_aud_a",
+        title: "AUD-1 · alpha audit",
+        projectId: "proj_alpha",
+      },
+      {
+        threadRole: () => undefined,
+        pendingRole: () => undefined,
+        activeDelegationByTaskKey: (k) =>
+          k === "AUD-1" ? { level: "audit-alpha", project_id: "proj_alpha" } : undefined,
+        policy: policyFor,
+      },
+    ),
+    "auditor",
+    "decideRole must resolve project-layer auditor level from row.project_id",
+  );
+  assert.equal(
+    decideRole(
+      {
+        ...baseFacts,
+        threadId: "thr_aud_b",
+        title: "AUD-2 · beta fallback",
+        projectId: "proj_beta",
+      },
+      {
+        threadRole: () => undefined,
+        pendingRole: () => undefined,
+        activeDelegationByTaskKey: (k) =>
+          k === "AUD-2" ? { level: "audit-alpha", project_id: "proj_beta" } : undefined,
+        policy: policyFor,
+      },
+    ),
+    "executor",
+    "proj_beta does not define audit-alpha as auditor",
+  );
+  assert.equal(
+    decideRole(
+      {
+        ...baseFacts,
+        threadId: "thr_hlp_a",
+        title: "helper#7 · alpha research",
+        projectId: "proj_alpha",
+      },
+      {
+        threadRole: () => undefined,
+        pendingRole: () => undefined,
+        activeDelegationByTaskKey: () => undefined,
+        helperById: (id) =>
+          id === 7
+            ? { status: "running", level: "research-alpha", project_id: "proj_alpha" }
+            : undefined,
+        policy: policyFor,
+      },
+    ),
+    "researcher",
+    "decideRole must resolve project-layer researcher level from helper.project_id",
+  );
+  assert.equal(
+    decideRole(
+      {
+        ...baseFacts,
+        threadId: "thr_hlp_b",
+        title: "helper#8 · beta helper",
+        projectId: "proj_beta",
+      },
+      {
+        threadRole: () => undefined,
+        pendingRole: () => undefined,
+        activeDelegationByTaskKey: () => undefined,
+        helperById: (id) =>
+          id === 8
+            ? { status: "running", level: "research-alpha", project_id: "proj_beta" }
+            : undefined,
+        policy: policyFor,
+      },
+    ),
+    "helper",
+    "proj_beta does not define research-alpha as researcher",
+  );
+
+  // 2. Live plugin host `message.dispatch` hook (`server.ts` roleProbes.policy)
+  const dir = makeTempDir("orch-role-hook-");
+  const { cli: hostCli } = makePresetBbCli();
+  const host = createFakePluginHost({
+    dataDir: dir,
+    settings: {
+      policy: BASE_POLICY_TEXT,
+      projectConfigs: projectConfigsRaw,
+    },
+  });
+  await createPlugin(host.bb, { bbCli: hostCli, now: () => T0 });
+  const hostStore = new DelegationStore(host.bb.storage.database());
+  hostStore.insert({
+    taskKey: "HOOK-1",
+    projectId: "proj_alpha",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  const helperRow = hostStore.insertHelperChecked(
+    {
+      callerThreadId: "thr_example1",
+      coordinatorThreadId: "thr_example1",
+      projectId: "proj_alpha",
+      preset: "simple",
+      route: "simple",
+      level: "research-alpha",
+      title: "alpha research",
+    },
+    { perCaller: 5 },
+  );
+  const hook = host.harness.registrations.hooks["message.dispatch"];
+  assert.ok(hook, "message.dispatch hook must be registered");
+  await hook({
+    attempt: "start-turn",
+    origin: null,
+    project: { id: "proj_alpha" },
+    thread: {
+      id: "thr_hook_aud",
+      status: "pending",
+      originPluginId: "orchestrator",
+      title: "HOOK-1 · audit",
+      titleFallback: null,
+      sourceThreadId: null,
+      parentThreadId: "thr_example1",
+      createdAt: T0,
+      visibility: "hidden",
+    },
+    input: null,
+  } as never);
+  assert.equal(hostStore.threadRole("thr_hook_aud")?.role, "auditor");
+
+  await hook({
+    attempt: "start-turn",
+    origin: null,
+    project: { id: "proj_alpha" },
+    thread: {
+      id: "thr_hook_hlp",
+      status: "pending",
+      originPluginId: "orchestrator",
+      title: `helper#${helperRow.id} · research`,
+      titleFallback: null,
+      sourceThreadId: null,
+      parentThreadId: "thr_example1",
+      createdAt: T0,
+      visibility: "hidden",
+    },
+    input: null,
+  } as never);
+  assert.equal(hostStore.threadRole("thr_hook_hlp")?.role, "researcher");
+
+  // 3. finishDispatchSteps & retrySetupSteps resolve role from project policy
+  const stepStore = makeStore();
+  const metadataWrites: Array<{ threadId: string; role: unknown }> = [];
+  const stepBbCli: BbCli = {
+    async run(args) {
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+        return { exitCode: 0, stdout: JSON.stringify({ preset: { permissionMode: "ask" } }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  const stepDeps: DispatchStepsDeps = {
+    store: stepStore,
+    bbCli: stepBbCli,
+    primaryHostId: async () => "host_local",
+    policy: () => BASE_GLOBAL_LOAD.policy,
+    policyForProject: (pid) => resolveProjectPolicyFromParsed(parsed, pid).policy,
+    t: T,
+    threads: {
+      spawn: async () => ({ id: "thr_unused" }),
+      get: async ({ threadId }) => ({
+        id: threadId,
+        parentThreadId: "thr_example1",
+        parentNotifications: "on",
+      }),
+      update: async () => undefined,
+      stop: async () => undefined,
+      list: async () => [],
+      updatePluginMetadata: async ({ threadId, set }) => {
+        metadataWrites.push({ threadId, role: set?.role });
+      },
+    },
+  };
+
+  const alphaFinRow = stepStore.insert({
+    taskKey: "FIN-A",
+    projectId: "proj_alpha",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  stepStore.setThreadInfo(alphaFinRow.id, "thr_fin_a");
+  const betaFinRow = stepStore.insert({
+    taskKey: "FIN-B",
+    projectId: "proj_beta",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  stepStore.setThreadInfo(betaFinRow.id, "thr_fin_b");
+
+  await finishDispatchSteps(stepStore.get(alphaFinRow.id)!, stepDeps);
+  await finishDispatchSteps(stepStore.get(betaFinRow.id)!, stepDeps);
+  assert.equal(stepStore.threadRole("thr_fin_a")?.role, "auditor");
+  assert.equal(stepStore.threadRole("thr_fin_b")?.role, "executor");
+  assert.deepEqual(metadataWrites, [
+    { threadId: "thr_fin_a", role: "auditor" },
+    { threadId: "thr_fin_b", role: "executor" },
+  ]);
+
+  // retrySetupSteps recovers both `thread-role` and `role-metadata` using project policy
+  metadataWrites.length = 0;
+  const alphaRetryRow = stepStore.insert({
+    taskKey: "RET-A",
+    projectId: "proj_alpha",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  stepStore.setThreadInfo(alphaRetryRow.id, "thr_ret_a");
+  stepStore.setStatusIf(alphaRetryRow.id, "dispatching", "running");
+  stepStore.addSetupError(alphaRetryRow.id, "thread-role", "transient");
+  stepStore.addSetupError(alphaRetryRow.id, "role-metadata", "transient");
+
+  const betaRetryRow = stepStore.insert({
+    taskKey: "RET-B",
+    projectId: "proj_beta",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  stepStore.setThreadInfo(betaRetryRow.id, "thr_ret_b");
+  stepStore.setStatusIf(betaRetryRow.id, "dispatching", "running");
+  stepStore.addSetupError(betaRetryRow.id, "thread-role", "transient");
+  stepStore.addSetupError(betaRetryRow.id, "role-metadata", "transient");
+
+  await retrySetupSteps(stepStore.get(alphaRetryRow.id)!, stepDeps);
+  await retrySetupSteps(stepStore.get(betaRetryRow.id)!, stepDeps);
+  assert.equal(stepStore.threadRole("thr_ret_a")?.role, "auditor");
+  assert.equal(stepStore.threadRole("thr_ret_b")?.role, "executor");
+  assert.deepEqual(metadataWrites, [
+    { threadId: "thr_ret_a", role: "auditor" },
+    { threadId: "thr_ret_b", role: "executor" },
+  ]);
+
+  // 4. Watchdog isAuditorDelegationRow: skips remote checkpoints for proj_alpha's audit-alpha
+  //    both synchronously (startRemoteCheckpoints via policyForProject) and on reconcile
+  //    (via currentPolicy / loadPolicyForProject) even when thread_roles has no row yet.
+  const wdStore = makeStore();
+  const baseSha = "a".repeat(40);
+  const wdAlphaRow = wdStore.insert({
+    taskKey: "WDA-1",
+    projectId: "proj_alpha",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  wdStore.setThreadInfo(wdAlphaRow.id, "thr_wda_1");
+  wdStore.setStatusIf(wdAlphaRow.id, "dispatching", "running");
+  wdStore.allocateRemoteEpoch({
+    taskKey: "WDA-1",
+    delegationId: wdAlphaRow.id,
+    hostId: "host_remote",
+    nodeId: "node_remote",
+    baseSha,
+    now: T0,
+  });
+
+  const wdBetaRow = wdStore.insert({
+    taskKey: "WDB-1",
+    projectId: "proj_beta",
+    coordinatorThreadId: "thr_example1",
+    level: "audit-alpha",
+    route: "review",
+    preset: "review",
+    provider: "claude-code",
+    round: 1,
+  });
+  wdStore.setThreadInfo(wdBetaRow.id, "thr_wdb_1");
+  wdStore.setStatusIf(wdBetaRow.id, "dispatching", "running");
+  wdStore.allocateRemoteEpoch({
+    taskKey: "WDB-1",
+    delegationId: wdBetaRow.id,
+    hostId: "host_remote",
+    nodeId: "node_remote",
+    baseSha,
+    now: T0,
+  });
+
+  const fakePool = {
+    getHostClient: () => ({
+      renewLease: async () => ({ ok: true, alivePids: [1] }),
+    }),
+    getNodeByHostId: () => undefined,
+    onNodeBootChanged: () => () => undefined,
+    releaseDelegateSlot: () => undefined,
+    getMonotonicNowMs: () => T0,
+  } as any;
+  const wdThreads = {
+    get: async ({ threadId }: { threadId: string }) => ({ id: threadId, status: "active" }),
+    events: { list: async () => [] },
+    queuedMessages: { list: async () => [], delete: async () => ({}) },
+    send: async () => undefined,
+    stop: async () => undefined,
+    update: async () => undefined,
+    output: async () => ({ output: "" }),
+    list: async () => [],
+  };
+
+  // 4a. Synchronous startRemoteCheckpoints uses policyForProject
+  const wdSync = createWatchdog({
+    store: wdStore,
+    bbCli: stepBbCli,
+    threads: wdThreads,
+    enqueue: (fn) => fn(),
+    loadPolicy: async () => parsed.globalLoad,
+    policy: () => parsed.globalLoad.policy,
+    policyForProject: policyFor,
+    dispatch: async () => {
+      throw new Error("unused");
+    },
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    workerPoolHealth: fakePool,
+    resolveRepoRoot: async () => "/tmp/repo-unused",
+    remoteCheckpointIntervalMs: 60_000,
+    now: () => T0,
+    t: T,
+  });
+  try {
+    wdSync.startRemoteCheckpoints(wdStore.get(wdAlphaRow.id)!);
+    wdSync.startRemoteCheckpoints(wdStore.get(wdBetaRow.id)!);
+    assert.equal(
+      wdSync.hasRemoteCheckpointLoop(wdAlphaRow.id),
+      false,
+      "proj_alpha audit-alpha is an auditor and must not start remote checkpoints",
+    );
+    assert.equal(
+      wdSync.hasRemoteCheckpointLoop(wdBetaRow.id),
+      true,
+      "proj_beta audit-alpha is not an auditor and starts remote checkpoints",
+    );
+  } finally {
+    await wdSync.stopAllRemoteCheckpoints();
+    await wdSync.stopAllRemoteLeases();
+  }
+
+  // 4b. reconcile() resolves per-project policy via currentPolicy(delegationEffectiveProjectId)
+  //     even when only async loadPolicyForProject is provided.
+  const wdAsync = createWatchdog({
+    store: wdStore,
+    bbCli: stepBbCli,
+    threads: wdThreads,
+    enqueue: (fn) => fn(),
+    loadPolicy: async () => parsed.globalLoad,
+    loadPolicyForProject: async (pid) => resolveProjectPolicyFromParsed(parsed, pid),
+    dispatch: async () => {
+      throw new Error("unused");
+    },
+    finalize: async () => ({ status: "running", setupErrors: [] }),
+    retrySetup: async () => [],
+    workerPoolHealth: fakePool,
+    resolveRepoRoot: async () => "/tmp/repo-unused",
+    remoteCheckpointIntervalMs: 60_000,
+    remoteLeaseIntervalMs: 60_000,
+    now: () => T0,
+    t: T,
+  });
+  try {
+    const rec = await wdAsync.reconcile();
+    assert.deepEqual(rec.errors, [], "reconcile should complete without errors");
+    assert.equal(
+      wdAsync.hasRemoteCheckpointLoop(wdAlphaRow.id),
+      false,
+      "reconcile must treat proj_alpha audit-alpha as auditor via loadPolicyForProject",
+    );
+    assert.equal(
+      wdAsync.hasRemoteCheckpointLoop(wdBetaRow.id),
+      true,
+      "reconcile must start remote checkpoints for proj_beta non-auditor row",
+    );
+  } finally {
+    await wdAsync.stopAllRemoteCheckpoints();
+    await wdAsync.stopAllRemoteLeases();
+  }
 });

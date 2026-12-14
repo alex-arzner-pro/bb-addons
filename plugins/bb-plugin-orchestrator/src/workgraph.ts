@@ -82,7 +82,6 @@ import {
 import {
   getNodeTimeoutSeconds,
   getNodeMaxRetries,
-  isSpecLevel,
   pickVerifiedRoute,
   resolveMaxReviewRounds,
   type PolicyLoad,
@@ -627,12 +626,9 @@ export async function assertGraphAllowsDirectAction(
     // Прямой delegate <KEY> --level spec в strict разрешён исключительно при одновременном выполнении условий:
     // task.node === 'spec', task.status === 'running' и нет активного делегирования (!store.hasActiveDelegation(key)).
     const command = action?.command ?? "delegate";
-    const effectivePolicy = action?.policyForProject
-      ? action.policyForProject(projectId)
-      : action?.policy;
     if (
       command === "delegate" &&
-      isSpecLevel(effectivePolicy, action?.level) &&
+      action?.level === "spec" &&
       task.node === "spec" &&
       task.status === "running" &&
       !store.hasActiveDelegation(key)

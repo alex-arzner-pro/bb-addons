@@ -2235,9 +2235,17 @@ export function createWatchdog(deps: WatchdogDeps) {
   const isRemoteDelegationRow = (row: DelegationRow): boolean =>
     row.remote_host_id != null || row.remote_epoch != null;
 
-  const isAuditorDelegationRow = (row: DelegationRow): boolean => {
+  const isAuditorDelegationRow = (
+    row: DelegationRow,
+    resolvedPolicy?: Policy | null,
+  ): boolean => {
     if (row.level === "review" || row.level === RELEASE_AUDIT_LEVEL) return true;
-    const pol = deps.policy?.() ?? null;
+    const pid = rowEffectiveProjectId(row);
+    const pol =
+      resolvedPolicy ??
+      (pid && deps.policyForProject ? deps.policyForProject(pid) : null) ??
+      deps.policy?.() ??
+      null;
     if (pol && levelRole(pol, row.level) === "auditor") return true;
     const role = row.thread_id ? store.threadRole(row.thread_id)?.role : null;
     return role === "auditor" || role === "release-auditor";
@@ -2713,14 +2721,17 @@ export function createWatchdog(deps: WatchdogDeps) {
     return rev.exitCode === 0 && SHA40_RE.test(sha) ? sha : null;
   };
 
-  const startRemoteCheckpoints = (row: DelegationRow): void => {
+  const startRemoteCheckpoints = (
+    row: DelegationRow,
+    resolvedPolicy?: Policy | null,
+  ): void => {
     // §6.2 п.1 & spec_review note 3: checkpoint loop runs ONLY for active non-auditor remote delegations.
     if (
       row.status !== "running" ||
       !row.remote_host_id ||
       !row.remote_epoch ||
       !row.remote_base_sha ||
-      isAuditorDelegationRow(row)
+      isAuditorDelegationRow(row, resolvedPolicy)
     ) {
       return;
     }
@@ -6910,8 +6921,9 @@ ${specNextStep}` : ""),
             deps.enqueue(() => completeQuarantineAndProceed(row.id, readyReason)),
         });
       }
-      if (!isAuditorDelegationRow(row)) {
-        startRemoteCheckpoints(row);
+      const rowPolicy = await currentPolicy(rowEffectiveProjectId(row));
+      if (!isAuditorDelegationRow(row, rowPolicy)) {
+        startRemoteCheckpoints(row, rowPolicy);
       }
     }
     if (!row.thread_id) {
@@ -7180,8 +7192,9 @@ ${specNextStep}` : ""),
             deps.enqueue(() => completeQuarantineAndProceed(row.id, readyReason)),
         });
       }
-      if (!isAuditorDelegationRow(row)) {
-        startRemoteCheckpoints(row);
+      const rowPolicy = await currentPolicy(rowEffectiveProjectId(row));
+      if (!isAuditorDelegationRow(row, rowPolicy)) {
+        startRemoteCheckpoints(row, rowPolicy);
       }
     }
     const thread = await getThread(row.thread_id);
