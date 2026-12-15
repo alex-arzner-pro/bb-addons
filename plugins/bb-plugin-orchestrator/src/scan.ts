@@ -37,6 +37,7 @@ import {
   hits,
   hostRe,
   isAllowed,
+  isBuiltinUserdiffDriver,
   isGitTextBlob,
   isGitattributesPath,
   isSyntheticSecret,
@@ -51,6 +52,7 @@ import {
   scanGitConfigEnvPairs,
   secretValues,
   unsafeGitattributes,
+  userdiffDriverConfigRegex,
   type AddedLine,
   type CoreFinding,
   type PatchParseResult,
@@ -58,6 +60,7 @@ import {
 } from "../hooks/leak-scan.js";
 
 export {
+  BUILTIN_USERDIFF_DRIVERS,
   SCAN_DIFF_FLAGS,
   SCAN_GIT_CONFIG,
   SCAN_LOG_FLAGS,
@@ -65,6 +68,7 @@ export {
   hasBbIds,
   hasRealDocsThreadId,
   isAllowed,
+  isBuiltinUserdiffDriver,
   isGitTextBlob,
   isGitattributesPath,
   maskSecrets,
@@ -74,6 +78,7 @@ export {
   scanGitConfigArgs,
   scanGitConfigEnvPairs,
   unsafeGitattributes,
+  userdiffDriverConfigRegex,
 } from "../hooks/leak-scan.js";
 export type {
   AddedLine,
@@ -1324,6 +1329,47 @@ export async function scanReleaseRange(
   }
 
   // 5. §37.11 п.2: effective diff/filter attributes via temporary index (no --source)
+  const driverUnsafeCache = new Map<string, boolean>();
+  const hasUnsafeUserdiffConfig = async (driver: string): Promise<boolean> => {
+    const cached = driverUnsafeCache.get(driver);
+    if (cached !== undefined) return cached;
+    let pattern: string;
+    try {
+      pattern = userdiffDriverConfigRegex(driver);
+    } catch (err) {
+      throw new OrchestratorError(
+        "scan-failed",
+        `scan-failed: ${(err as Error).message}`,
+      );
+    }
+    const cfgRes = await runGit([
+      "config",
+      "--null",
+      "--name-only",
+      "--get-regexp",
+      pattern,
+    ]);
+    const cleanExit = !cfgRes.timedOut && !cfgRes.signal && !cfgRes.spawnError;
+    if (cleanExit && cfgRes.exitCode === 1) {
+      driverUnsafeCache.set(driver, false);
+      return false;
+    }
+    if (cleanExit && cfgRes.exitCode === 0) {
+      driverUnsafeCache.set(driver, true);
+      return true;
+    }
+    const reason = cfgRes.timedOut
+      ? "timed out"
+      : cfgRes.signal
+        ? `signal ${cfgRes.signal}`
+        : cfgRes.spawnError
+          ? `spawn error ${cfgRes.spawnError}`
+          : cfgRes.stderr.trim() || `exit ${cfgRes.exitCode}`;
+    throw new OrchestratorError(
+      "scan-failed",
+      `scan-failed: git config diff.${driver} failed: ${reason}`,
+    );
+  };
   const tmpAttrDir = await mkdtemp(join(tmpdir(), "orch-attr-"));
   const tmpIndex = join(tmpAttrDir, "index");
   try {
@@ -1432,14 +1478,16 @@ export async function scanReleaseRange(
         if (attrs.diff && attrs.diff !== "unspecified" && attrs.diff !== "set" && e.newMode !== "160000") {
           const bytes = await readBlob(e.newOid);
           if (isGitTextBlob(bytes)) {
-            extraFindings.push({
-              category: 1,
-              file: e.path,
-              line: null,
-              rule: "attribute-hides-content",
-              problem: t("scan.attributeHides", { attr: "diff", value: attrs.diff }),
-              severity: "block",
-            });
+            if (!isBuiltinUserdiffDriver(attrs.diff) || (await hasUnsafeUserdiffConfig(attrs.diff))) {
+              extraFindings.push({
+                category: 1,
+                file: e.path,
+                line: null,
+                rule: "attribute-hides-content",
+                problem: t("scan.attributeHides", { attr: "diff", value: attrs.diff }),
+                severity: "block",
+              });
+            }
           }
         }
       }

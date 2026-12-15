@@ -723,3 +723,245 @@ test("§37.11 / §37.12 / §37.14: pre-commit handles typechange T (symlink→fi
     assert.match(r.stderr, /не удалось построить или разобрать staged-патч/);
   }
 });
+
+// ────────────────────────────────────────────────────────────────────────
+// §37.11 п.2 / PLUG-538: safe built-in language userdiff drivers
+// ────────────────────────────────────────────────────────────────────────
+
+test("PLUG-538 (U1) pre-commit: info/attributes and core.attributesFile with swift/objc pass clean files and catch secret", async () => {
+  const attrContent = "*.swift diff=swift\n*.m diff=objc\n*.mm diff=objc\n";
+
+  for (const mode of ["info", "core"] as const) {
+    const { tmp, repo, env } = await setupHookRepo(`orch-pc-plug538-u1-${mode}-`, "executor");
+    if (mode === "info") {
+      const infoAttr = join(repo, ".git", "info", "attributes");
+      mkdirSync(dirname(infoAttr), { recursive: true });
+      writeFileSync(infoAttr, attrContent);
+    } else {
+      const customAttr = join(tmp, "custom-userdiff-attrs");
+      writeFileSync(customAttr, attrContent);
+      assert.equal(git(repo, ["config", "core.attributesFile", customAttr], env).status, 0);
+    }
+
+    // (1) Clean .swift, .m, .mm commit cleanly
+    const clean = stageAndCommit(repo, env, {
+      "Sources/App.swift": "struct App { let ok = true }\n",
+      "Sources/View.m": "@interface View @end\n",
+      "Sources/Bridge.mm": "int bridge_ok(void) { return 0; }\n",
+    });
+    assert.equal(clean.status, 0, `${mode}: expected clean commit to pass: ${clean.stderr}`);
+
+    // (2) .swift with synthetic secret is rejected by secret rule, NOT attributesHide
+    const leak = stageAndCommit(repo, env, {
+      "Sources/Secret.swift": `let token = "${LEAK_GHP_SECRET}"\n`,
+    });
+    assert.notEqual(leak.status, 0, `${mode}: expected secret in .swift to be refused`);
+    assert.match(leak.stderr, /секрет/);
+    assert.doesNotMatch(leak.stderr, /атрибут git скрывает содержимое от скана/);
+    assertNoForbiddenHints(leak.stderr);
+  }
+});
+
+test("PLUG-538 (U2) pre-commit: diff.swift.{binary,command,textconv}, include.path, uppercase, valueless and false refuse with attributesHide", async () => {
+  const cases: Array<{ label: string; setup: (tmp: string, repo: string, env: NodeJS.ProcessEnv) => void }> = [
+    {
+      label: "diff.swift.binary=true",
+      setup: (_tmp, repo, env) => {
+        assert.equal(git(repo, ["config", "diff.swift.binary", "true"], env).status, 0);
+      },
+    },
+    {
+      label: "diff.swift.command",
+      setup: (_tmp, repo, env) => {
+        assert.equal(git(repo, ["config", "diff.swift.command", "/bin/true"], env).status, 0);
+      },
+    },
+    {
+      label: "diff.swift.textconv",
+      setup: (_tmp, repo, env) => {
+        assert.equal(git(repo, ["config", "diff.swift.textconv", "/bin/cat"], env).status, 0);
+      },
+    },
+    {
+      label: "include.path",
+      setup: (tmp, repo, env) => {
+        const inc = join(tmp, "inc.gitconfig");
+        writeFileSync(inc, '[diff "swift"]\n\tbinary = true\n');
+        assert.equal(git(repo, ["config", "include.path", inc], env).status, 0);
+      },
+    },
+    {
+      label: "uppercase [DIFF \"swift\"] BINARY = true",
+      setup: (_tmp, repo) => {
+        const cfgPath = join(repo, ".git", "config");
+        writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + '\n[DIFF "swift"]\n\tBINARY = true\n');
+      },
+    },
+    {
+      label: "valueless [diff \"swift\"] binary",
+      setup: (_tmp, repo) => {
+        const cfgPath = join(repo, ".git", "config");
+        writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + '\n[diff "swift"]\n\tbinary\n');
+      },
+    },
+    {
+      label: "diff.swift.binary=false",
+      setup: (_tmp, repo, env) => {
+        assert.equal(git(repo, ["config", "diff.swift.binary", "false"], env).status, 0);
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const { tmp, repo, env } = await setupHookRepo("orch-pc-plug538-u2-", "executor");
+    const infoAttr = join(repo, ".git", "info", "attributes");
+    mkdirSync(dirname(infoAttr), { recursive: true });
+    writeFileSync(infoAttr, "*.swift diff=swift\n");
+    c.setup(tmp, repo, env);
+
+    const r = stageAndCommit(repo, env, { "Sources/App.swift": "let ok = 1\n" });
+    assert.notEqual(r.status, 0, `${c.label}: expected refusal`);
+    assert.match(r.stderr, /атрибут git скрывает содержимое от скана:/, `${c.label}: ${r.stderr}`);
+    assert.match(r.stderr, /Sources\/App\.swift → diff=swift/, `${c.label}: ${r.stderr}`);
+    assert.doesNotMatch(r.stderr, /diff\.swift\.(binary|command|textconv)/, `${c.label}: config stdout must not leak`);
+    assertNoForbiddenHints(r.stderr);
+  }
+});
+
+test("PLUG-538 (U3) pre-commit: forbidden attrs & binary skip git config, config failures fail closed, 50 swift files call git config once", async () => {
+  // Helper snippet for git wrapper that identifies `config ... --get-regexp` after `-c k=v` pairs
+  const isConfigGetRegexpJs = `
+function findSubcmdIdx(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "-c" || argv[i] === "-C") { i += 1; continue; }
+    if (!argv[i].startsWith("-")) return i;
+  }
+  return -1;
+}
+const subIdx = findSubcmdIdx(args);
+const isDriverCfg = subIdx >= 0 && args[subIdx] === "config" && args.includes("--get-regexp");
+`;
+
+  // 1) Forbidden attributes -> attributesHide with 0 calls to git config --get-regexp
+  const forbiddenCases: Array<{ attrLine: string; file: string }> = [
+    { attrLine: "* -diff\n", file: "a.txt" },
+    { attrLine: "*.txt binary\n", file: "a.txt" },
+    { attrLine: "*.txt diff=binary\n", file: "a.txt" },
+    { attrLine: "*.txt diff=default\n", file: "a.txt" },
+    { attrLine: "*.txt diff=fixture\n", file: "a.txt" },
+    { attrLine: "*.txt diff=custom\n", file: "a.txt" },
+    { attrLine: "*.swift diff=Swift\n", file: "App.swift" },
+    { attrLine: "*.txt filter=lfs\n", file: "a.txt" },
+  ];
+
+  for (const fc of forbiddenCases) {
+    const { tmp, hooksDir, repo, env } = await setupHookRepo("orch-pc-plug538-u3-forb-", "executor");
+    const infoAttr = join(repo, ".git", "info", "attributes");
+    mkdirSync(dirname(infoAttr), { recursive: true });
+    writeFileSync(infoAttr, fc.attrLine);
+    const logPath = join(tmp, "cfg-calls.log");
+    const binDir = makeGitWrapper(
+      tmp,
+      `${isConfigGetRegexpJs}
+if (isDriverCfg) {
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+}`,
+      'import { appendFileSync } from "node:fs";',
+    );
+    stageFiles(repo, env, { [fc.file]: "plain text\n" });
+    const r = runPreCommitHook(hooksDir, repo, { ...env, PATH: `${binDir}:${env.PATH}` });
+    assert.notEqual(r.status, 0, `${fc.attrLine.trim()}: expected refusal`);
+    assert.match(r.stderr, /атрибут git скрывает содержимое от скана:/);
+    assert.equal(existsSync(logPath), false, `${fc.attrLine.trim()}: expected 0 git config calls`);
+  }
+
+  // 2) Binary blob with *.swift diff=swift -> passes with 0 calls to git config
+  {
+    const { tmp, hooksDir, repo, env } = await setupHookRepo("orch-pc-plug538-u3-bin-", "executor");
+    const infoAttr = join(repo, ".git", "info", "attributes");
+    mkdirSync(dirname(infoAttr), { recursive: true });
+    writeFileSync(infoAttr, "*.swift diff=swift\n");
+    const logPath = join(tmp, "cfg-calls.log");
+    const binDir = makeGitWrapper(
+      tmp,
+      `${isConfigGetRegexpJs}
+if (isDriverCfg) {
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+}`,
+      'import { appendFileSync } from "node:fs";',
+    );
+    stageFiles(repo, env, { "bin.swift": Buffer.from([0x00, 0x01, 0x02, 0x03]) });
+    const r = runPreCommitHook(hooksDir, repo, { ...env, PATH: `${binDir}:${env.PATH}` });
+    assert.equal(r.status, 0, `binary blob should pass: ${r.stderr}`);
+    assert.equal(existsSync(logPath), false, "binary blob must not call git config");
+  }
+
+  // 3) Config failures via git wrapper: exit 128, exit 2, SIGKILL, stdout > 16 MiB (ENOBUFS) -> patchFailed
+  const failModes: Array<{ name: string; body: string }> = [
+    { name: "exit-128", body: 'process.stderr.write("fatal: bad config\\n"); process.exit(128);' },
+    { name: "exit-2", body: 'process.stderr.write("bad usage\\n"); process.exit(2);' },
+    { name: "sigkill", body: 'process.kill(process.pid, "SIGKILL");' },
+    { name: "enobufs", body: 'spawnSync("head", ["-c", "17000000", "/dev/zero"], { stdio: "inherit" }); process.exit(0);' },
+  ];
+
+  for (const fm of failModes) {
+    const { tmp, hooksDir, repo, env } = await setupHookRepo(`orch-pc-plug538-u3-${fm.name}-`, "executor");
+    const infoAttr = join(repo, ".git", "info", "attributes");
+    mkdirSync(dirname(infoAttr), { recursive: true });
+    writeFileSync(infoAttr, "*.swift diff=swift\n");
+    const logPath = join(tmp, "cfg-args.log");
+    const binDir = makeGitWrapper(
+      tmp,
+      `${isConfigGetRegexpJs}
+if (isDriverCfg) {
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+  ${fm.body}
+}`,
+      'import { appendFileSync } from "node:fs";',
+    );
+    const headBefore = git(repo, ["rev-parse", "HEAD"], env).stdout.trim();
+    stageFiles(repo, env, { "Sources/App.swift": "let ok = 1\n" });
+    const r = runPreCommitHook(hooksDir, repo, { ...env, PATH: `${binDir}:${env.PATH}` });
+    assert.notEqual(r.status, 0, `${fm.name}: expected patchFailed`);
+    assert.match(r.stderr, /не удалось построить или разобрать staged-патч/, `${fm.name}: ${r.stderr}`);
+    assertNoForbiddenHints(r.stderr);
+    assert.equal(git(repo, ["rev-parse", "HEAD"], env).stdout.trim(), headBefore);
+
+    const logged = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+    assert.equal(logged.length, 1);
+    assert.ok(logged[0]!.includes("--null"));
+    assert.ok(logged[0]!.includes("--name-only"));
+    assert.ok(logged[0]!.includes("--get-regexp"));
+    assert.ok(logged[0]!.includes("^diff\\.swift\\.(binary|command|textconv)$"));
+  }
+
+  // 4) Memoization: 50 .swift files -> exactly 1 git config --get-regexp call for swift
+  {
+    const { tmp, hooksDir, repo, env } = await setupHookRepo("orch-pc-plug538-u3-memo-", "executor");
+    const infoAttr = join(repo, ".git", "info", "attributes");
+    mkdirSync(dirname(infoAttr), { recursive: true });
+    writeFileSync(infoAttr, "*.swift diff=swift\n");
+    const logPath = join(tmp, "cfg-memo.log");
+    const binDir = makeGitWrapper(
+      tmp,
+      `${isConfigGetRegexpJs}
+if (isDriverCfg) {
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+}`,
+      'import { appendFileSync } from "node:fs";',
+    );
+    const files: Record<string, string> = {};
+    for (let i = 1; i <= 50; i += 1) {
+      files[`Sources/File${String(i).padStart(2, "0")}.swift`] = `let v${i} = ${i}\n`;
+    }
+    stageFiles(repo, env, files);
+    const r = runPreCommitHook(hooksDir, repo, { ...env, PATH: `${binDir}:${env.PATH}` });
+    assert.equal(r.status, 0, `expected 50 swift files to pass: ${r.stderr}`);
+    const logged = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+    assert.equal(logged.length, 1, `expected exactly 1 git config call, got ${logged.length}`);
+    assert.ok(logged[0]!.includes("--null"));
+    assert.ok(logged[0]!.includes("--name-only"));
+    assert.ok(logged[0]!.includes("--get-regexp"));
+    assert.ok(logged[0]!.includes("^diff\\.swift\\.(binary|command|textconv)$"));
+  }
+});

@@ -20,6 +20,10 @@ export interface BbCliResult {
    * from an explicit CLI failure: the thread may already exist (§4 step 3).
    */
   timedOut?: boolean;
+  /** Signal that terminated the process (e.g. `"SIGKILL"`), populated by `createCmd` (§37.11 п.2). */
+  signal?: NodeJS.Signals | null;
+  /** Non-numeric process/stdio error code (`"ENOENT"`, `"EACCES"`, `"ERR_CHILD_PROCESS_STDIO_MAXBUFFER"`) or message, populated by `createCmd` (§37.11 п.2). */
+  spawnError?: string;
 }
 
 export interface BbCli {

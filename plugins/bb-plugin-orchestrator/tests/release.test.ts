@@ -12740,3 +12740,166 @@ test("PLUG-537 (A7) pumpReleases fallback when optional store methods are absent
   assert.equal(both.terminalByStatusesCalls, 0);
   assert.equal(both.runningChecksCalls, 0);
 });
+
+// ── PLUG-538 (§37.11 п.2, ADR-0081): safe built-in language userdiff drivers in release (steps 4 & 7) ──
+
+test("PLUG-538 (U1) release: swift/objc with built-in drivers publish cleanly and catch secret on step 4", async () => {
+  const attrContent = "*.swift diff=swift\n*.m diff=objc\n*.mm diff=objc\n";
+
+  // 1) Clean .swift/.m/.mm with info/attributes publishes through steps 4 and 7 with no attribute-hides-content
+  {
+    const { repo } = makeRepo();
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), attrContent);
+    writeFileSync(join(repo, "App.swift"), "struct App { let ok = true }\n");
+    writeFileSync(join(repo, "View.m"), "@interface View @end\n");
+    writeFileSync(join(repo, "Bridge.mm"), "int bridge_ok(void) { return 0; }\n");
+    execFileSync("git", ["-C", repo, "add", "App.swift", "View.m", "Bridge.mm"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add swift and objc"]);
+
+    const { deps, store, sent } = makeDeps(repo, {
+      auditVerdict: '{"verdict":"APPROVE","findings":[]}',
+    });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+    store.setStatus(audit.id, "done");
+    const step7 = await pumpReleases(deps);
+    assert.equal(step7.published, 1);
+    assert.equal(
+      sent.some((m) => m.includes("attribute-hides-content") || m.includes("scan-failed")),
+      false,
+      `unexpected step 7 alert: ${JSON.stringify(sent)}`,
+    );
+  }
+
+  // 2) .swift with synthetic secret under core.attributesFile -> release-refused by secret, NOT attribute-hides-content
+  {
+    const { repo } = makeRepo();
+    const attrFile = join(mkdtempSync(join(tmpdir(), "plug538-attrs-")), "attributes");
+    writeFileSync(attrFile, attrContent);
+    execFileSync("git", ["-C", repo, "config", "core.attributesFile", attrFile]);
+    writeFileSync(join(repo, "Secret.swift"), `let token = "${LEAK_GHP_SECRET}"\n`);
+    execFileSync("git", ["-C", repo, "add", "Secret.swift"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add secret swift"]);
+
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /github-token/);
+    assert.doesNotMatch(err?.message ?? "", /attribute-hides-content/);
+    assert.equal(spawnCalls.length, 0);
+  }
+});
+
+test("PLUG-538 (U2) release: diff.swift.{binary,command,textconv} blocks step 4 with release-refused and alerts on step 7", async () => {
+  // 1) Step 4 refuses valueless [diff "swift"] binary
+  {
+    const { repo } = makeRepo();
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    const cfgPath = join(repo, ".git", "config");
+    writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + '\n[diff "swift"]\n\tbinary\n');
+    writeFileSync(join(repo, "App.swift"), "let ok = 1\n");
+    execFileSync("git", ["-C", repo, "add", "App.swift"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add swift"]);
+
+    const { deps, spawnCalls } = makeDeps(repo);
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "release-refused");
+    assert.match(err?.message ?? "", /attribute-hides-content/);
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 2) Step 7 detects diff.swift.textconv added after audit approval
+  {
+    const { repo } = makeRepo();
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    writeFileSync(join(repo, "App.swift"), "let ok = 1\n");
+    execFileSync("git", ["-C", repo, "add", "App.swift"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add swift"]);
+
+    const { deps, store, sent } = makeDeps(repo, {
+      auditVerdict: '{"verdict":"APPROVE","findings":[]}',
+    });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    execFileSync("git", ["-C", repo, "config", "diff.swift.textconv", "/bin/cat"]);
+
+    const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+    store.setStatus(audit.id, "done");
+    const step7 = await pumpReleases(deps);
+    assert.equal(step7.published, 1);
+    assert.ok(
+      sent.some((m) => m.includes("attribute-hides-content")),
+      `expected step 7 attribute-hides-content alert, got: ${JSON.stringify(sent)}`,
+    );
+  }
+});
+
+test("PLUG-538 (U3) release: git config signal/spawnError fails closed with scan-failed on steps 4 and 7", async () => {
+  // 1) Step 4 fails closed with scan-failed when git config dies with SIGKILL
+  {
+    const { repo } = makeRepo();
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    writeFileSync(join(repo, "App.swift"), "let ok = 1\n");
+    execFileSync("git", ["-C", repo, "add", "App.swift"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add swift"]);
+
+    const { deps, spawnCalls } = makeDeps(repo);
+    const origCmd = deps.cmd;
+    deps.cmd = {
+      async run(file, args, opts) {
+        if (file === "git" && args.includes("config") && args.includes("--get-regexp")) {
+          return { exitCode: 1, stdout: "", stderr: "", signal: "SIGKILL" };
+        }
+        return origCmd.run(file, args, opts);
+      },
+    };
+    const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+      () => null,
+      (e) => e as OrchestratorError,
+    );
+    assert.equal(err?.code, "scan-failed");
+    assert.equal(spawnCalls.length, 0);
+  }
+
+  // 2) Step 7 fails closed and alerts scan-failed when git config returns spawnError
+  {
+    const { repo } = makeRepo();
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    writeFileSync(join(repo, "App.swift"), "let ok = 1\n");
+    execFileSync("git", ["-C", repo, "add", "App.swift"]);
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "add swift"]);
+
+    const { deps, store, sent } = makeDeps(repo, {
+      auditVerdict: '{"verdict":"APPROVE","findings":[]}',
+    });
+    await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+
+    const origCmd = deps.cmd;
+    deps.cmd = {
+      async run(file, args, opts) {
+        if (file === "git" && args.includes("config") && args.includes("--get-regexp")) {
+          return { exitCode: 1, stdout: "", stderr: "", spawnError: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" };
+        }
+        return origCmd.run(file, args, opts);
+      },
+    };
+    const audit = store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!;
+    store.setStatus(audit.id, "done");
+    const step7 = await pumpReleases(deps);
+    assert.equal(step7.published, 1);
+    assert.ok(
+      sent.some((m) => /scan-failed|git config/i.test(m)),
+      `expected step 7 scan-failed alert, got: ${JSON.stringify(sent)}`,
+    );
+  }
+});

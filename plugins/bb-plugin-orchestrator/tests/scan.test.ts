@@ -1533,3 +1533,382 @@ test("§37.12 / PLUG-478: readCommitMetaByShas and scanReleaseRange reject dupli
       /commit metadata mismatch/i.test(e.message),
   );
 });
+
+// ────────────────────────────────────────────────────────────────────────
+// §37.11 п.2 / PLUG-538: safe built-in language userdiff drivers in scanReleaseRange
+// ────────────────────────────────────────────────────────────────────────
+
+test("PLUG-538 (U1) scanReleaseRange: info/attributes and core.attributesFile with swift/objc pass clean files and catch secrets (leak-scan + gitleaks)", async () => {
+  const attrContent = "*.swift diff=swift\n*.m diff=objc\n*.mm diff=objc\n";
+
+  for (const mode of ["info", "core"] as const) {
+    const tmp = makeTempDir(`orch-sc-plug538-u1-${mode}-`);
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    if (mode === "info") {
+      mkdirSync(join(repo, ".git", "info"), { recursive: true });
+      writeFileSync(join(repo, ".git", "info", "attributes"), attrContent);
+    } else {
+      const customAttr = join(tmp, "custom-userdiff-attrs");
+      writeFileSync(customAttr, attrContent);
+      git(repo, ["config", "core.attributesFile", customAttr]);
+    }
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+
+    // (1) Clean .swift, .m, .mm -> 0 findings
+    const cleanHead = commitFiles(
+      repo,
+      {
+        "Sources/App.swift": "struct App { let ok = true }\n",
+        "Sources/View.m": "@interface View @end\n",
+        "Sources/Bridge.mm": "int bridge_ok(void) { return 0; }\n",
+      },
+      "add clean swift and objc",
+    );
+    const cleanRes = await scanReleaseRange(
+      makeWrappedCmd({ passThroughGitleaks: hasGitleaks(), gitleaksJson: [] }).cmd,
+      {
+        repoPath: repo,
+        baseSha,
+        headSha: cleanHead,
+        commits: readCommits(repo, baseSha, cleanHead),
+        leaks: BLOCK_LEAKS,
+        identity: RESOLVED_ID,
+      },
+    );
+    assert.deepEqual(cleanRes.findings, [], `${mode}: expected no findings for clean swift/objc`);
+
+    // (2) .swift with synthetic secrets -> caught by leak-scan AND gitleaks, NOT attribute-hides-content
+    const secretHead = commitFiles(
+      repo,
+      {
+        "Sources/Secret.swift": `let ghp = "${LEAK_GHP_SECRET}"\nlet stripe = "${SYNTHETIC_STRIPE_LIVE_EXAMPLE_TOKEN}"\n`,
+      },
+      "add secret swift",
+    );
+    const secretRes = await scanReleaseRange(
+      makeWrappedCmd({
+        passThroughGitleaks: hasGitleaks(),
+        gitleaksJson: [
+          {
+            File: "Sources/Secret.swift",
+            StartLine: 2,
+            EndLine: 2,
+            RuleID: "stripe-access-token",
+            Commit: secretHead,
+          },
+        ],
+      }).cmd,
+      {
+        repoPath: repo,
+        baseSha: cleanHead,
+        headSha: secretHead,
+        commits: readCommits(repo, cleanHead, secretHead),
+        leaks: BLOCK_LEAKS,
+        identity: RESOLVED_ID,
+      },
+    );
+    assert.ok(
+      secretRes.findings.some((f) => f.rule === "github-token" && f.file === "Sources/Secret.swift"),
+      `${mode}: expected leak-scan github-token finding`,
+    );
+    assert.ok(
+      secretRes.findings.some((f) => f.rule.startsWith("gitleaks:") && f.file === "Sources/Secret.swift"),
+      `${mode}: expected gitleaks finding`,
+    );
+    assert.equal(
+      secretRes.findings.some((f) => f.rule === "attribute-hides-content" || f.rule === "patch-hides-content"),
+      false,
+      `${mode}: unexpected attribute/patch hiding finding`,
+    );
+  }
+});
+
+test("PLUG-538 (U2) scanReleaseRange: diff.swift.{binary,command,textconv}, include.path, uppercase, valueless, false and merge E(M) produce attribute-hides-content", async () => {
+  const cases: Array<{ label: string; setup: (tmp: string, repo: string) => void }> = [
+    {
+      label: "diff.swift.binary=true",
+      setup: (_tmp, repo) => {
+        git(repo, ["config", "diff.swift.binary", "true"]);
+      },
+    },
+    {
+      label: "diff.swift.command",
+      setup: (_tmp, repo) => {
+        git(repo, ["config", "diff.swift.command", "/bin/true"]);
+      },
+    },
+    {
+      label: "diff.swift.textconv",
+      setup: (_tmp, repo) => {
+        git(repo, ["config", "diff.swift.textconv", "/bin/cat"]);
+      },
+    },
+    {
+      label: "include.path",
+      setup: (tmp, repo) => {
+        const inc = join(tmp, "inc.gitconfig");
+        writeFileSync(inc, '[diff "swift"]\n\tbinary = true\n');
+        git(repo, ["config", "include.path", inc]);
+      },
+    },
+    {
+      label: "uppercase [DIFF \"swift\"] BINARY = true",
+      setup: (_tmp, repo) => {
+        const cfgPath = join(repo, ".git", "config");
+        const cur = execFileSync("cat", [cfgPath], { encoding: "utf8" });
+        writeFileSync(cfgPath, cur + '\n[DIFF "swift"]\n\tBINARY = true\n');
+      },
+    },
+    {
+      label: "valueless [diff \"swift\"] binary",
+      setup: (_tmp, repo) => {
+        const cfgPath = join(repo, ".git", "config");
+        const cur = execFileSync("cat", [cfgPath], { encoding: "utf8" });
+        writeFileSync(cfgPath, cur + '\n[diff "swift"]\n\tbinary\n');
+      },
+    },
+    {
+      label: "diff.swift.binary=false",
+      setup: (_tmp, repo) => {
+        git(repo, ["config", "diff.swift.binary", "false"]);
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const tmp = makeTempDir("orch-sc-plug538-u2-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    c.setup(tmp, repo);
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+    const headSha = commitFiles(repo, { "Sources/App.swift": "let ok = 1\n" }, "add swift");
+
+    const res = await scanReleaseRange(makeWrappedCmd({ gitleaksJson: [] }).cmd, {
+      repoPath: repo,
+      baseSha,
+      headSha,
+      commits: readCommits(repo, baseSha, headSha),
+      leaks: BLOCK_LEAKS,
+      identity: RESOLVED_ID,
+    });
+    assert.ok(
+      res.findings.some(
+        (f) =>
+          f.category === 1 &&
+          f.rule === "attribute-hides-content" &&
+          f.severity === "block" &&
+          f.file === "Sources/App.swift",
+      ),
+      `${c.label}: expected attribute-hides-content, got ${JSON.stringify(res.findings)}`,
+    );
+  }
+
+  // Merge commit whose resolution E(M) adds a .swift file under diff.swift.textconv -> attribute-hides-content
+  {
+    const tmp = makeTempDir("orch-sc-plug538-u2-merge-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    git(repo, ["config", "diff.swift.textconv", "/bin/cat"]);
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "-q", "-b", "side"]);
+    commitFiles(repo, { "side.txt": "side\n" }, "side");
+    git(repo, ["checkout", "-q", "main"]);
+    commitFiles(repo, { "main.txt": "main\n" }, "main");
+    git(repo, ["merge", "--no-commit", "--no-ff", "side"]);
+    writeFileSync(join(repo, "Merged.swift"), "let merged = true\n");
+    git(repo, ["add", "Merged.swift"]);
+    git(repo, ["commit", "-q", "-m", "merge adding swift"]);
+    const headSha = git(repo, ["rev-parse", "HEAD"]);
+
+    const res = await scanReleaseRange(makeWrappedCmd({ gitleaksJson: [] }).cmd, {
+      repoPath: repo,
+      baseSha,
+      headSha,
+      commits: readCommits(repo, baseSha, headSha),
+      leaks: BLOCK_LEAKS,
+      identity: RESOLVED_ID,
+    });
+    assert.ok(
+      res.findings.some(
+        (f) =>
+          f.category === 1 &&
+          f.rule === "attribute-hides-content" &&
+          f.severity === "block" &&
+          f.file === "Merged.swift",
+      ),
+      `merge E(M): expected attribute-hides-content, got ${JSON.stringify(res.findings)}`,
+    );
+  }
+});
+
+test("PLUG-538 (U3) scanReleaseRange: forbidden attrs & binary skip git config, CmdRunner error flags fail closed, 50 swift files call git config once", async () => {
+  const isDriverCfgCall = (c: { cmdName: string; args: string[] }) =>
+    c.cmdName === "git" && c.args.includes("config") && c.args.includes("--get-regexp");
+
+  // 1) Forbidden attributes -> attribute-hides-content with 0 git config calls
+  const forbiddenCases: Array<{ attrLine: string; file: string }> = [
+    { attrLine: "* -diff\n", file: "a.txt" },
+    { attrLine: "*.txt binary\n", file: "a.txt" },
+    { attrLine: "*.txt diff=binary\n", file: "a.txt" },
+    { attrLine: "*.txt diff=default\n", file: "a.txt" },
+    { attrLine: "*.txt diff=fixture\n", file: "a.txt" },
+    { attrLine: "*.txt diff=custom\n", file: "a.txt" },
+    { attrLine: "*.swift diff=Swift\n", file: "App.swift" },
+    { attrLine: "*.txt filter=lfs\n", file: "a.txt" },
+  ];
+
+  for (const fc of forbiddenCases) {
+    const tmp = makeTempDir("orch-sc-plug538-u3-forb-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), fc.attrLine);
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+    const headSha = commitFiles(repo, { [fc.file]: "plain text\n" }, "add file");
+    const { cmd, calls } = makeWrappedCmd({ gitleaksJson: [] });
+    const res = await scanReleaseRange(cmd, {
+      repoPath: repo,
+      baseSha,
+      headSha,
+      commits: readCommits(repo, baseSha, headSha),
+      leaks: BLOCK_LEAKS,
+      identity: RESOLVED_ID,
+    });
+    assert.ok(
+      res.findings.some(
+        (f) => f.category === 1 && f.rule === "attribute-hides-content" && f.severity === "block",
+      ),
+      `${fc.attrLine.trim()}: expected attribute-hides-content`,
+    );
+    assert.equal(calls.filter(isDriverCfgCall).length, 0, `${fc.attrLine.trim()}: expected 0 git config calls`);
+  }
+
+  // 2) Binary blob with diff=swift -> 0 git config calls, no finding
+  {
+    const tmp = makeTempDir("orch-sc-plug538-u3-bin-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+    const headSha = commitFiles(repo, { "bin.swift": Buffer.from([0x00, 0x01, 0x02, 0x03]) }, "add binary");
+    const { cmd, calls } = makeWrappedCmd({ gitleaksJson: [] });
+    const res = await scanReleaseRange(cmd, {
+      repoPath: repo,
+      baseSha,
+      headSha,
+      commits: readCommits(repo, baseSha, headSha),
+      leaks: BLOCK_LEAKS,
+      identity: RESOLVED_ID,
+    });
+    assert.deepEqual(res.findings, []);
+    assert.equal(calls.filter(isDriverCfgCall).length, 0);
+  }
+
+  // 3) CmdRunner stub responses on git config: dirty/non-0-1 results -> scan-failed; clean exitCode 1 -> allowed
+  {
+    const tmp = makeTempDir("orch-sc-plug538-u3-stub-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+    const headSha = commitFiles(repo, { "App.swift": "let ok = 1\n" }, "add swift");
+    const commits = readCommits(repo, baseSha, headSha);
+
+    const failResults: Array<{ label: string; res: CmdResult }> = [
+      { label: "exitCode 128", res: { exitCode: 128, stdout: "", stderr: "fatal: bad config" } },
+      { label: "exitCode 1 + SIGKILL", res: { exitCode: 1, stdout: "", stderr: "", signal: "SIGKILL" } },
+      {
+        label: "exitCode 1 + MAXBUFFER",
+        res: { exitCode: 1, stdout: "", stderr: "", spawnError: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" },
+      },
+      { label: "exitCode 1 + EACCES", res: { exitCode: 1, stdout: "", stderr: "", spawnError: "EACCES" } },
+      {
+        label: "exitCode 1 + timedOut + SIGKILL",
+        res: { exitCode: 1, stdout: "", stderr: "", timedOut: true, signal: "SIGKILL" },
+      },
+      { label: "exitCode 0 + SIGKILL", res: { exitCode: 0, stdout: "", stderr: "", signal: "SIGKILL" } },
+    ];
+
+    for (const fr of failResults) {
+      const { cmd } = makeWrappedCmd({
+        gitleaksJson: [],
+        onRun(name, args) {
+          if (name === "git" && args.includes("config") && args.includes("--get-regexp")) {
+            return fr.res;
+          }
+          return null;
+        },
+      });
+      await assert.rejects(
+        scanReleaseRange(cmd, {
+          repoPath: repo,
+          baseSha,
+          headSha,
+          commits,
+          leaks: BLOCK_LEAKS,
+          identity: RESOLVED_ID,
+        }),
+        (e: unknown) => e instanceof OrchestratorError && e.code === "scan-failed",
+        `${fr.label}: expected OrchestratorError("scan-failed")`,
+      );
+    }
+
+    // Clean exitCode 1 with no failure flags -> pass
+    const { cmd: cleanCmd } = makeWrappedCmd({
+      gitleaksJson: [],
+      onRun(name, args) {
+        if (name === "git" && args.includes("config") && args.includes("--get-regexp")) {
+          return { exitCode: 1, stdout: "", stderr: "" };
+        }
+        return null;
+      },
+    });
+    const cleanRes = await scanReleaseRange(cleanCmd, {
+      repoPath: repo,
+      baseSha,
+      headSha,
+      commits,
+      leaks: BLOCK_LEAKS,
+      identity: RESOLVED_ID,
+    });
+    assert.deepEqual(cleanRes.findings, []);
+  }
+
+  // 4) Memoization: 50 .swift files -> exactly 1 git config --null --name-only --get-regexp call
+  {
+    const tmp = makeTempDir("orch-sc-plug538-u3-memo-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "attributes"), "*.swift diff=swift\n");
+    const baseSha = git(repo, ["rev-parse", "HEAD"]);
+    const files: Record<string, string> = {};
+    for (let i = 1; i <= 50; i += 1) {
+      files[`Sources/File${String(i).padStart(2, "0")}.swift`] = `let v${i} = ${i}\n`;
+    }
+    const headSha = commitFiles(repo, files, "add 50 swift files");
+    const { cmd, calls } = makeWrappedCmd({ gitleaksJson: [] });
+    const res = await scanReleaseRange(cmd, {
+      repoPath: repo,
+      baseSha,
+      headSha,
+      commits: readCommits(repo, baseSha, headSha),
+      leaks: BLOCK_LEAKS,
+      identity: RESOLVED_ID,
+    });
+    assert.deepEqual(res.findings, []);
+    const cfgCalls = calls.filter(isDriverCfgCall);
+    assert.equal(cfgCalls.length, 1, `expected exactly 1 git config call, got ${cfgCalls.length}`);
+    assert.ok(cfgCalls[0]!.args.includes("--null"));
+    assert.ok(cfgCalls[0]!.args.includes("--name-only"));
+    assert.ok(cfgCalls[0]!.args.includes("--get-regexp"));
+    assert.ok(cfgCalls[0]!.args.includes("^diff\\.swift\\.(binary|command|textconv)$"));
+  }
+});

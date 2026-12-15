@@ -486,6 +486,29 @@ if (inventory.length > 0) {
     cur[attr] = val;
   }
   const hideHits = [];
+  const driverUnsafeCache = new Map();
+  function hasUnsafeUserdiffConfig(driver) {
+    if (driverUnsafeCache.has(driver)) return driverUnsafeCache.get(driver);
+    let pattern;
+    try {
+      pattern = scan.userdiffDriverConfigRegex(driver);
+    } catch (err) {
+      failScan("patchFailed", { error: err?.message ?? String(err) });
+    }
+    const cfgRes = gitScan(["config", "--null", "--name-only", "--get-regexp", pattern]);
+    if (!cfgRes.signal && !cfgRes.error && cfgRes.status === 1) {
+      driverUnsafeCache.set(driver, false);
+      return false;
+    }
+    if (!cfgRes.signal && !cfgRes.error && cfgRes.status === 0) {
+      driverUnsafeCache.set(driver, true);
+      return true;
+    }
+    const errText =
+      cfgRes.error?.message ||
+      (cfgRes.signal ? `signal ${cfgRes.signal}` : cfgRes.stderr?.trim() || `exit ${cfgRes.status}`);
+    failScan("patchFailed", { error: `git config diff.${driver}: ${errText}` });
+  }
   for (const rec of inventory) {
     const attrs = attrMap.get(rec.path);
     // §37.11 п.2: check-attr answers every requested attribute for every
@@ -506,7 +529,9 @@ if (inventory.length > 0) {
         failScan("patchFailed", { error: err?.message ?? String(err) });
       }
       if (scan.isGitTextBlob(bytes)) {
-        hideHits.push(`${rec.path} → diff=${attrs.diff}`);
+        if (!scan.isBuiltinUserdiffDriver(attrs.diff) || hasUnsafeUserdiffConfig(attrs.diff)) {
+          hideHits.push(`${rec.path} → diff=${attrs.diff}`);
+        }
       }
     }
   }

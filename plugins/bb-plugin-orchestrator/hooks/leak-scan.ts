@@ -694,6 +694,57 @@ export function isGitTextBlob(bytes: Buffer | Uint8Array): boolean {
   return !bytes.subarray(0, 8000).includes(0);
 }
 
+/**
+ * §37.11 п.2 (r34.57, PLUG-538, ADR-0081): closed allowlist of 26 lowercase
+ * built-in language userdiff drivers in Git. Excludes `unset`, `binary`,
+ * `default`, and newer drivers outside this list (e.g. `ini`, `r`).
+ */
+export const BUILTIN_USERDIFF_DRIVERS: ReadonlySet<string> = new Set([
+  "ada",
+  "bash",
+  "bibtex",
+  "cpp",
+  "csharp",
+  "css",
+  "dts",
+  "elixir",
+  "fortran",
+  "fountain",
+  "golang",
+  "html",
+  "java",
+  "kotlin",
+  "markdown",
+  "matlab",
+  "objc",
+  "pascal",
+  "perl",
+  "php",
+  "python",
+  "ruby",
+  "rust",
+  "scheme",
+  "swift",
+  "tex",
+]);
+
+/** §37.11 п.2: exact byte-for-byte membership check (no case folding or trimming). */
+export function isBuiltinUserdiffDriver(driver: string): boolean {
+  return BUILTIN_USERDIFF_DRIVERS.has(driver);
+}
+
+/**
+ * §37.11 п.2: build the `git config --get-regexp` pattern matching unsafe
+ * overrides (`binary`, `command`, `textconv`) for a validated built-in
+ * userdiff driver. Throws `Error` for any driver outside `BUILTIN_USERDIFF_DRIVERS`.
+ */
+export function userdiffDriverConfigRegex(driver: string): string {
+  if (!isBuiltinUserdiffDriver(driver)) {
+    throw new Error(`unsupported userdiff driver: ${driver}`);
+  }
+  return `^diff\\.${driver}\\.(binary|command|textconv)$`;
+}
+
 /** §37.12 п.2: decode a C-quoted path produced by git diff headers. */
 export function unescapeGitCPath(quoted: string): string {
   if (!quoted.startsWith('"')) {

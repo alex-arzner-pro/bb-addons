@@ -93,11 +93,23 @@ export function createCmd(): CmdRunner {
                 exitCode: 127,
                 stdout: "",
                 stderr: `command not found: ${file}`,
+                spawnError: "ENOENT",
                 ...(opts?.encoding === "buffer" ? { stdoutBuffer: Buffer.alloc(0) } : {}),
               });
               return;
             }
             const timedOut = Boolean(error?.killed);
+            const errCode = (error as NodeJS.ErrnoException | null)?.code;
+            const signal =
+              typeof error?.signal === "string" && error.signal.length > 0
+                ? (error.signal as NodeJS.Signals)
+                : undefined;
+            const spawnError =
+              typeof errCode === "string" && errCode.length > 0
+                ? errCode
+                : error && typeof errCode !== "number" && !signal
+                  ? error.message || String(error)
+                  : undefined;
             const stdoutBuf = Buffer.isBuffer(stdout) ? stdout : undefined;
             const stdoutStr = stdoutBuf ? stdoutBuf.toString("utf8") : String(stdout);
             const stderrStr = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : String(stderr);
@@ -110,6 +122,8 @@ export function createCmd(): CmdRunner {
                 : stderrStr,
               ...(stdoutBuf ? { stdoutBuffer: stdoutBuf } : {}),
               ...(timedOut ? { timedOut } : {}),
+              ...(signal ? { signal } : {}),
+              ...(spawnError ? { spawnError } : {}),
             });
           },
         );

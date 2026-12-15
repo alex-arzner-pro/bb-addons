@@ -31,6 +31,7 @@ import {
 import { skillSet } from "../src/agent-config.js";
 import {
   assertInstalledHookFresh,
+  renderPreCommit,
   renderPrePush,
   syncInstalledGateHooks,
   syncInstalledLeakScan,
@@ -323,4 +324,20 @@ test("§18.1 review #4902: setting card old/new labels come from the dictionary 
   assert.equal(createT("en")("keepalive.settingCard.new"), "Now:");
   const app = readFileSync(join(pluginDir, "app.tsx"), "utf8");
   assert.doesNotMatch(app, /<b>(Было|Стало):<\/b>/, "no hard-coded old/new labels in the card");
+});
+
+test("PLUG-538 (U4) renderPreCommit(T_RU) is byte-identical to hooks/pre-commit and syncInstalledGateHooks updates both files", () => {
+  const shippedPreCommit = readFileSync(join(pluginDir, "hooks", "pre-commit"));
+  const shippedLeakScan = readFileSync(join(pluginDir, "hooks", "leak-scan.ts"));
+  assert.equal(renderPreCommit(T_RU).equals(shippedPreCommit), true);
+
+  const dir = makeTempDir("orch-plug538-u4-");
+  installWrappers(dir, renderPrePush(T_RU));
+  writeFileSync(join(dir, "pre-commit"), "#!/usr/bin/env node\n// stale\n");
+  writeFileSync(join(dir, "leak-scan.ts"), "// stale\n");
+
+  assert.equal(syncInstalledGateHooks(dir, T_RU), true);
+  assert.equal(readFileSync(join(dir, "pre-commit")).equals(shippedPreCommit), true);
+  assert.equal(readFileSync(join(dir, "leak-scan.ts")).equals(shippedLeakScan), true);
+  assert.equal(syncInstalledGateHooks(dir, T_RU), false);
 });

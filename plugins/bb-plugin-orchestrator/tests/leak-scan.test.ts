@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BUILTIN_USERDIFF_DRIVERS,
+  isBuiltinUserdiffDriver,
   parseDiffPlusPlusPath,
   parsePatchWithCompleteness,
   parseRawDiffZ,
   unsafeGitattributes,
+  userdiffDriverConfigRegex,
 } from "../hooks/leak-scan.js";
 import {
   LEAK_GHP_SECRET,
@@ -107,4 +110,73 @@ test("§37.12 п.1 parseRawDiffZ: rejects R/C statuses", () => {
     "utf8",
   );
   assert.throws(() => parseRawDiffZ(cBuf), /C100/);
+});
+
+test("PLUG-538 (U3) BUILTIN_USERDIFF_DRIVERS, isBuiltinUserdiffDriver and userdiffDriverConfigRegex", () => {
+  const expected = [
+    "ada",
+    "bash",
+    "bibtex",
+    "cpp",
+    "csharp",
+    "css",
+    "dts",
+    "elixir",
+    "fortran",
+    "fountain",
+    "golang",
+    "html",
+    "java",
+    "kotlin",
+    "markdown",
+    "matlab",
+    "objc",
+    "pascal",
+    "perl",
+    "php",
+    "python",
+    "ruby",
+    "rust",
+    "scheme",
+    "swift",
+    "tex",
+  ];
+  assert.equal(BUILTIN_USERDIFF_DRIVERS.size, 26);
+  assert.deepEqual([...BUILTIN_USERDIFF_DRIVERS].sort(), expected);
+  for (const name of expected) {
+    assert.equal(name, name.toLowerCase());
+    assert.equal(isBuiltinUserdiffDriver(name), true);
+  }
+  for (const bad of [
+    "Swift",
+    "SWIFT",
+    " swift",
+    "swift ",
+    "fixture",
+    "custom",
+    "unset",
+    "binary",
+    "default",
+    "ini",
+    "r",
+    "",
+  ]) {
+    assert.equal(isBuiltinUserdiffDriver(bad), false, `expected false for ${JSON.stringify(bad)}`);
+    assert.equal(BUILTIN_USERDIFF_DRIVERS.has(bad), false);
+  }
+  assert.equal(
+    userdiffDriverConfigRegex("swift"),
+    "^diff\\.swift\\.(binary|command|textconv)$",
+  );
+  assert.equal(
+    userdiffDriverConfigRegex("objc"),
+    "^diff\\.objc\\.(binary|command|textconv)$",
+  );
+  for (const bad of ["Swift", "fixture", "a.b", ".*", "x|y", "unset", "binary", "default", ""]) {
+    assert.throws(
+      () => userdiffDriverConfigRegex(bad),
+      Error,
+      `expected throw for ${JSON.stringify(bad)}`,
+    );
+  }
 });
