@@ -46,7 +46,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -55,6 +55,7 @@ import {
   accountByLabel,
   accountModelState,
   accountPriority,
+  accountsDir,
   accountsEnabled,
   conversationAccount,
   checkIneligibleBreaker,
@@ -68,6 +69,7 @@ import {
   isAgentValidationMessage,
   isAgentMarkerCandidate,
   isAuthDead,
+  isAuthRefreshNetworkError,
   isModelRefusal,
   isQuotaCooldownOnly,
   isTosDisabled,
@@ -81,6 +83,7 @@ import {
   markAccountQuotaCooldown,
   markAccountUse,
   pickAccount,
+  recentAgyAuthNetworkError,
   reconcileAccountQuotaCooldown,
   rememberConversation,
   saveAccountModelRecord,
@@ -494,7 +497,9 @@ interface ShimEvent {
   nonce: string | null;
   threadId: string | null;
   t: string;
+  method?: string;
   sessionId?: string | null;
+  childPid?: number | null;
   usage?: AcpUsage | null;
   toolCalls?: number;
   error?: { code: number | null; message: string } | null;
@@ -578,6 +583,13 @@ function handleShimEvent(event: ShimEvent): void {
   }
   switch (event.t) {
     case "prompt-result": {
+      if (
+        typeof event.childPid === "number" &&
+        Number.isInteger(event.childPid) &&
+        event.childPid > 0
+      ) {
+        session.lastChildPid = event.childPid;
+      }
       if (event.error) {
         const message = event.error.message;
         log(
@@ -587,6 +599,21 @@ function handleShimEvent(event: ShimEvent): void {
       }
       if (event.usage) {
         emitUsage(session, event.usage, event.toolCalls ?? 0);
+      }
+      return;
+    }
+    case "session-init-error": {
+      if (
+        typeof event.childPid === "number" &&
+        Number.isInteger(event.childPid) &&
+        event.childPid > 0
+      ) {
+        session.lastChildPid = event.childPid;
+      }
+      if (event.error?.message) {
+        log(
+          `shim: ${event.method ?? "session/init"} error on thread ${threadId}: ${event.error.message.slice(0, 200)}`,
+        );
       }
       return;
     }
@@ -727,18 +754,29 @@ function settleEarlyExitAnswer(reqId: JsonRpcId): void {
     retryDaemonSession(reqId, pending, {});
     return;
   }
+  if (isAuthDead(message)) {
+    const netErr = sessionAuthRefreshNetworkError(session, message);
+    if (netErr !== null) {
+      settleOfflineSessionInit(reqId, pending, undefined, netErr);
+      return;
+    }
+  }
   const parkedCause =
     session.accountLabel !== null && dataDir !== ""
-      ? internalRefusalCauseOf(message)
+      ? internalRefusalCauseOf(message, session)
       : null;
   if (parkedCause !== null) {
     retryDaemonSessionParked(reqId, pending, parkedCause, message);
     return;
   }
+  const finalEarlyMsg =
+    session.accountLabel === null && isAuthDead(message)
+      ? formatHonestAuthDeadMessage(session, null)
+      : message;
   log(
     `thread ${session.threadId}: ${pending.kind} id=${String(reqId)} answered with early-exit error after grace (no bridge answer)`,
   );
-  sendError(reqId, -32000, message);
+  sendError(reqId, -32000, finalEarlyMsg);
 }
 
 /** Point the journal at the file the shim just died writing to. */
@@ -955,6 +993,12 @@ interface WSession {
   streamedAgentMessage: boolean;
   /** §2.3 п.15 (ревизия 19): true if agy interrupted stream message was suppressed and continuation is pending */
   interruptedPending: boolean;
+  /** Resolved `--gemini-dir` for the current launch (or ~/.gemini in direct mode). */
+  geminiDir: string | null;
+  /** Last spawned `agy acp` child PID reported by the shim for exact log correlation. */
+  lastChildPid: number | null;
+  /** Non-null when a daemon `thread/resume` hit an offline OAuth refresh error and deferred turn classification until `turn/start` arrives. */
+  offlineResumeError: string | null;
 }
 
 const sessions = new Map<string, WSession>();
@@ -1016,6 +1060,9 @@ function newSession(threadId: string, cwd: string): WSession {
     unblockTimer: null,
     streamedAgentMessage: false,
     interruptedPending: false,
+    geminiDir: null,
+    lastChildPid: null,
+    offlineResumeError: null,
   };
 }
 
@@ -2087,6 +2134,9 @@ function buildLaunch(session: WSession): string | null {
     stampProviderConfig(geminiDir, subagentsOn, memoryOn);
     args.push("--gemini-dir", geminiDir);
   }
+  session.geminiDir = geminiDir ?? join(homedir(), ".gemini");
+  session.lastChildPid = null;
+  session.offlineResumeError = null;
   session.launchEnv = env;
   session.launchSpec = {
     displayName: "Antigravity (agy)",
@@ -3291,7 +3341,47 @@ function hasPendingDaemonSession(session: WSession): boolean {
   return false;
 }
 
-function classifyRotationCause(errorText: string): RotationCause | null {
+function sessionAuthRefreshNetworkError(
+  session: WSession | undefined,
+  errorText: string,
+): string | null {
+  if (isAuthRefreshNetworkError(errorText)) {
+    return errorText.trim().slice(0, 300);
+  }
+  if (session === undefined) {
+    return null;
+  }
+  return recentAgyAuthNetworkError(session.geminiDir, {
+    childPid: session.lastChildPid,
+  });
+}
+
+function formatOfflineAuthMessage(detail: string): string {
+  const clean = detail.trim().slice(0, 200);
+  return clean.length > 0
+    ? `Antigravity could not refresh its OAuth token due to a network error (${clean}); check internet/DNS and retry`
+    : "Antigravity could not refresh its OAuth token due to a network error (oauth2.googleapis.com unreachable); check internet/DNS and retry";
+}
+
+function formatHonestAuthDeadMessage(
+  session: WSession,
+  ownerLabel: string | null,
+): string {
+  if (ownerLabel !== null) {
+    const gdir =
+      session.geminiDir ??
+      (dataDir !== ""
+        ? join(accountsDir(dataDir), ownerLabel, ".gemini")
+        : `${ownerLabel}/.gemini`);
+    return `account ${ownerLabel} lost its Google sign-in (auth_required); re-authenticate with: AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --gemini-dir ${gdir} login --no-browser`;
+  }
+  return "Antigravity lost its Google sign-in (auth_required); re-authenticate with: agy login";
+}
+
+function classifyRotationCause(
+  errorText: string,
+  session?: WSession,
+): RotationCause | null {
   const category = classifyError(errorText);
   if (isTosDisabled(errorText)) {
     return "tos-disabled";
@@ -3303,6 +3393,9 @@ function classifyRotationCause(errorText: string): RotationCause | null {
     return "validation-required";
   }
   if (isAuthDead(errorText)) {
+    if (sessionAuthRefreshNetworkError(session, errorText) !== null) {
+      return null;
+    }
     return "auth-dead";
   }
   if (isModelRefusal(errorText)) {
@@ -3323,7 +3416,29 @@ function handlePreOpenTurnError(
   if (!session.daemonTurnOpen) {
     session.bridgeTurnBusy = false;
   }
-  const cause = classifyRotationCause(errorText);
+  if (isAuthDead(errorText) && !session.stopped) {
+    const netErr = sessionAuthRefreshNetworkError(session, errorText);
+    if (netErr !== null) {
+      const honestOffline = formatOfflineAuthMessage(netErr);
+      const turnPrompt = promptText(
+        turn.params.input as PromptItem[] | undefined,
+      );
+      if (isKeepalivePrompt(turnPrompt)) {
+        skipKeepaliveOnOfflineAuth(
+          session,
+          honestOffline,
+          turn.alreadyAcked ? undefined : turn,
+        );
+        return;
+      }
+      if (!turn.alreadyAcked) {
+        session.pendingConsume = turn;
+      }
+      failOut(session, honestOffline);
+      return;
+    }
+  }
+  const cause = classifyRotationCause(errorText, session);
   if (cause !== null && !session.stopped) {
     if (!turn.alreadyAcked) {
       session.pendingConsume = turn;
@@ -4293,7 +4408,7 @@ function startRotation(
     // with VALIDATION_REQUIRED/ToS parks permanently — never the 60 s
     // blind cooldown — and the rotation moves to the next free one. The
     // same split covers the eligibility family (ревизия 15).
-    const parkedCause = internalRefusalCauseOf(errorText);
+    const parkedCause = internalRefusalCauseOf(errorText, session);
     if (dataDir !== "" && parkedCause !== null) {
       const cooled = coolSessionAccount(
         session,
@@ -4306,6 +4421,13 @@ function startRotation(
       }
       startRotation(session, cause, message);
       return;
+    }
+    if (isAuthDead(errorText)) {
+      const netErr = sessionAuthRefreshNetworkError(session, errorText);
+      if (netErr !== null) {
+        failOut(session, formatOfflineAuthMessage(netErr));
+        return;
+      }
     }
     // Park this sibling briefly and try the next; give up into failOut.
     if (dataDir !== "") {
@@ -4353,9 +4475,11 @@ function scheduleWaitRetry(
  * would wipe the conversation context and prompt cache the ping came to
  * keep warm) and never leave the turn hanging or red-failed.
  */
-function skipKeepaliveOnQuota(
+function skipKeepaliveWithWarning(
   session: WSession,
+  summary: string,
   reasonText: string,
+  logContext: string,
   preOpenTurn?: QueuedDaemonTurn,
 ): void {
   resolveInteractions(session.threadId);
@@ -4363,12 +4487,11 @@ function skipKeepaliveOnQuota(
   session.pendingConsume = null;
   const ownerLabel = session.accountLabel ?? "direct";
   log(
-    `thread ${session.threadId}: skipping [orchestrator:keepalive] during quota cooldown on ${ownerLabel} to preserve session context`,
+    `thread ${session.threadId}: skipping [orchestrator:keepalive] ${logContext} on ${ownerLabel} to preserve session context`,
   );
   const warningDelta = {
     kind: "provider.warning",
-    summary:
-      "Keepalive ping skipped during quota cooldown to preserve session context.",
+    summary,
     details: reasonText.slice(0, 300),
     vouchedTurn: true,
   };
@@ -4407,6 +4530,34 @@ function skipKeepaliveOnQuota(
       drainQueue(session);
     }
   });
+}
+
+function skipKeepaliveOnQuota(
+  session: WSession,
+  reasonText: string,
+  preOpenTurn?: QueuedDaemonTurn,
+): void {
+  skipKeepaliveWithWarning(
+    session,
+    "Keepalive ping skipped during quota cooldown to preserve session context.",
+    reasonText,
+    "during quota cooldown",
+    preOpenTurn,
+  );
+}
+
+function skipKeepaliveOnOfflineAuth(
+  session: WSession,
+  reasonText: string,
+  preOpenTurn?: QueuedDaemonTurn,
+): void {
+  skipKeepaliveWithWarning(
+    session,
+    "Keepalive ping skipped while network was unavailable (OAuth token refresh failed offline) to preserve session context.",
+    reasonText,
+    "during offline OAuth token refresh",
+    preOpenTurn,
+  );
 }
 
 /**
@@ -4818,7 +4969,7 @@ function runCompactSeed(session: WSession): void {
       // compaction to a sibling; staying on the dead session is not an
       // option.
       const parkedCause =
-        dataDir !== "" ? internalRefusalCauseOf(errorText) : null;
+        dataDir !== "" ? internalRefusalCauseOf(errorText, session) : null;
       if (parkedCause !== null) {
         if (compact.seedAttempts >= COMPACT_SEED_MAX_ATTEMPTS) {
           coolSessionAccount(session, parkedCause, errorText.slice(0, 300));
@@ -4909,7 +5060,7 @@ function compactRestore(session: WSession): void {
       // continues on a sibling or fails honestly, never silently parked
       // on a dead session.
       const parkedCause =
-        dataDir !== "" ? internalRefusalCauseOf(errorText) : null;
+        dataDir !== "" ? internalRefusalCauseOf(errorText, session) : null;
       if (parkedCause !== null) {
         compactParked(session, parkedCause, errorText);
         return;
@@ -4942,7 +5093,7 @@ function compactRestore(session: WSession): void {
  */
 function compactParked(
   session: WSession,
-  cause: "validation-required" | "tos-disabled" | "ineligible",
+  cause: "validation-required" | "tos-disabled" | "ineligible" | "auth-dead",
   errorText: string,
 ): void {
   const cooled = coolSessionAccount(session, cause, errorText.slice(0, 300));
@@ -4988,7 +5139,9 @@ function compactParked(
       ? `account ${owner ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
       : cause === "tos-disabled"
         ? `account ${owner ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
-        : `account ${owner ?? "?"} failed Google's Antigravity eligibility check and no free pool account can take over the compaction fallback`,
+        : cause === "auth-dead"
+          ? `account ${owner ?? "?"} lost its Google sign-in (auth_required) and no free pool account can take over the compaction fallback`
+          : `account ${owner ?? "?"} failed Google's Antigravity eligibility check and no free pool account can take over the compaction fallback`,
   );
 }
 
@@ -5196,6 +5349,29 @@ function onProviderErrorDelta(
   // this generic one is dropped either way, along with the trailing
   // `error` notification it travels with.
   session.suppressErrorNotify = true;
+  if (
+    !isTosDisabled(text) &&
+    category !== "rate-limit" &&
+    !isValidationRequired(text) &&
+    isAuthDead(text)
+  ) {
+    const netErr = sessionAuthRefreshNetworkError(session, text);
+    if (netErr !== null) {
+      const honestOffline = formatOfflineAuthMessage(netErr);
+      const activePrompt =
+        session.pendingConsume !== null
+          ? promptText(
+              session.pendingConsume.params.input as PromptItem[] | undefined,
+            )
+          : session.lastTurnPrompt;
+      if (isKeepalivePrompt(activePrompt)) {
+        skipKeepaliveOnOfflineAuth(session, honestOffline);
+      } else {
+        failOut(session, honestOffline);
+      }
+      return "drop";
+    }
+  }
   const cause: RotationCause = isTosDisabled(text)
     ? "tos-disabled"
     : category === "rate-limit"
@@ -5298,7 +5474,7 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
         armedText !== "" && deltaMsg !== ""
           ? `${deltaMsg}\n${armedText}`
           : armedText || deltaMsg;
-      const rotCause = classifyRotationCause(message);
+      const rotCause = classifyRotationCause(message, session);
       if (rotCause !== null && rotCause !== "model") {
         coolSessionAccount(session, rotCause, message.slice(0, 300));
       }
@@ -5814,22 +5990,60 @@ function interceptOutbound(line: string): void {
       retryDaemonSession(msg.id as JsonRpcId, pending, msg);
       return;
     }
+    if (classifyText !== null && isAuthDead(classifyText)) {
+      const netErr = sessionAuthRefreshNetworkError(
+        pending.session,
+        classifyText,
+      );
+      if (netErr !== null) {
+        settleOfflineSessionInit(
+          msg.id as JsonRpcId,
+          pending,
+          sink,
+          netErr,
+        );
+        return;
+      }
+    }
     const parkedCause =
       classifyText !== null &&
       pending.session.accountLabel !== null &&
       dataDir !== ""
-        ? internalRefusalCauseOf(classifyText)
+        ? internalRefusalCauseOf(classifyText, pending.session)
         : null;
     if (parkedCause !== null) {
-      // §2.3 п.11 (ревизия 15): a parking refusal (VALIDATION_REQUIRED/ToS
-      // or the eligibility family) at session build parks the account —
-      // the thread moves to a sibling or fails honestly.
+      // §2.3 п.11 (ревизия 15) & §3: a parking/auth refusal
+      // (VALIDATION_REQUIRED/ToS, eligibility, or genuine auth-dead) at
+      // session build parks the account — the thread moves to a sibling or
+      // fails honestly without leaking the shim argv.
       retryDaemonSessionParked(
         msg.id as JsonRpcId,
         pending,
         parkedCause,
         classifyText ?? undefined,
       );
+      return;
+    }
+    if (
+      classifyText !== null &&
+      pending.session.accountLabel === null &&
+      isAuthDead(classifyText)
+    ) {
+      const honestDirectAuth = formatHonestAuthDeadMessage(
+        pending.session,
+        null,
+      );
+      if (sink !== undefined) {
+        internalAnswers.delete(msg.id as JsonRpcId);
+        sink(false, undefined, { code: -32000, message: honestDirectAuth });
+        return;
+      }
+      sendError(msg.id as JsonRpcId, -32000, honestDirectAuth);
+      for (const queued of pending.session.queue.splice(0)) {
+        if (queued.kind === "daemon" && !queued.alreadyAcked) {
+          sendError(queued.requestId, -32000, honestDirectAuth);
+        }
+      }
       return;
     }
     if (sink !== undefined) {
@@ -5932,6 +6146,31 @@ function interceptOutbound(line: string): void {
         session.bridgeTurnBusy = false;
         session.settledInternal = null;
         session.waitingSameSession = false;
+        if (
+          !isTosDisabled(message) &&
+          category !== "rate-limit" &&
+          !isValidationRequired(message) &&
+          isAuthDead(message)
+        ) {
+          const netErr = sessionAuthRefreshNetworkError(session, message);
+          if (netErr !== null) {
+            const honestOffline = formatOfflineAuthMessage(netErr);
+            const activePrompt =
+              session.pendingConsume !== null
+                ? promptText(
+                    session.pendingConsume.params.input as
+                      | PromptItem[]
+                      | undefined,
+                  )
+                : session.lastTurnPrompt;
+            if (isKeepalivePrompt(activePrompt)) {
+              skipKeepaliveOnOfflineAuth(session, honestOffline);
+            } else {
+              failOut(session, honestOffline);
+            }
+            return;
+          }
+        }
         const cause: RotationCause = isTosDisabled(message)
           ? "tos-disabled"
           : category === "rate-limit"
@@ -6158,7 +6397,7 @@ function resumeOnSibling(
       // §2.3 п.11 (ревизия 13.1): the sibling itself refuses with
       // VALIDATION_REQUIRED/ToS — park it permanently and try the next
       // free account instead of a bare error.
-      const parkedCause = internalRefusalCauseOf(errorText);
+      const parkedCause = internalRefusalCauseOf(errorText, session);
       if (dataDir !== "" && parkedCause !== null) {
         const cooled = coolSessionAccount(
           session,
@@ -6166,7 +6405,10 @@ function resumeOnSibling(
           errorText.slice(0, 300),
         );
         if (cooled === "breaker") {
-          const honest = `account ${account.label} failed Google's Antigravity eligibility check`;
+          const honest =
+            parkedCause === "auth-dead"
+              ? formatHonestAuthDeadMessage(session, account.label)
+              : `account ${account.label} failed Google's Antigravity eligibility check`;
           log(
             `thread ${session.threadId}: thread/resume refused (model ${session.model ?? "default"}): ${honest} (breaker open)`,
           );
@@ -6180,7 +6422,9 @@ function resumeOnSibling(
               ? `account ${account.label} needs Google account verification`
               : parkedCause === "tos-disabled"
                 ? `account ${account.label} was disabled by Google (Terms of Service)`
-                : `account ${account.label} failed Google's Antigravity eligibility check`;
+                : parkedCause === "auth-dead"
+                  ? formatHonestAuthDeadMessage(session, account.label)
+                  : `account ${account.label} failed Google's Antigravity eligibility check`;
           // §2.3 п.12 (ревизия 14): journal the refusal — thread, model,
           // reason.
           log(
@@ -6197,6 +6441,17 @@ function resumeOnSibling(
           `account ${account.label} is parked (${parkedCause}); resumed on free sibling ${next.label} instead, so the conversation context does not carry over`,
         );
         return;
+      }
+      if (isAuthDead(errorText)) {
+        const netErr = sessionAuthRefreshNetworkError(session, errorText);
+        if (netErr !== null) {
+          const honestOffline = formatOfflineAuthMessage(netErr);
+          log(
+            `thread ${session.threadId}: thread/resume sibling hit offline OAuth refresh: ${honestOffline}`,
+          );
+          sendError(id, -32000, honestOffline);
+          return;
+        }
       }
       // §2.3 п.12 (ревизия 14): journal the refusal — thread, model,
       // reason.
@@ -6250,11 +6505,61 @@ function parkedCauseOf(
  */
 function internalRefusalCauseOf(
   errorText: string,
-): "validation-required" | "tos-disabled" | "ineligible" | null {
-  return (
-    parkedCauseOf(errorText) ??
-    (isAccountIneligible(errorText) ? "ineligible" : null)
+  session?: WSession,
+): "validation-required" | "tos-disabled" | "ineligible" | "auth-dead" | null {
+  const strict = parkedCauseOf(errorText);
+  if (strict !== null) {
+    return strict;
+  }
+  if (isAuthDead(errorText)) {
+    if (sessionAuthRefreshNetworkError(session, errorText) !== null) {
+      return null;
+    }
+    return "auth-dead";
+  }
+  return isAccountIneligible(errorText) ? "ineligible" : null;
+}
+
+function settleOfflineSessionInit(
+  id: JsonRpcId,
+  pending: PendingDaemonSession,
+  sink: ((ok: boolean, result: unknown, error: unknown) => void) | undefined,
+  netErr: string,
+): void {
+  const { session } = pending;
+  const honestOffline = formatOfflineAuthMessage(netErr);
+  log(
+    `thread ${session.threadId}: ${pending.kind} on ${session.accountLabel ?? "direct"} hit offline OAuth refresh (${netErr.slice(0, 180)}); not parking or rotating`,
   );
+  if (pending.kind === "resume" && sink === undefined) {
+    const providerThreadId =
+      typeof pending.params.providerThreadId === "string"
+        ? pending.params.providerThreadId
+        : (session.providerThreadId ?? "");
+    session.offlineResumeError = honestOffline;
+    sendResult(id, {
+      providerThreadId,
+      sessionRestorable: true,
+    });
+    queueMicrotask(() => {
+      if (sessions.get(session.threadId) === session && !session.stopped) {
+        drainQueue(session);
+      }
+    });
+    return;
+  }
+  if (sink !== undefined) {
+    internalAnswers.delete(id);
+    sink(false, undefined, { code: -32000, message: honestOffline });
+    return;
+  }
+  sendError(id, -32000, honestOffline);
+  for (const queued of session.queue.splice(0)) {
+    if (queued.kind === "daemon" && !queued.alreadyAcked) {
+      sendError(queued.requestId, -32000, honestOffline);
+    }
+  }
+  discardSession(session);
 }
 
 /**
@@ -6383,10 +6688,17 @@ function retryDaemonSession(
         // with VALIDATION_REQUIRED/ToS or an eligibility refusal — park it
         // and keep driving on the next free account, exactly like the
         // other internal-start paths.
-        const parkedCause = internalRefusalCauseOf(errorText);
+        const parkedCause = internalRefusalCauseOf(errorText, session);
         if (dataDir !== "" && parkedCause !== null) {
           retryDaemonSessionParked(id, pending, parkedCause, errorText);
           return;
+        }
+        if (isAuthDead(errorText)) {
+          const netErr = sessionAuthRefreshNetworkError(session, errorText);
+          if (netErr !== null) {
+            sendError(id, -32000, formatOfflineAuthMessage(netErr));
+            return;
+          }
         }
         sendError(id, -32000, errorText);
       },
@@ -6407,7 +6719,8 @@ function retryDaemonSessionParked(
   cause:
     | "validation-required"
     | "tos-disabled"
-    | "ineligible" = "validation-required",
+    | "ineligible"
+    | "auth-dead" = "validation-required",
   errorText?: string,
 ): void {
   const { session } = pending;
@@ -6417,7 +6730,9 @@ function retryDaemonSessionParked(
       ? `account ${owner ?? "?"} needs Google account verification`
       : cause === "tos-disabled"
         ? `account ${owner ?? "?"} was disabled by Google (Terms of Service)`
-        : `account ${owner ?? "?"} failed Google's Antigravity eligibility check`;
+        : cause === "auth-dead"
+          ? formatHonestAuthDeadMessage(session, owner)
+          : `account ${owner ?? "?"} failed Google's Antigravity eligibility check`;
   // The ledger mark wants the refusal text (it feeds the verify-request
   // split and lastError); the caller-facing answer stays honest-only.
   const cooled = coolSessionAccount(
@@ -6451,7 +6766,9 @@ function retryDaemonSessionParked(
         ? "needs Google account verification"
         : cause === "tos-disabled"
           ? "was disabled by Google (Terms of Service)"
-          : "failed Google's Antigravity eligibility check";
+          : cause === "auth-dead"
+            ? "lost its Google sign-in (auth_required)"
+            : "failed Google's Antigravity eligibility check";
     resumeOnSibling(
       session,
       id,
@@ -6508,10 +6825,17 @@ function retryDaemonSessionParked(
       retryDaemonSession(id, pending, {});
       return;
     }
-    const parkedCause = internalRefusalCauseOf(errorText);
+    const parkedCause = internalRefusalCauseOf(errorText, session);
     if (dataDir !== "" && parkedCause !== null) {
       retryDaemonSessionParked(id, pending, parkedCause, errorText);
       return;
+    }
+    if (isAuthDead(errorText)) {
+      const netErr = sessionAuthRefreshNetworkError(session, errorText);
+      if (netErr !== null) {
+        sendError(id, -32000, formatOfflineAuthMessage(netErr));
+        return;
+      }
     }
     sendError(id, -32000, errorText);
   });
@@ -6537,6 +6861,7 @@ function discardSession(session: WSession): void {
   session.validationRefusal = false;
   session.quotaProbing = false;
   session.waitingSameSession = false;
+  session.offlineResumeError = null;
   if (session.pendingInitId !== null) {
     const initId = session.pendingInitId;
     session.pendingInitId = null;
@@ -7143,6 +7468,23 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     return;
   }
   drainShimEvents();
+  if (session.offlineResumeError !== null) {
+    const offlineReason = session.offlineResumeError;
+    const turnPrompt = promptText(params.input as PromptItem[] | undefined);
+    if (isKeepalivePrompt(turnPrompt)) {
+      skipKeepaliveOnOfflineAuth(session, offlineReason, {
+        kind: "daemon",
+        requestId: id,
+        params,
+      });
+      discardSession(session);
+      return;
+    }
+    session.offlineResumeError = null;
+    discardSession(session);
+    restoreUnknownSession(id, "turn/start", params);
+    return;
+  }
   if (session.rateLimitsBlocked) {
     if (session.accountLabel !== null) {
       const liveNearest = nearestCooldownEnd(session);
@@ -7410,6 +7752,12 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
     feedLine({ jsonrpc: "2.0", id, method: "turn/steer", params });
     return;
   }
+  if (session.offlineResumeError !== null && typeof threadId === "string") {
+    session.offlineResumeError = null;
+    discardSession(session);
+    restoreUnknownSession(id, "turn/steer", params);
+    return;
+  }
   // §2.3 п.13 (ревизия 18) & п.15 (ревизия 19): on turn/steer, any unconfirmed candidate buffer
   // is immediately flushed to client, and detector state is reset to pristine.
   // Full interrupted message is absorbed without leaking to client.
@@ -7483,6 +7831,11 @@ function handleThreadStop(id: JsonRpcId, params: Record<string, unknown>): void 
   const threadId = params.threadId;
   const session =
     typeof threadId === "string" ? sessions.get(threadId) : undefined;
+  if (session !== undefined && session.offlineResumeError !== null) {
+    discardSession(session);
+    sendResult(id, {});
+    return;
+  }
   if (
     session !== undefined &&
     session.daemonTurnOpen &&

@@ -866,6 +866,7 @@ function main() {
               emitEvent({
                 t: "prompt-result",
                 sessionId: req.sessionId ?? sessionId,
+                childPid: child.pid ?? null,
                 toolCalls: promptToolCalls.get(msg.id) ?? 0,
                 usage: msg.result?.usage ?? null,
                 error: msg.error ? { code: msg.error.code ?? null, message: msg.error.message ?? String(msg.error) } : null,
@@ -883,6 +884,18 @@ function main() {
               req.method === "session/load" ||
               req.method === "session/resume"
             ) {
+              if (msg.error) {
+                emitEvent({
+                  t: "session-init-error",
+                  method: req.method,
+                  sessionId: req.sessionId ?? sessionId,
+                  childPid: child.pid ?? null,
+                  error: {
+                    code: msg.error.code ?? null,
+                    message: msg.error.message ?? String(msg.error),
+                  },
+                });
+              }
               if (req.method === "session/load" && msg.error && suppressReplay) {
                 // A failed load starts no replay; holding the gate would eat the
                 // next live turn if the bridge retries with session/new late.

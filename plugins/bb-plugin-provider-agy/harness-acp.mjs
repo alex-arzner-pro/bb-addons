@@ -928,6 +928,126 @@ resetAcpPool();
     acpCascadePrompt.indexOf("CONTEXT RECOVERY") < acpCascadePrompt.indexOf("NEXT STEP"),
     acpCascadePrompt.slice(0, 260));
   resetAcpPool();
+
+  // --- Session-init auth-dead vs offline OAuth token refresh -----------------
+  // A1: Offline OAuth refresh (`lookup oauth2.googleapis.com: no such host` in
+  // `acp-server-*-<pid>.log`, wire returns `Authentication required`) during
+  // `thread/resume` followed by `[orchestrator:keepalive]` MUST NOT park or
+  // rotate the sticky account, MUST skip keepalive cleanly with a warning, and
+  // MUST resume the exact same conversation once network returns.
+  {
+    threadReqIds.tOffSeed = 1100;
+    start(1100, "tOffSeed");
+    await waitFor(() => replies(1100).length === 1, 20000, "tOffSeed start");
+    const stickyA3Conv = "fake-acp-sticky-offline-a3";
+    const l = ledger();
+    l.accounts.a1 = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 4 };
+    l.accounts.a2 = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 3 };
+    l.accounts.a3 = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 2 };
+    l.accounts.a4 = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 1 };
+    l.conversations[stickyA3Conv] = "a3";
+    writeShared(l);
+
+    setControl({ modeByLabel: {}, loadFailByLabel: { a3: ["auth-network"] } });
+    threadReqIds.tOffKa = 1102;
+    resume(1102, "tOffKa", stickyA3Conv);
+    await waitFor(() => replies(1102).length === 1, 20000, "tOffKa resume");
+    check("auth-offline/resume-deferred-for-turn", !replies(1102)[0].error, JSON.stringify(replies(1102)[0]));
+
+    turn(1103, "tOffKa", "[orchestrator:keepalive] Проверка кэша.");
+    await waitFor(() => boundaries("tOffKa").length === 1, 20000, "tOffKa keepalive boundary");
+    check("auth-offline/keepalive-skipped-no-park-no-rotate",
+      boundaries("tOffKa")[0]?.status === "completed" &&
+      perrors("tOffKa").length === 0 &&
+      replaced("tOffKa").length === 0 &&
+      warnings("tOffKa").some((w) => /network was unavailable/iu.test(w.summary ?? "")) &&
+      ledger().accounts.a3?.parkedReason === undefined &&
+      (ledger().accounts.a3?.cooldownUntilMs ?? 0) === 0 &&
+      ledger().conversations[stickyA3Conv] === "a3",
+      `status=${boundaries("tOffKa")[0]?.status} pr=${ledger().accounts.a3?.parkedReason} warn=${warnings("tOffKa").length}`);
+
+    // Network recovers: next real user turn on tOffKa rebuilds and runs on the
+    // preserved `stickyA3Conv` on `a3` with zero context loss.
+    const a3LoadsBeforeRecover = loads("a3").length;
+    turn(1104, "tOffKa", "network is back");
+    await waitFor(() => boundaries("tOffKa").length === 2 && boundaries("tOffKa")[1]?.status === "completed", 25000, "tOffKa recovered turn");
+    check("auth-offline/recovers-same-session-after-offline-keepalive",
+      replaced("tOffKa").length === 0 &&
+      loads("a3").length >= a3LoadsBeforeRecover + 1 &&
+      loads("a3").at(-1)?.params?.sessionId === stickyA3Conv,
+      `loadsDelta=${loads("a3").length - a3LoadsBeforeRecover}`);
+
+    // A2: Real user turn while STILL offline fails with an honest network
+    // message (never `acp-shim.mjs --login`, never parks or rotates `a3`).
+    setControl({ loadFailByLabel: { a3: ["auth-network", "auth-network"] } });
+    threadReqIds.tOffUser = 1106;
+    resume(1106, "tOffUser", stickyA3Conv);
+    await waitFor(() => replies(1106).length === 1, 20000, "tOffUser resume");
+    turn(1107, "tOffUser", "user prompt while wifi is down");
+    await waitFor(() => replies(1107).length === 1, 20000, "tOffUser turn reply");
+    const offUserErr = replies(1107)[0]?.error?.message ?? "";
+    check("auth-offline/user-turn-honest-network-error",
+      Boolean(replies(1107)[0]?.error) &&
+      /network error/iu.test(offUserErr) &&
+      !/acp-shim\.mjs/iu.test(offUserErr) &&
+      ledger().accounts.a3?.parkedReason === undefined &&
+      replaced("tOffUser").length === 0,
+      offUserErr.slice(0, 160));
+
+    // A3: Genuine `auth-dead` on `thread/resume` (even right after `a3` had an
+    // earlier offline log from another PID!) parks `a3` (`auth-dead`) and
+    // rotates immediately to #1 priority `a1` (not stuck on `a3`!).
+    setControl({ loadFailByLabel: { a3: ["auth-dead"] } });
+    threadReqIds.tAuthRes = 1110;
+    resume(1110, "tAuthRes", stickyA3Conv);
+    await waitFor(() => replies(1110).length === 1, 20000, "tAuthRes resume");
+    const newAuthResPtid = replies(1110)[0]?.result?.providerThreadId ?? "";
+    turn(1111, "tAuthRes", "run on rattle #1 after oleg auth died");
+    await waitFor(() => boundaries("tAuthRes").length === 1 && boundaries("tAuthRes")[0]?.status === "completed", 25000, "tAuthRes turn");
+    check("authdead-init/resume-parks-and-rotates-to-priority-1",
+      !replies(1110)[0]?.error &&
+      ledger().accounts.a3?.parkedReason === "auth-dead" &&
+      ledger().conversations[newAuthResPtid] === "a1" &&
+      replaced("tAuthRes").some((m) => m.params?.contextLost === true && /auth_required/iu.test(m.params?.reason ?? "")),
+      `newPtid=${newAuthResPtid} owner=${ledger().conversations[newAuthResPtid]} a3pr=${ledger().accounts.a3?.parkedReason}`);
+
+    // A4: Genuine `auth-dead` on `thread/start` parks #1 `a1` and transparently
+    // lands the new session on #2 `a2`.
+    setControl({ loadFailByLabel: {}, startFailByLabel: { a1: ["auth-dead"] } });
+    threadReqIds.tAuthStart = 1114;
+    start(1114, "tAuthStart");
+    await waitFor(() => replies(1114).length === 1, 20000, "tAuthStart start");
+    const authStartPtid = replies(1114)[0]?.result?.providerThreadId ?? "";
+    check("authdead-init/start-parks-and-falls-through-to-priority-2",
+      !replies(1114)[0]?.error &&
+      ledger().accounts.a1?.parkedReason === "auth-dead" &&
+      ledger().conversations[authStartPtid] === "a2",
+      `ptid=${authStartPtid} owner=${ledger().conversations[authStartPtid]} a1pr=${ledger().accounts.a1?.parkedReason}`);
+
+    // A5: When no sibling is free on `auth-dead` at session init, the refusal
+    // names `agy --gemini-dir ... login --no-browser` and NEVER leaks `acp-shim.mjs`.
+    {
+      const lAll = ledger();
+      lAll.accounts.a1 = { cooldownUntilMs: Date.now() + 86_400_000, lastUsedMs: Date.now(), lastError: "dead", parkedReason: "auth-dead", priority: 4 };
+      lAll.accounts.a3 = { cooldownUntilMs: Date.now() + 86_400_000, lastUsedMs: Date.now(), lastError: "dead", parkedReason: "auth-dead", priority: 2 };
+      lAll.accounts.a4 = { cooldownUntilMs: Date.now() + 86_400_000, lastUsedMs: Date.now(), lastError: "dead", parkedReason: "auth-dead", priority: 1 };
+      lAll.accounts.a2 = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 3 };
+      writeShared(lAll);
+    }
+    setControl({ startFailByLabel: { a2: ["auth-dead"] } });
+    threadReqIds.tAuthExhausted = 1116;
+    start(1116, "tAuthExhausted");
+    await waitFor(() => replies(1116).length === 1, 20000, "tAuthExhausted start");
+    const authExhErr = replies(1116)[0]?.error?.message ?? "";
+    check("authdead-init/all-dead-clean-login-hint-no-shim",
+      Boolean(replies(1116)[0]?.error) &&
+      /agy --gemini-dir .* login --no-browser/iu.test(authExhErr) &&
+      !/acp-shim\.mjs/iu.test(authExhErr),
+      authExhErr.slice(0, 160));
+
+    setControl({ startFailByLabel: {}, loadFailByLabel: {}, modeByLabel: {} });
+    resetAcpPool();
+  }
 }
 
 process.stdout.write = originalWrite;

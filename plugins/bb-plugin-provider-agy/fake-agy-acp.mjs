@@ -79,6 +79,31 @@ const quotaMsg =
   "Quota exhausted for this account; retry later. Resets in 0h0m4s.";
 const ineligibleMsg = "This account is not eligible for Antigravity. Verify your account. https://accounts.google.com/v3/signin/continue?fake=acp";
 
+function writeFakeAcpServerLog(lines) {
+  if (!geminiDir) return;
+  const logDir = join(geminiDir, "antigravity-cli", "log");
+  mkdirSync(logDir, { recursive: true });
+  const file = join(logDir, `acp-server-20261216_185452-${process.pid}.log`);
+  writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+}
+
+function writeFakeAuthDeadLog() {
+  writeFakeAcpServerLog([
+    "I1216 18:54:52.290409     231 keyring.go:60] keyringAuth: loaded token, expiry=2026-12-16 18:32:52 +0800 WITA expired=true",
+    "W1216 18:54:52.310474     231 browser.go:402] token refresh failed: oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"",
+    "I1216 18:54:52.310543      84 boot.go:103] Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+  ]);
+}
+
+function writeFakeAuthNetworkLog() {
+  writeFakeAcpServerLog([
+    "I1216 18:54:52.290409     231 keyring.go:60] keyringAuth: loaded token, expiry=2026-12-16 18:32:52 +0800 WITA expired=true",
+    "W1216 18:54:52.310474     231 browser.go:402] token refresh failed due to network error: Post \"https://oauth2.googleapis.com/token\": dial tcp: lookup oauth2.googleapis.com: no such host",
+    "W1216 18:54:52.310512     231 keyring.go:71] keyringAuth: token validation failed due to network error (token may still be valid): Post \"https://oauth2.googleapis.com/token\": dial tcp: lookup oauth2.googleapis.com: no such host",
+    "I1216 18:54:52.310543      84 boot.go:103] Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+  ]);
+}
+
 const out = (v) => process.stdout.write(`${JSON.stringify(v)}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const envRecord = {};
@@ -337,6 +362,12 @@ async function runPrompt(id, text) {
     return;
   }
   if (mode === "auth-dead") {
+    writeFakeAuthDeadLog();
+    out({ jsonrpc: "2.0", id, error: { code: 401, message: "Authentication required" } });
+    return;
+  }
+  if (mode === "auth-network") {
+    writeFakeAuthNetworkLog();
     out({ jsonrpc: "2.0", id, error: { code: 401, message: "Authentication required" } });
     return;
   }
@@ -618,6 +649,16 @@ rlFake.on("line", (line) => {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "This service has been disabled in this account for violation of Terms of Service." } });
         return;
       }
+      if (startFail === "auth-dead") {
+        writeFakeAuthDeadLog();
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+        return;
+      }
+      if (startFail === "auth-network") {
+        writeFakeAuthNetworkLog();
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+        return;
+      }
       if (startFail) {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `injected session/new failure (${startFail})` } });
         return;
@@ -640,6 +681,16 @@ rlFake.on("line", (line) => {
       }
       if (loadFail === "tos") {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "This service has been disabled in this account for violation of Terms of Service." } });
+        return;
+      }
+      if (loadFail === "auth-dead") {
+        writeFakeAuthDeadLog();
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+        return;
+      }
+      if (loadFail === "auth-network") {
+        writeFakeAuthNetworkLog();
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
         return;
       }
       if (loadFail) {

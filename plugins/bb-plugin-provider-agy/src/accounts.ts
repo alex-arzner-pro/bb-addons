@@ -15,11 +15,16 @@
  * bridge restarts in accounts-state.json.
  */
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -1305,6 +1310,142 @@ const AUTH_DEAD_PATTERN =
 
 export function isAuthDead(message: string): boolean {
   return AUTH_DEAD_PATTERN.test(message);
+}
+
+/**
+ * Signatures of an offline / DNS / transport failure while `agy` tries to
+ * refresh an expired 1-hour OAuth access token (`browser.go:402` /
+ * `keyring.go:71`: "token refresh failed due to network error",
+ * "token validation failed due to network error (token may still be valid)"),
+ * which `boot.go:103` surfaces on the ACP wire as `auth_required`.
+ * Must NEVER park or rotate the account as `auth-dead`: the refresh token on
+ * disk is still valid, only the host network/DNS is temporarily unreachable.
+ */
+const AUTH_REFRESH_NETWORK_PATTERN =
+  /token (?:refresh|validation) failed due to network error|oauth2\.googleapis\.com[^\n]*(?:dial tcp|no such host|network is unreachable|connection refused|connection reset|i\/o timeout|tls handshake timeout|context deadline exceeded|temporary failure in name resolution|enotfound|econnrefused|etimedout|enetunreach|ehostunreach)/iu;
+
+export function isAuthRefreshNetworkError(message: string): boolean {
+  return AUTH_REFRESH_NETWORK_PATTERN.test(message);
+}
+
+const ACP_SERVER_LOG_TAIL_BYTES = 24 * 1024;
+const ACP_SERVER_LOG_RECENT_WINDOW_MS = 30_000;
+
+function readFileTailUtf8(filePath: string, maxBytes: number): string | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const size = fstatSync(fd).size;
+    if (size <= 0) {
+      return "";
+    }
+    const readLen = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(readLen);
+    const bytes = readSync(fd, buf, 0, readLen, size - readLen);
+    return bytes > 0 ? buf.subarray(0, bytes).toString("utf8") : "";
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function extractAuthRefreshNetworkLine(logTail: string): string | null {
+  if (!isAuthRefreshNetworkError(logTail)) {
+    return null;
+  }
+  const lines = logTail.split(/\r?\n/u);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]?.trim() ?? "";
+    if (line.length > 0 && isAuthRefreshNetworkError(line)) {
+      return line.slice(0, 300);
+    }
+  }
+  return "token refresh failed due to network error";
+}
+
+/**
+ * Inspect `<geminiDir>/antigravity-cli/log/acp-server-*.log` for a fresh
+ * OAuth token-refresh network error written by the `agy acp` process that
+ * just answered `auth_required`. When `childPid` matches an `acp-server-*-<pid>.log`
+ * file on disk, only that exact child's log is checked so a sibling session's
+ * earlier offline log cannot mask a real `invalid_grant` once network returns.
+ */
+export function recentAgyAuthNetworkError(
+  geminiDir: string | null | undefined,
+  options: {
+    childPid?: number | null;
+    nowMs?: number;
+    maxAgeMs?: number;
+  } = {},
+): string | null {
+  if (typeof geminiDir !== "string" || geminiDir.length === 0) {
+    return null;
+  }
+  const logDir = join(geminiDir, "antigravity-cli", "log");
+  let entries: string[];
+  try {
+    entries = readdirSync(logDir).filter(
+      (name) => name.startsWith("acp-server-") && name.endsWith(".log"),
+    );
+  } catch {
+    return null;
+  }
+  if (entries.length === 0) {
+    return null;
+  }
+  const pid =
+    typeof options.childPid === "number" &&
+    Number.isInteger(options.childPid) &&
+    options.childPid > 0
+      ? options.childPid
+      : null;
+  if (pid !== null) {
+    const suffix = `-${String(pid)}.log`;
+    const pidMatches = entries.filter((name) => name.endsWith(suffix));
+    if (pidMatches.length > 0) {
+      for (const name of pidMatches) {
+        const tail = readFileTailUtf8(
+          join(logDir, name),
+          ACP_SERVER_LOG_TAIL_BYTES,
+        );
+        if (tail !== null) {
+          const hit = extractAuthRefreshNetworkLine(tail);
+          if (hit !== null) {
+            return hit;
+          }
+        }
+      }
+      return null;
+    }
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const maxAgeMs = options.maxAgeMs ?? ACP_SERVER_LOG_RECENT_WINDOW_MS;
+  const recent: { path: string; mtimeMs: number }[] = [];
+  for (const name of entries) {
+    const full = join(logDir, name);
+    try {
+      const mtimeMs = statSync(full).mtimeMs;
+      if (mtimeMs >= nowMs - maxAgeMs) {
+        recent.push({ path: full, mtimeMs });
+      }
+    } catch {}
+  }
+  recent.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const item of recent.slice(0, 2)) {
+    const tail = readFileTailUtf8(item.path, ACP_SERVER_LOG_TAIL_BYTES);
+    if (tail !== null) {
+      const hit = extractAuthRefreshNetworkLine(tail);
+      if (hit !== null) {
+        return hit;
+      }
+    }
+  }
+  return null;
 }
 
 /** Extract one eligibility diagnostic, excluding earlier quota/tool chatter. */
