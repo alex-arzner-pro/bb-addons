@@ -2311,33 +2311,41 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     return true;
   };
-  /** custom-roles §10.3 п.8: the local final — HEAD of the round's copy is
-   * read ONCE, gated, and that same SHA becomes the result. */
+  interface LocalRoundHead {
+    envPath: string;
+    headSha: string;
+    branchName?: string | null;
+  }
+  /** custom-roles §10.3 п.8: HEAD of the round copy, read once next to
+   * the spec-round check; the same SHA is gated and then recorded. */
+  const readLocalRoundHead = async (row: DelegationRow): Promise<LocalRoundHead | null> => {
+    if (!deps.round || !row.thread_id) return null;
+    try {
+      const env = await deps.round.environment(row.thread_id);
+      const envPath = env?.path ?? undefined;
+      if (!envPath) return null;
+      const headSha = (await deps.round.git(envPath, ["rev-parse", "HEAD"])).trim();
+      return SHA40_RE.test(headSha) ? { envPath, headSha, branchName: env?.branchName ?? null } : null;
+    } catch {
+      return null;
+    }
+  };
   const localRolePackGate = async (
     row: DelegationRow,
+    preRead?: LocalRoundHead | null,
   ): Promise<{ ok: true; verifiedSha: string } | { ok: false; violations: RolePackViolation[] }> => {
     const anchor = row.role_pack_base_sha ?? "";
     const unverifiable = {
       ok: false as const,
       violations: [{ commit: anchor, path: "", reason: "unverifiable" as const }],
     };
-    if (!deps.round || !row.thread_id) return unverifiable;
-    let envPath: string | undefined;
-    let head = "";
-    try {
-      const env = await deps.round.environment(row.thread_id);
-      envPath = env?.path ?? undefined;
-      if (!envPath) return unverifiable;
-      head = (await deps.round.git(envPath, ["rev-parse", "HEAD"])).trim();
-    } catch {
-      return unverifiable;
-    }
-    if (!SHA40_RE.test(head)) return unverifiable;
+    const local = preRead === undefined ? await readLocalRoundHead(row) : preRead;
+    if (!local) return unverifiable;
     const res = await verifyRolePackPathsRange(
-      { repoPath: envPath, row: rolePackPinOf(row), rev: rolePackRevOf(row), resultSha: head },
+      { repoPath: local.envPath, row: rolePackPinOf(row), rev: rolePackRevOf(row), resultSha: local.headSha },
       rolePackGateDeps(),
     );
-    return res.ok ? { ok: true, verifiedSha: head } : { ok: false, violations: res.violations };
+    return res.ok ? { ok: true, verifiedSha: local.headSha } : { ok: false, violations: res.violations };
   };
 
   const isAuditorDelegationRow = (
@@ -2909,6 +2917,14 @@ export function createWatchdog(deps: WatchdogDeps) {
         });
       },
       onResult: (res) => {
+        if (!res.ok && res.kind === "role-path-violation") {
+          // custom-roles §10.3 п.9: a checkpoint advances nothing; the
+          // final re-checks the same commits, but the violation is journaled.
+          log.warn?.(
+            `orchestrator: remote checkpoint #${delegationId}: role-path-violation: ` +
+              rolePackViolationSummary(res.violations ?? []),
+          );
+        }
         if (!res.ok && res.kind === "stale-epoch") {
           if (remoteCheckpointLoops.get(delegationId) === handle) {
             remoteCheckpointLoops.delete(delegationId);
@@ -4067,21 +4083,34 @@ export function createWatchdog(deps: WatchdogDeps) {
    * only a proven `isCodePath` blocks acceptance. */
   const specRoundCodePaths = async (
     row: DelegationRow,
+    opts?: { localHead?: LocalRoundHead | null },
   ): Promise<{ checked: boolean; codePaths: string[] }> => {
     // §6.2 п.1, §6.2 п.4 (PLUG-486): remote spec rounds run `specRoundCodePaths`
     // inside `pullRemoteDelegationIntoQuarantine` against the canonical repo.
     if (isRemoteDelegationRow(row)) return { checked: false, codePaths: [] };
     if (!deps.round || !row.thread_id) return { checked: false, codePaths: [] };
     try {
-      const env = await deps.round.environment(row.thread_id);
-      if (!env?.path) return { checked: false, codePaths: [] };
-      const git = (args: string[]) => deps.round!.git(env.path!, args);
+      let envPath: string | undefined;
+      let envBranchName: string | null | undefined;
+      let headRef = "HEAD";
+      if (opts?.localHead !== undefined) {
+        if (!opts.localHead) return { checked: false, codePaths: [] };
+        envPath = opts.localHead.envPath;
+        envBranchName = opts.localHead.branchName;
+        headRef = opts.localHead.headSha;
+      } else {
+        const env = await deps.round.environment(row.thread_id);
+        envPath = env?.path ?? undefined;
+        envBranchName = env?.branchName;
+      }
+      if (!envPath) return { checked: false, codePaths: [] };
+      const git = (args: string[]) => deps.round!.git(envPath!, args);
       const branch = await git(["symbolic-ref", "--short", "HEAD"])
         .then((x) => x.trim())
         .catch(() => null);
       let start = row.continue_from?.trim() || null;
       if (!start) {
-        const ref = (branch ?? env.branchName)?.trim();
+        const ref = (branch ?? envBranchName)?.trim();
         if (ref) {
           const reflog = await git([
             "log",
@@ -4107,13 +4136,13 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
       };
       if (start) {
-        addLines(await git(["diff", "--name-only", `${start}..HEAD`]));
+        addLines(await git(["diff", "--name-only", `${start}..${headRef}`]));
         addLines(await git([
           "log",
           "--no-merges",
           "--name-only",
           "--pretty=format:",
-          `${start}..HEAD`,
+          `${start}..${headRef}`,
         ]));
       } else {
         addLines(await git([
@@ -4121,7 +4150,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           "--no-commit-id",
           "--name-only",
           "-r",
-          "HEAD",
+          headRef,
         ]));
       }
       return {
@@ -5245,11 +5274,19 @@ ${specNextStep}` : ""),
         return;
       }
 
+      // custom-roles §10.3 п.8: in a pinned local final HEAD is read ONCE
+      // here and serves both the spec-path check and the role-pack gate.
+      const pinnedLocalHead =
+        row.role_pack_rev != null ? await readLocalRoundHead(row) : undefined;
+
       // §35.8 п.6: a spec writer never gets a code diff accepted. The
       // check runs before the conditional `done` transition, so neither
       // `result_sha` nor the autoFallback chain can credit the round.
       if (isSpecOnlyRound) {
-        const specDiff = await specRoundCodePaths(row);
+        const specDiff = await specRoundCodePaths(
+          row,
+          row.role_pack_rev != null ? { localHead: pinnedLocalHead ?? null } : undefined,
+        );
         if (specDiff.codePaths.length > 0) {
           const files = specDiff.codePaths.slice(0, 5).join(", ");
           let moved = false;
@@ -5281,7 +5318,7 @@ ${specNextStep}` : ""),
       // read once, gated BEFORE `done` / verdict / result; that SHA is the
       // result (HEAD is not re-read afterwards).
       if (row.role_pack_rev != null) {
-        const gate = await localRolePackGate(row);
+        const gate = await localRolePackGate(row, pinnedLocalHead ?? null);
         if (!gate.ok) {
           await rolePathViolationFinal(row, gate.violations);
           return;
@@ -5631,9 +5668,7 @@ ${specNextStep}` : ""),
         // thread without a pack keeps its behavior (PLUG-539 «не менять»);
         // the read side (§9 п.2) still resets a non-root built-in row.
         const dto = await getFailoverThread(target);
-        const targetRow = store.threadRole(target);
-        if (!dto || dto.parentThreadId != null || store.byThreadId(target) || store.helperByThreadId(target) ||
-            targetRow?.source === "delegate") {
+        if (!dto || dto.parentThreadId != null || store.byThreadId(target) || store.helperByThreadId(target)) {
           await blockCoordinatorFailover(id, { ...state, targetThreadId: target }, "handoff-failed");
           return;
         }

@@ -660,6 +660,18 @@ export async function pullRemoteDelegationIntoQuarantine(
       if (!pin.ok) return rolePathViolation(pin.violations);
     }
     const pullId = `pull-${input.delegationId}-a${input.epoch}-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const closePullBundle = async (openedPullId: string): Promise<void> => {
+      await input.hostClient
+        .call(
+          "worker-pool.pullBundleClose",
+          { pullId: openedPullId },
+          {
+            hostId: input.hostId,
+            timeoutMs: WORKER_POOL_RPC_TIMEOUTS.pullBundleCloseMs,
+          },
+        )
+        .catch(() => {});
+    };
 
     let snap: {
       protocolVersion: number;
@@ -718,15 +730,20 @@ export async function pullRemoteDelegationIntoQuarantine(
     // custom-roles §10.3 п.8: the MEASURED head decides before the error
     // classification — commits the server never received are never counted.
     if (rolePack && typeof snap.headSha === "string" && SHA40_RE.test(snap.headSha)) {
-      if (rolePack.rev?.git_mode === "none" && snap.headSha !== rolePack.anchor) {
-        return rolePathViolation([{ commit: snap.headSha, path: "", reason: "commit-forbidden" }]);
-      }
-      if (
-        rolePack.rev?.git_mode !== "none" &&
-        !snap.ok &&
-        snap.headSha !== (lastPulledSha ?? rolePack.anchor)
-      ) {
-        return rolePathViolation([{ commit: snap.headSha, path: "", reason: "unverifiable" }]);
+      const measuredViolation =
+        rolePack.rev?.git_mode === "none" && snap.headSha !== rolePack.anchor
+          ? rolePathViolation([{ commit: snap.headSha, path: "", reason: "commit-forbidden" }])
+          : rolePack.rev?.git_mode !== "none" &&
+              !snap.ok &&
+              snap.headSha !== (lastPulledSha ?? rolePack.anchor)
+            ? rolePathViolation([{ commit: snap.headSha, path: "", reason: "unverifiable" }])
+            : null;
+      if (measuredViolation) {
+        // custom-roles §10.3 п.8: the measured head may refuse a snapshot
+        // whose bundle session is already open — close it exactly as the
+        // regular refusal path does.
+        if (snap.hasBundle) await closePullBundle(snap.pullId || pullId);
+        return measuredViolation;
       }
     }
 
@@ -1278,16 +1295,7 @@ export async function pullRemoteDelegationIntoQuarantine(
       };
     } finally {
       if (openedPullId) {
-        await input.hostClient
-          .call(
-            "worker-pool.pullBundleClose",
-            { pullId: openedPullId },
-            {
-              hostId: input.hostId,
-              timeoutMs: WORKER_POOL_RPC_TIMEOUTS.pullBundleCloseMs,
-            },
-          )
-          .catch(() => {});
+        await closePullBundle(openedPullId);
       }
       if (tmpBundlePath) {
         await fsp.rm(tmpBundlePath, { force: true }).catch(() => {});

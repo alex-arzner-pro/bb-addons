@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeTempDir } from "./helpers/temp.js";
 import test from "node:test";
@@ -24,6 +25,7 @@ import {
   type WatchdogThreadEvent,
 } from "../src/watchdog.js";
 import { createT } from "../src/i18n/index.js";
+import { WORKER_POOL_PROTOCOL_VERSION } from "../src/worker-pool-contract.js";
 
 const POLICY = JSON.stringify({
   version: 1,
@@ -96,6 +98,9 @@ function makeHarness(
     enqueue?: WatchdogDeps["enqueue"];
     /** PLUG-539: role pack gate seam (git spy / clean env). */
     rolePackGate?: WatchdogDeps["rolePackGate"];
+    /** Remote-worker final tests. */
+    workerPoolHealth?: WatchdogDeps["workerPoolHealth"];
+    resolveRepoRoot?: WatchdogDeps["resolveRepoRoot"];
   } = {},
 ) {
   const db = opts.db ?? new Database(":memory:");
@@ -438,6 +443,8 @@ function makeHarness(
     ...(opts.workGraphMode ? { workGraphMode: opts.workGraphMode } : {}),
     ...(opts.fs ? { fs: opts.fs } : {}),
     ...(opts.rolePackGate ? { rolePackGate: opts.rolePackGate } : {}),
+    ...(opts.workerPoolHealth ? { workerPoolHealth: opts.workerPoolHealth } : {}),
+    ...(opts.resolveRepoRoot ? { resolveRepoRoot: opts.resolveRepoRoot } : {}),
     enqueue,
     now: () => nowVal,
     log: { warn: (m) => warns.push(m), info: () => {}, error: () => {} },
@@ -8133,6 +8140,35 @@ test("§35.8 spec executor with a docs-only diff completes normally", async () =
   assert.doesNotMatch(fresh.setup_errors ?? "", /spec-code-violation/);
 });
 
+
+test("PLUG-539 (CR5) a pinned local spec round reads HEAD once for the spec check and the gate", async () => {
+  const repo = makeSpecRepo("docs/specs/new.md");
+  const anchor = git(repo, ["rev-parse", "HEAD~1"]);
+  const baseRound = roundDeps(repo);
+  let headReads = 0;
+  const h = makeHarness({
+    round: {
+      environment: baseRound.environment,
+      git: async (r, args) => {
+        if (args.length === 2 && args[0] === "rev-parse" && args[1] === "HEAD") headReads++;
+        return baseRound.git(r, args);
+      },
+    },
+    rolePackGate: { env: gateEnv() },
+  });
+  const row = h.insertActive({ threadId: "thr_spec", level: "spec", route: "simple" });
+  await pinRolePack(h, row.id, { extends: "executor", git: "docs-only" }, anchor);
+  h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  h.eventLog.set("thr_spec", [
+    ev(1, "turn/started", T0),
+    ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+  ]);
+  await idleOnce(h, "thr_spec", 2);
+  assert.equal(h.store.get(row.id)?.status, "done");
+  assert.equal(headReads, 1);
+});
+
 test("§5.4/§15.2: failed on autoFallback=false writes chain-exhausted in the same UPDATE without reissue-decision-pending", async () => {
   const h = makeHarness();
   const row = h.insertActive({
@@ -8373,6 +8409,167 @@ test("PLUG-534 (H2) §16.5 compaction reminder includes recovery hint in ru and 
 });
 
 // ── PLUG-539: role packs at the round final (custom-roles §8 п.4, §10.3) ──
+
+
+
+// ── PLUG-539 CR5: the pinned remote final through finalizeRemoteRolePackRound ──
+
+function makeBundle(repo: string, anchor: string): { path: string; bytes: Buffer; sha256: string } {
+  const path = join(makeTempDir("remote-bundle-"), "round.bundle");
+  git(repo, ["bundle", "create", path, "HEAD", `^${anchor}`]);
+  const bytes = readFileSync(path);
+  return { path, bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+function fakeRemotePullHost(input: { headSha: string; bundle?: { bytes: Buffer; sha256: string }; dirty?: boolean }) {
+  const methods: string[] = [];
+  const client = {
+    call: async (method: string, payload?: { offset?: number; maxBytes?: number }) => {
+      methods.push(method);
+      if (method === "worker-pool.pullSnapshot") {
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          hasBundle: Boolean(input.bundle),
+          pullId: "pull-test",
+          headSha: input.headSha,
+          branchName: "bb/round",
+          bundleRef: "HEAD",
+          dirty: Boolean(input.dirty),
+          dirtyFiles: [],
+          dirtyTruncated: false,
+          ...(input.bundle
+            ? { totalBytes: input.bundle.bytes.length, totalSha256: input.bundle.sha256 }
+            : {}),
+          sandboxBootId: "boot-test",
+        };
+      }
+      if (method === "worker-pool.pullBundleChunk") {
+        const offset = payload?.offset ?? 0;
+        const maxBytes = payload?.maxBytes ?? 64 * 1024;
+        const bytes = input.bundle?.bytes ?? Buffer.alloc(0);
+        const chunk = bytes.subarray(offset, offset + maxBytes);
+        return {
+          protocolVersion: WORKER_POOL_PROTOCOL_VERSION,
+          ok: true,
+          offset,
+          dataBase64: chunk.toString("base64"),
+          eof: offset + chunk.length >= bytes.length,
+        };
+      }
+      if (method === "worker-pool.pullBundleClose") return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, closed: true };
+      // fence/cleanup are best-effort in the final path.
+      return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, fenced: true, killedPids: [], cleaned: true };
+    },
+  };
+  return { client, methods };
+}
+
+function fakeWorkerPool(hostClient: unknown, cacheRoot: string): WatchdogDeps["workerPoolHealth"] {
+  return {
+    getHostClient: () => hostClient,
+    getNodeByHostId: () => ({
+      node: { id: "node_w", hostId: "host_w", cacheRoot },
+      state: "healthy",
+      sandboxBootId: "boot-test",
+    }),
+    getConfig: () => ({ enabled: true, bundleMaxBytes: 8 << 20 }),
+    reportNodeFailure: () => {},
+    releaseDelegateSlot: () => {},
+    getMonotonicNowMs: () => 0,
+  } as never;
+}
+
+async function insertPinnedRemoteRow(
+  h: ReturnType<typeof makeHarness>,
+  input: { anchor: string; fm: { extends: string; git: string; allowedPaths?: string[] }; threadId?: string },
+) {
+  const row = h.insertActive({ threadId: input.threadId ?? "thr_e1", route: "simple" });
+  h.store.allocateRemoteEpoch({
+    taskKey: row.task_key,
+    delegationId: row.id,
+    hostId: "host_w",
+    nodeId: "node_w",
+    baseSha: input.anchor,
+    workspacePath: "/remote/work",
+    bootId: "boot-test",
+  });
+  const revId = await pinRolePack(h, row.id, input.fm, input.anchor);
+  return { row: h.store.get(row.id)!, revId };
+}
+
+function idleRemoteFinalEvents(h: ReturnType<typeof makeHarness>, threadId = "thr_e1") {
+  h.threadDtos.set(threadId, dto(threadId, "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  h.eventLog.set(threadId, [
+    ev(1, "turn/started", T0),
+    ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+  ]);
+}
+
+test("PLUG-539 (CR5) remote docs-only final with a new bundle passes end-to-end and records the promoted round", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  mkdirSync(join(repo, "docs"), { recursive: true });
+  writeFileSync(join(repo, "docs", "remote.md"), "remote docs\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "remote docs"]);
+  const headSha = git(repo, ["rev-parse", "HEAD"]);
+  const bundle = makeBundle(repo, anchor);
+  const host = fakeRemotePullHost({ headSha, bundle });
+  const h = makeHarness({
+    workerPoolHealth: fakeWorkerPool(host.client, makeTempDir("remote-cache-")),
+    resolveRepoRoot: async () => repo,
+    rolePackGate: { env: gateEnv() },
+  });
+  const { row } = await insertPinnedRemoteRow(h, {
+    anchor,
+    fm: { extends: "executor", git: "docs-only" },
+  });
+  h.outputs.set("thr_e1", "remote report");
+  idleRemoteFinalEvents(h);
+  await idleOnce(h, "thr_e1", 2);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "done");
+  assert.equal(fresh.result_sha, headSha);
+  assert.equal(fresh.result_commits, 1);
+  assert.equal(fresh.result_branch, "bb/plug-1-thr_e1/a1");
+  assert.equal(git(repo, ["rev-parse", fresh.result_branch!]), headSha);
+  assert.ok(host.methods.includes("worker-pool.pullBundleChunk"));
+  assert.ok(host.methods.includes("worker-pool.pullBundleClose"));
+});
+
+test("PLUG-539 (CR5) remote docs-only final without a bundle refuses a broken checkpoint through the final path", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  writeFileSync(join(repo, "broken.ts"), "export {};\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "broken checkpoint"]);
+  const brokenSha = git(repo, ["rev-parse", "HEAD"]);
+  const host = fakeRemotePullHost({ headSha: brokenSha });
+  const h = makeHarness({
+    workerPoolHealth: fakeWorkerPool(host.client, makeTempDir("remote-cache-")),
+    resolveRepoRoot: async () => repo,
+    rolePackGate: { env: gateEnv() },
+  });
+  const { row } = await insertPinnedRemoteRow(h, {
+    anchor,
+    fm: { extends: "executor", git: "docs-only" },
+  });
+  const promotedBranch = "bb/plug-1-thr_e1/a1";
+  git(repo, ["update-ref", `refs/heads/${promotedBranch}`, brokenSha]);
+  h.db.prepare("UPDATE task_remote_epochs SET last_pulled_sha = ?, promoted_branch = ? WHERE task_key = ?")
+    .run(brokenSha, promotedBranch, row.task_key);
+  idleRemoteFinalEvents(h);
+  await idleOnce(h, "thr_e1", 2);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "failed");
+  assert.match(fresh.setup_errors ?? "", /excluded:role-path-violation/);
+  assert.match(fresh.setup_errors ?? "", /broken\.ts/);
+  assert.equal(fresh.result_sha ?? null, null);
+  assert.equal(h.store.delegationsByTask(row.task_key).length, 1, "no reissue");
+  assert.ok(!host.methods.includes("worker-pool.pullBundleChunk"), "no new bundle is requested or consumed");
+});
 
 async function pinRolePack(
   h: ReturnType<typeof makeHarness>,

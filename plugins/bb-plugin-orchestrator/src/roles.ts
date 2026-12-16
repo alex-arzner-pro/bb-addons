@@ -578,18 +578,18 @@ export function delegationRoleBinding(
 }
 
 /** custom-roles §9: may this thread hold the `orchestrator` archetype —
- * no parent, no executor delegation, no helper row, not delegate-sourced.
+ * no parent, no executor delegation, no helper row. `thread_roles.source`
+ * is deliberately not a part of the condition (§9 п.7).
  * The hook-side check works on facts and the synchronous probes. */
 export function coordinatorAllowedByFacts(
   threadId: string,
   parentThreadId: string | null | undefined,
-  probes: Pick<RoleDecisionProbes, "byThreadId" | "helperByThreadId" | "threadRole">,
+  probes: Pick<RoleDecisionProbes, "byThreadId" | "helperByThreadId">,
 ): boolean {
   return (
     parentThreadId == null &&
     !probes.byThreadId?.(threadId) &&
-    !probes.helperByThreadId?.(threadId) &&
-    probes.threadRole(threadId)?.source !== "delegate"
+    !probes.helperByThreadId?.(threadId)
   );
 }
 

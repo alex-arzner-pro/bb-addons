@@ -228,9 +228,9 @@ export function effectiveRoleId(
     return NO_ROLE;
   }
   // custom-roles §9 п.2 (PLUG-539): an `orchestrator` row on a thread that
-  // fails the §9 condition — a parent, an executor delegation, a helper
-  // row or a delegate-sourced row — reads as `none` (lazy write, which
-  // also clears the binding). Added with «or» to the rule above.
+  // fails the §9 condition — a parent, an executor delegation or a helper
+  // row — reads as `none` (lazy write, which also clears the binding).
+  // Added with «or» to the rule above.
   if (roleId === "orchestrator" && !coordinatorAllowed(facts, probes)) {
     probes.writeRole?.(facts.threadId, NO_ROLE);
     return NO_ROLE;
@@ -244,14 +244,13 @@ export function effectiveRoleId(
 /** custom-roles §9: the coordinator condition on the read side. */
 export function coordinatorAllowed(
   facts: Pick<ThreadFacts, "threadId" | "parentThreadId">,
-  probes: Pick<ExecutorProbes, "delegationByThreadId" | "helperByThreadId" | "roleSourceByThreadId">,
+  probes: Pick<ExecutorProbes, "delegationByThreadId" | "helperByThreadId">,
 ): boolean {
   return (
     facts.parentThreadId == null &&
     // Partial probe fixtures (and older callers) may omit the lookup.
     !probes.delegationByThreadId?.(facts.threadId) &&
-    !probes.helperByThreadId?.(facts.threadId) &&
-    probes.roleSourceByThreadId?.(facts.threadId) !== "delegate"
+    !probes.helperByThreadId?.(facts.threadId)
   );
 }
 

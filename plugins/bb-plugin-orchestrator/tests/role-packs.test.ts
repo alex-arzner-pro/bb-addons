@@ -377,7 +377,7 @@ test("PLUG-539 (CR2) thread_roles.role stays a built-in id; orchestrator packs a
   assert.equal(store.threadRole("thr_root")?.role_pack, "coord");
 });
 
-test("PLUG-539 (CR2) setThreadRole refuses the coordinator archetype on parented, delegated, helper and delegate-sourced threads", async () => {
+test("PLUG-539 (CR2) setThreadRole refuses the coordinator archetype on parented, delegated and helper threads; a delegate source alone passes", async () => {
   const { db, store } = makeStore();
   install(store, baseFm({ id: "coord", extends: "orchestrator" }));
   install(store, baseFm({ id: "exec-pack" }));
@@ -394,17 +394,71 @@ test("PLUG-539 (CR2) setThreadRole refuses the coordinator archetype on parented
   insertDelegation(db, store, "thr_deleg");
   store.setThreadRole("thr_helper", "helper", "delegate");
   store.setThreadRole("thr_dsrc", "executor", "delegate");
-  for (const id of ["thr_child", "thr_deleg", "thr_helper", "thr_dsrc"]) {
+  for (const id of ["thr_child", "thr_deleg", "thr_helper"]) {
     for (const role of ["orchestrator", "pack:coord"]) {
       await assert.rejects(rpc.setThreadRole({ threadId: id, role }), (e: { code?: string }) => e.code === "role-not-allowed", `${id} ${role}`);
     }
   }
+  // §9 п.7: `source = "delegate"` itself is not part of anti-nesting —
+  // a root row written by worktree-create or role-set-none may coordinate.
+  assert.deepEqual(await rpc.setThreadRole({ threadId: "thr_dsrc", role: "orchestrator" }), { ok: true });
   await assert.rejects(
     rpc.setThreadRole({ threadId: "thr_deleg", role: "pack:exec-pack" }),
     (e: { code?: string }) => e.code === "role-not-allowed",
   );
   assert.deepEqual(await rpc.setThreadRole({ threadId: "thr_root", role: "pack:coord" }), { ok: true });
   assert.equal(store.threadRole("thr_root")?.role, "orchestrator");
+});
+
+
+test("PLUG-539 (CR2) a legacy orchestrator/delegate row is not lazily reset on configure or threadRole", () => {
+  const { store } = makeStore();
+  store.setThreadRole("thr_legacy", "orchestrator", "delegate");
+  const roleId = effectiveRoleId(
+    { threadId: "thr_legacy", parentThreadId: null, title: null, originPluginId: null, projectId: "proj_a" },
+    probesFor(store),
+  );
+  assert.equal(roleId, "orchestrator");
+  assert.equal(store.threadRole("thr_legacy")?.role, "orchestrator");
+  const view = threadRoleRpc(store).threadRole({ threadId: "thr_legacy" });
+  assert.equal(view.role, "orchestrator");
+  assert.equal(view.base, "orchestrator");
+});
+
+
+test("PLUG-539 (CR2) setThreadRole orders helper/delegation refusals before DTO and uses thread_facts on DTO failure for non-coordinator packs", async () => {
+  const { db, store } = makeStore();
+  install(store, baseFm({ id: "exec-pack" }), "proj_a");
+  install(store, baseFm({ id: "coord", extends: "orchestrator" }));
+  let dtoReads = 0;
+  const rpc = threadRoleRpc(store, {
+    getThread: async () => {
+      dtoReads++;
+      throw new Error("dto unavailable");
+    },
+  });
+  store.setThreadRole("thr_helper", "helper", "delegate");
+  await assert.rejects(
+    rpc.setThreadRole({ threadId: "thr_helper", role: "pack:missing" }),
+    (e: { code?: string }) => e.code === "role-not-allowed",
+  );
+  insertDelegation(db, store, "thr_deleg");
+  await assert.rejects(
+    rpc.setThreadRole({ threadId: "thr_deleg", role: "pack:missing" }),
+    (e: { code?: string }) => e.code === "role-not-allowed",
+  );
+  assert.equal(dtoReads, 0, "helper/delegated refusals do not read the DTO or resolve the pack");
+
+  store.noteThreadSeen("thr_exec", 1, "proj_a", null);
+  assert.deepEqual(await rpc.setThreadRole({ threadId: "thr_exec", role: "pack:exec-pack" }), { ok: true });
+  assert.equal(store.threadRole("thr_exec")?.role, "executor");
+  assert.equal(store.threadRole("thr_exec")?.role_pack, "exec-pack");
+
+  store.noteThreadSeen("thr_coord_root", 1, "proj_a", null);
+  await assert.rejects(
+    rpc.setThreadRole({ threadId: "thr_coord_root", role: "pack:coord" }),
+    (e: { code?: string }) => e.code === "role-not-allowed",
+  );
 });
 
 test("PLUG-539 (CR2) side chats: a parented child gets executor without binding, a root side chat inherits role and binding", () => {

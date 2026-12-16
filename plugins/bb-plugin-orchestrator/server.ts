@@ -760,9 +760,10 @@ export function threadRoleRpc(
       );
       const source = store.threadRole(threadId)?.source ?? null;
       const base = roleId ?? "none";
-      // Without any pack binding the answer is the r34.57 shape.
-      if (!hadPack) return { role: base, source };
-      if (!rev) {
+      // §7.2 п.4: the pack fields are part of the answer shape even
+      // without a binding (`null` each); `role` itself stays the r34.57
+      // built-in token in that case.
+      if (!hadPack || !rev) {
         return { role: base, source, base, rolePackRev: null, rolePackActive: null, rolePackName: null };
       }
       const resolved = resolveRolePack(store, rev.pack_id, projectId);
@@ -853,20 +854,40 @@ export function threadRoleRpc(
       }
       const known = store.threadFacts(threadId);
       let dto: RoleThreadFacts | undefined;
+      let dtoRead = false;
+      let dtoError: unknown;
       const readDto = async () => {
         if (!deps?.getThread) return undefined;
-        try {
-          return await deps.getThread(threadId);
-        } catch (e) {
-          throw new OrchestratorError(
-            "role-not-allowed",
-            `thread ${threadId} could not be read: ${describeError(e)}`,
-          );
+        if (!dtoRead) {
+          dtoRead = true;
+          try {
+            dto = await deps.getThread(threadId);
+          } catch (e) {
+            dtoError = e;
+          }
         }
+        return dto;
       };
-      let resolved: ReturnType<typeof resolveRolePack>;
+      // §7.2 п.5 order: helper first, then a pack on a delegated thread —
+      // both BEFORE pack resolution and any DTO read.
+      if (store.threadRole(threadId)?.role === "helper") {
+        throw new OrchestratorError(
+          "role-not-allowed",
+          "a helper thread's role is plugin-managed — it cannot be changed",
+        );
+      }
+      if (packToken && store.byThreadId(threadId) != null) {
+        throw new OrchestratorError(
+          "role-not-allowed",
+          "a delegated thread cannot take a role pack — the dispatch pins it",
+        );
+      }
+      let resolved: ReturnType<typeof resolveRolePack> | undefined;
       if (packToken) {
-        dto = await readDto();
+        await readDto();
+        // §7.2 п.5: a DTO failure is fatal only for the coordinator
+        // archetype (§9 п.1); other packs fall back to thread_facts for
+        // the project-scoped resolution.
         const project = dto?.projectId ?? known?.projectId ?? null;
         resolved = resolveRolePack(store, role, project);
         if (!resolved) {
@@ -876,35 +897,25 @@ export function threadRoleRpc(
           );
         }
       }
-      // §19.4: a helper thread's role is plugin-managed — the window
-      // renders it disabled, and the RPC refuses it the same way.
-      if (store.threadRole(threadId)?.role === "helper") {
-        throw new OrchestratorError(
-          "role-not-allowed",
-          "a helper thread's role is plugin-managed — it cannot be changed",
-        );
-      }
-      // custom-roles §9 п.5: the round's pack is pinned by the dispatch only.
-      if (resolved && store.byThreadId(threadId) != null) {
-        throw new OrchestratorError(
-          "role-not-allowed",
-          "a delegated thread cannot take a role pack — the dispatch pins it",
-        );
-      }
       const base = resolved ? resolved.extends : role;
       // custom-roles §9 п.1: the coordinator archetype only on a root,
-      // non-delegated, non-helper thread whose row is not delegate-sourced.
+      // non-delegated, non-helper thread.
       if (base === "orchestrator") {
-        dto ??= await readDto();
+        await readDto();
+        if (deps?.getThread && dtoError !== undefined) {
+          throw new OrchestratorError(
+            "role-not-allowed",
+            `thread ${threadId} could not be read: ${describeError(dtoError)}`,
+          );
+        }
         const parentThreadId = dto ? dto.parentThreadId : (known?.parentThreadId ?? null);
         if (!coordinatorAllowed({ threadId, parentThreadId }, rpcRoleProbes(store))) {
           throw new OrchestratorError(
             "role-not-allowed",
-            "only a root thread without a delegation, helper row or dispatch-written role can be a coordinator",
+            "only a root thread without a delegation or helper row can be a coordinator",
           );
         }
       }
-      const previousPack = store.threadRole(threadId)?.role_pack ?? null;
       const pack = resolved ? { packId: resolved.packId, rev: resolved.revId } : null;
       if (dto) {
         store.noteThreadSeen(
@@ -915,9 +926,10 @@ export function threadRoleRpc(
       if (deps?.updatePluginMetadata) {
         const update: { threadId: string; set?: Record<string, unknown>; remove?: string[] } =
           isRoleId(base)
-            ? { threadId, set: pack ? { role: base, rolePack: pack.packId } : { role: base } }
-            : { threadId, remove: ["role"] };
-        if (!pack && previousPack != null) update.remove = [...(update.remove ?? []), "rolePack"];
+            ? pack
+              ? { threadId, set: { role: base, rolePack: pack.packId } }
+              : { threadId, set: { role: base }, remove: ["rolePack"] }
+            : { threadId, remove: ["role", "rolePack"] };
         await deps
           .updatePluginMetadata(update)
           .catch((e) =>
@@ -9168,10 +9180,10 @@ export async function createPlugin(
           // the orchestrator — a freshly spawned BB thread defaults to the
           // executor role, and only the orchestrator qualifies for the
           // worktree binding.
-          // custom-roles §9 (PLUG-539): the owner's root coordinator copy
-          // is written with source "owner" — a "delegate" source would fail
-          // the anti-nesting condition and read as `none`.
-          store.setRoleManual(res.threadId, "orchestrator", "worktree-create", "owner");
+          // custom-roles §9 п.7 (PLUG-539): the owner's root coordinator copy
+          // keeps the historical default source "delegate"; §9 does not read
+          // `thread_roles.source`, so these rows remain valid coordinators.
+          store.setRoleManual(res.threadId, "orchestrator", "worktree-create");
           if (json) {
             return jsonOk({
               ok: true,

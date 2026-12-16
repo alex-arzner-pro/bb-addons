@@ -480,11 +480,19 @@ test("§25: threadRole reads the decided role; no row → none", () => {
   assert.deepEqual(rpc.threadRole({ threadId: "thr_x" }), {
     role: "none",
     source: null,
+    base: "none",
+    rolePackRev: null,
+    rolePackActive: null,
+    rolePackName: null,
   });
   store.setThreadRole("thr_e", "executor", "hook");
   assert.deepEqual(rpc.threadRole({ threadId: "thr_e" }), {
     role: "executor",
     source: "hook",
+    base: "executor",
+    rolePackRev: null,
+    rolePackActive: null,
+    rolePackName: null,
   });
   // a helper row reads back too — the schema is a plain string, the
   // window renders it disabled.
@@ -521,7 +529,7 @@ test("§25: setThreadRole writes source=owner + role.manual; next configure give
   assert.equal(payload.previous, "executor");
   assert.equal(payload.role, "orchestrator");
   assert.equal(payload.actor, "ui");
-  assert.deepEqual(meta, [{ threadId: "thr_t", set: { role: "orchestrator" } }]);
+  assert.deepEqual(meta, [{ threadId: "thr_t", set: { role: "orchestrator" }, remove: ["rolePack"] }]);
   // The very next configure issues the orchestrator tool set.
   const config = buildAgentConfiguration(
     makePluginAgentConfigurationContext({ thread: { id: "thr_t" } }),
@@ -579,7 +587,7 @@ test("§25: setThreadRole refuses non-pickable roles and clears the badge on non
   assert.equal(row.role, "none");
   assert.equal(row.source, "owner");
   assert.equal(store.get(d.id)!.status, "running");
-  assert.deepEqual(meta.at(-1), { threadId: "thr_c", remove: ["role"] });
+  assert.deepEqual(meta.at(-1), { threadId: "thr_c", remove: ["role", "rolePack"] });
 });
 
 test("§25 п.4: every role text carries the owner-only role-change line", () => {

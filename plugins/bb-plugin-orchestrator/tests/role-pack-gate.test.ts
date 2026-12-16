@@ -15,6 +15,7 @@ import {
   defaultGateGitRunner,
   ROLE_PACK_GATE_STRIP_ENV,
   resolveRolePackTarget,
+  ROLE_PACK_GATE_GIT_TIMEOUT_MS,
   rolePackGateGitEnv,
   verifyRolePackPathsRange,
   type GateGitRunner,
@@ -485,6 +486,42 @@ test("PLUG-539 (CR5) command spy: only rev-parse runs in repoPath, reads go to t
   assert.deepEqual(listFiles(poison), before);
 });
 
+
+test("PLUG-539 (CR5) ls-remote/fetch timeout leaves the target unverified and journaled; read timeout is unverifiable", async () => {
+  const { work, bare, anchor, tmp } = scenario("orch-rpg-timeout-");
+  const other = join(tmp, "other");
+  execFileSync(REAL_GIT, ["clone", "-q", bare, other], { env: ENV });
+  g(other, ["config", "user.email", "agent@bb.local"]);
+  g(other, ["config", "user.name", "BB Agent"]);
+  commit(other, { "docs/target.md": "t\n" }, "target");
+  g(other, ["push", "-q", "origin", "main"]);
+  const result = commit(work, { "docs/own.md": "x\n" }, "own docs");
+  const timeoutRunner = (...commands: string[]): GateGitRunner =>
+    async (args, opts) =>
+      commands.some((cmd) => args.includes(cmd))
+        ? {
+            status: null,
+            stdout: Buffer.alloc(0),
+            stderr: `killed after ${ROLE_PACK_GATE_GIT_TIMEOUT_MS}ms`,
+            error: new Error("timeout"),
+            timedOut: true,
+          }
+        : defaultGateGitRunner(args, opts);
+
+  for (const command of ["ls-remote", "fetch"] as const) {
+    const logs: string[] = [];
+    const res = await gate(work, pin(anchor, { url: bare, branch: "main" }), rev("docs-only"), result, {
+      git: timeoutRunner(command),
+      log: (m) => logs.push(m),
+    });
+    assert.deepEqual(res, { ok: true, trustedTargetSha: null }, command);
+    assert.ok(logs.some((m) => m.includes("role-pack-target-unverified")), `${command}: ${logs.join(" | ")}`);
+  }
+
+  const read = await gate(work, pin(anchor), rev("docs-only"), result, { git: timeoutRunner("cat-file") });
+  assert.ok(isUnverifiable(read), JSON.stringify(read));
+});
+
 // ── partial clones ────────────────────────────────────────────────────
 
 type PromisorPlace = "config" | "include" | "worktree" | "promisor-file";
@@ -595,9 +632,12 @@ test("PLUG-539 (CR5) remote pull: a broken pin never requests the snapshot; git:
   db.prepare("UPDATE delegations SET role_pack = 'syn', role_pack_rev = 7, role_pack_base_sha = ?, remote_base_sha = ? WHERE id = ?")
     .run(anchor, anchor, row.id);
   let calls = 0;
+  const hostCalls: string[] = [];
   let snapshot: Record<string, unknown> = {};
   const hostClient = {
-    call: async () => {
+    call: async (method: string) => {
+      hostCalls.push(method);
+      if (method === "worker-pool.pullBundleClose") return { closed: true };
       calls++;
       return { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, sandboxBootId: "boot", ...snapshot };
     },
@@ -624,6 +664,10 @@ test("PLUG-539 (CR5) remote pull: a broken pin never requests the snapshot; git:
   const moved = commit(work, { "docs/x.md": "x\n" });
   snapshot = { ok: true, hasBundle: false, headSha: moved };
   assert.equal(reason(await pull(rev("none"))), "commit-forbidden");
+  hostCalls.length = 0;
+  snapshot = { ok: true, hasBundle: true, headSha: moved };
+  assert.equal(reason(await pull(rev("none"))), "commit-forbidden");
+  assert.ok(hostCalls.includes("worker-pool.pullBundleClose"), "measured-head refusal closes the opened pull session");
   snapshot = { ok: true, hasBundle: true, headSha: anchor };
   assert.equal(reason(await pull(rev("none"))), "commit-forbidden");
   // a failed bundle with a measured head off the anchor: none → forbidden, docs-only → unverifiable

@@ -56,6 +56,11 @@ export const ROLE_PACK_GATE_STRIP_ENV: readonly string[] = [
 
 export type RolePackGateMode = "read" | "transport";
 
+/** custom-roles §10.3 п.3: every git command of the gate is bounded and
+ * killed on timeout — neither the watchdog final nor `runMerge` (under the
+ * coordinator copy lock) may hang on a network or graph-read command. */
+export const ROLE_PACK_GATE_GIT_TIMEOUT_MS = 60_000;
+
 /** custom-roles §10.3 п.3: the gate's own isolated environment. */
 export function rolePackGateGitEnv(
   baseEnv: NodeJS.ProcessEnv,
@@ -96,6 +101,8 @@ export interface GateGitResult {
   stdout: Buffer;
   stderr: string;
   error?: Error;
+  /** true when ROLE_PACK_GATE_GIT_TIMEOUT_MS expired and the process was killed. */
+  timedOut?: boolean;
 }
 
 /** Async git runner — injectable so tests can spy on every gate command. */
@@ -119,18 +126,44 @@ export const defaultGateGitRunner: GateGitRunner = (args, opts) =>
     }
     const out: Buffer[] = [];
     const err: Buffer[] = [];
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // the process already exited — close wins the race
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }, 5_000);
+      killTimer.unref?.();
+    }, ROLE_PACK_GATE_GIT_TIMEOUT_MS);
+    timer.unref?.();
+    const clear = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    };
     child.stdout.on("data", (c: Buffer) => out.push(c));
     child.stderr.on("data", (c: Buffer) => err.push(c));
-    child.on("error", (e) =>
-      resolvePromise({ status: null, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8"), error: e }),
-    );
-    child.on("close", (code, signal) =>
+    child.on("error", (e) => {
+      clear();
+      resolvePromise({ status: null, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8"), error: e, timedOut });
+    });
+    child.on("close", (code, signal) => {
+      clear();
       resolvePromise({
         status: signal ? null : code,
         stdout: Buffer.concat(out),
         stderr: Buffer.concat(err).toString("utf8"),
-      }),
-    );
+        ...(timedOut ? { timedOut } : {}),
+      });
+    });
   });
 
 export interface RolePackGateDeps {

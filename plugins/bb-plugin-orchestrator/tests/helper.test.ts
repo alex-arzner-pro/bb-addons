@@ -27,6 +27,7 @@ import { runMerge, type MergeDeps } from "../src/merge.js";
 import { createWatchdog, type WatchdogThreadDto } from "../src/watchdog.js";
 import { createT } from "../src/i18n/index.js";
 import { OrchestratorError } from "../src/errors.js";
+import { threadRoleRpc } from "../server.js";
 
 /**
  * §19.7 rehearsals — every scenario through the real entry points:
@@ -751,7 +752,7 @@ test("§19.7.4: a `none` role set writes the row, the event, and clears the badg
   assert.equal(h.store.threadRole("thr_x")!.role, "none");
   // The pluginMetadata.role badge is cleared — the UI shows «Без плагина».
   assert.deepEqual(h.metadataUpdates, [
-    { threadId: "thr_x", remove: ["role"] },
+    { threadId: "thr_x", remove: ["role", "rolePack"] },
   ]);
   const events = h.db
     .prepare(`SELECT kind, payload FROM events WHERE kind = 'role.manual'`)
@@ -765,6 +766,25 @@ test("§19.7.4: a `none` role set writes the row, the event, and clears the badg
   assert.equal(payload.thread, "thr_x");
   assert.equal(payload.role, "none");
   assert.equal(payload.actor, "cli");
+});
+
+
+test("PLUG-539 (CR2) role set none clears the pack binding/badge and a root thread can become coordinator again", async () => {
+  const h = makeDeps();
+  h.threadDtos.set("thr_root", { id: "thr_root", status: "idle", parentThreadId: null });
+  h.store.setThreadRole("thr_root", "orchestrator", "delegate", { packId: "legacy-pack", rev: 77 });
+  await runRoleSet({ threadId: "thr_root", role: "none", actor: "cli" }, h.deps);
+  const cleared = h.store.threadRole("thr_root")!;
+  assert.equal(cleared.role, "none");
+  assert.equal(cleared.source, "delegate");
+  assert.equal(cleared.role_pack ?? null, null);
+  assert.equal(cleared.role_pack_rev ?? null, null);
+  assert.deepEqual(h.metadataUpdates.at(-1), { threadId: "thr_root", remove: ["role", "rolePack"] });
+  const rpc = threadRoleRpc(h.store, {
+    getThread: async () => ({ parentThreadId: null, projectId: "proj_a" }),
+  });
+  assert.deepEqual(await rpc.setThreadRole({ threadId: "thr_root", role: "orchestrator" }), { ok: true });
+  assert.equal(h.store.threadRole("thr_root")?.role, "orchestrator");
 });
 
 test("§19.7.4: role set allows ONLY none — every other target refuses", async () => {

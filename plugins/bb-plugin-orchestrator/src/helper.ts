@@ -1062,12 +1062,13 @@ export async function runRoleSet(
       input.actor ?? "cli",
     );
     // The role badge in thread metadata mirrors the row — clear it so
-    // the UI stops showing the old role («Без плагина»).
+    // the UI stops showing the old role («Без плагина»). custom-roles
+    // §9 п.7: the pack badge goes with it.
     if (deps.threads.updatePluginMetadata) {
       await deps.threads
         .updatePluginMetadata({
           threadId: input.threadId,
-          remove: ["role"],
+          remove: ["role", "rolePack"],
         })
         .catch((e) =>
           deps.log?.warn?.(
