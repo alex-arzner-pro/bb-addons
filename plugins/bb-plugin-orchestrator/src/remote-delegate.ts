@@ -19,7 +19,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BbCli } from "./bb-cli.js";
 import { isCodePath } from "./spec-gate.js";
-import type { DelegationRow, DelegationStore } from "./store.js";
+import type { DelegationRow, DelegationStore, RolePackRevisionRow } from "./store.js";
+import {
+  checkRolePackPin,
+  verifyRolePackPathsRange,
+  type RolePackGateDeps,
+  type RolePackViolation,
+} from "./role-pack-gate.js";
 import {
   BUNDLE_CHUNK_BYTES,
   DELEGATION_CHECKPOINT_INTERVAL_MS,
@@ -495,6 +501,17 @@ export interface PullRemoteDelegationInput {
   tempDir?: string;
   /** Test seam invoked right after Phase 2 `git update-ref` and before Phase 3 CAS commit. */
   onBeforeCommitCas?: () => Promise<void> | void;
+  /** custom-roles §10.3 п.8 (PLUG-539): the round's pinned role pack —
+   * the gate runs before any promotion; `anchor` replaces continue_from. */
+  rolePack?: {
+    revId: number;
+    rev: RolePackRevisionRow | undefined;
+    anchor: string;
+    targetUrl: string | null;
+    targetBranch: string | null;
+  } | null;
+  /** Test seam / journal for the role-pack gate. */
+  rolePackGateDeps?: RolePackGateDeps;
 }
 
 export type PullRemoteDelegationResult =
@@ -511,11 +528,31 @@ export type PullRemoteDelegationResult =
     }
   | {
       ok: false;
-      kind: "integrity" | "transport" | "stale-epoch" | "spec-code-violation";
+      kind:
+        | "integrity"
+        | "transport"
+        | "stale-epoch"
+        | "spec-code-violation"
+        | "role-path-violation";
       code: string;
       message: string;
       codePaths?: string[];
+      /** custom-roles §10.3: present for `role-path-violation`. */
+      violations?: RolePackViolation[];
     };
+
+const rolePathViolation = (
+  violations: RolePackViolation[],
+): Extract<PullRemoteDelegationResult, { ok: false }> => ({
+  ok: false,
+  kind: "role-path-violation",
+  code: "role-path-violation",
+  message: `role pack path violation: ${violations
+    .slice(0, 5)
+    .map((v) => `${v.path || v.commit} (${v.reason})`)
+    .join(", ")}`,
+  violations,
+});
 
 async function collectSpecCodePathsInRange(
   repoPath: string,
@@ -585,10 +622,43 @@ export async function pullRemoteDelegationIntoQuarantine(
     }
 
     const lastPulledSha = epochRow.last_pulled_sha;
-    const countAnchor =
-      input.continueFromSha && SHA40_RE.test(input.continueFromSha)
+    const rolePack = input.rolePack ?? null;
+    // custom-roles §2 п.1: the pinned anchor is the ONLY count/base anchor
+    // of a role-pack round — continue_from is never re-resolved.
+    const countAnchor = rolePack
+      ? rolePack.anchor
+      : input.continueFromSha && SHA40_RE.test(input.continueFromSha)
         ? input.continueFromSha
         : input.baseSha;
+    const pinRow = rolePack ? input.store.get(input.delegationId) : undefined;
+    const pinOf = () => ({
+      role_pack_rev: pinRow?.role_pack_rev ?? null,
+      role_pack_base_sha: pinRow?.role_pack_base_sha ?? null,
+      role_pack_target_url: pinRow?.role_pack_target_url ?? null,
+      role_pack_target_branch: pinRow?.role_pack_target_branch ?? null,
+      remote_base_sha: pinRow?.remote_base_sha ?? null,
+    });
+    if (rolePack) {
+      // custom-roles §10.3 п.8: the pin is re-checked on entry, BEFORE the
+      // snapshot is requested — a missing revision never passes.
+      const unverifiable = rolePathViolation([
+        { commit: rolePack.anchor ?? "", path: "", reason: "unverifiable" },
+      ]);
+      if (
+        !pinRow ||
+        rolePack.rev === undefined ||
+        rolePack.revId !== pinRow.role_pack_rev ||
+        rolePack.anchor !== pinRow.role_pack_base_sha ||
+        pinRow.remote_base_sha !== rolePack.anchor
+      ) {
+        return unverifiable;
+      }
+      const pin = await checkRolePackPin(
+        { repoPath: input.repoPath, row: pinOf(), rev: rolePack.rev, remote: true },
+        input.rolePackGateDeps,
+      );
+      if (!pin.ok) return rolePathViolation(pin.violations);
+    }
     const pullId = `pull-${input.delegationId}-a${input.epoch}-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
     let snap: {
@@ -645,6 +715,21 @@ export async function pullRemoteDelegationIntoQuarantine(
       };
     }
 
+    // custom-roles §10.3 п.8: the MEASURED head decides before the error
+    // classification — commits the server never received are never counted.
+    if (rolePack && typeof snap.headSha === "string" && SHA40_RE.test(snap.headSha)) {
+      if (rolePack.rev?.git_mode === "none" && snap.headSha !== rolePack.anchor) {
+        return rolePathViolation([{ commit: snap.headSha, path: "", reason: "commit-forbidden" }]);
+      }
+      if (
+        rolePack.rev?.git_mode !== "none" &&
+        !snap.ok &&
+        snap.headSha !== (lastPulledSha ?? rolePack.anchor)
+      ) {
+        return rolePathViolation([{ commit: snap.headSha, path: "", reason: "unverifiable" }]);
+      }
+    }
+
     if (!snap.ok) {
       if (snap.errorCode === "bundle-too-large") {
         return {
@@ -684,6 +769,27 @@ export async function pullRemoteDelegationIntoQuarantine(
     let quarantineRefCreated = false;
 
     try {
+      // custom-roles §10.3 п.8: `git: none` — check only, no pull: a pass
+      // needs no bundle and the head on the anchor; nothing is promoted
+      // and no result is written.
+      if (rolePack && rolePack.rev?.git_mode === "none") {
+        if (snap.hasBundle || snap.headSha !== rolePack.anchor) {
+          return rolePathViolation([
+            { commit: snap.headSha, path: "", reason: "commit-forbidden" },
+          ]);
+        }
+        return {
+          ok: true,
+          hasBundle: false,
+          headSha: rolePack.anchor,
+          promotedBranch: null,
+          commits: 0,
+          dirty: Boolean(snap.dirty),
+          dirtyFiles: snap.dirtyFiles ?? [],
+          dirtyTruncated: Boolean(snap.dirtyTruncated),
+          sandboxBootId: snap.sandboxBootId,
+        };
+      }
       if (!snap.hasBundle) {
         const expectedTip = lastPulledSha ?? input.baseSha;
         if (snap.headSha !== expectedTip) {
@@ -722,6 +828,21 @@ export async function pullRemoteDelegationIntoQuarantine(
                 codePaths,
               };
             }
+          }
+          // custom-roles §10.3 п.8 (б): a final without a new bundle is
+          // gated on anchor..expectedTip before anything is committed.
+          if (rolePack) {
+            const gate = await verifyRolePackPathsRange(
+              {
+                repoPath: input.repoPath,
+                row: pinOf(),
+                rev: rolePack.rev,
+                resultSha: expectedTip,
+                remote: true,
+              },
+              input.rolePackGateDeps,
+            );
+            if (!gate.ok) return rolePathViolation(gate.violations);
           }
           const finalBranch = epochRow.promoted_branch ?? null;
           const committed = input.store.commitRemotePromotion({
@@ -1041,6 +1162,22 @@ export async function pullRemoteDelegationIntoQuarantine(
             codePaths,
           };
         }
+      }
+
+      // custom-roles §10.3 п.8 (а): checkpoints and the final with a new
+      // bundle are gated on anchor..quarantineTip before reservation.
+      if (rolePack) {
+        const gate = await verifyRolePackPathsRange(
+          {
+            repoPath: input.repoPath,
+            row: pinOf(),
+            rev: rolePack.rev,
+            resultSha: quarantineTip,
+            remote: true,
+          },
+          input.rolePackGateDeps,
+        );
+        if (!gate.ok) return rolePathViolation(gate.violations);
       }
 
       // Step 3 (§6.3): Two-phase CAS in SQLite `BEGIN IMMEDIATE` + async 3-arg `git update-ref`

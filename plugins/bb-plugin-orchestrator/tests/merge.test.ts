@@ -1595,3 +1595,29 @@ test("§14 (r34.1) п.8: a merged-upstream row refuses a plain merge — already
     (e: unknown) => (e as OrchestratorError).code === "already-merged",
   );
 });
+
+test("PLUG-539 (CR5) runMerge refuses a pinned round with a path violation before any merge step, even after the owner reset the thread role", async () => {
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  const { coord, exec, resultSha } = makeRepos();
+  const { deps, store, row } = makeDeps({ coord, exec });
+  recordResult(store, row, resultSha);
+  const md = `---\n${JSON.stringify({ id: "docs-pack", name: "Docs", description: "Synthetic", extends: "executor", git: "docs-only" })}\n---\nBody.\n`;
+  const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+  assert.ok(compiled.ok);
+  const { revId } = installRolePackRevision(store, compiled.compiled, { scope: "*", sourceKind: "test" });
+  const anchor = gitR(exec, ["rev-parse", "HEAD~1"]);
+  const db = (store as unknown as { db: InstanceType<typeof Database> }).db;
+  db.prepare("UPDATE delegations SET role_pack = 'docs-pack', role_pack_rev = ?, role_pack_base_sha = ? WHERE id = ?")
+    .run(revId, anchor, row.id);
+  // the owner switched the thread to a built-in role: the round's pin stays
+  store.setThreadRole("thr_exec", "executor", "owner");
+  const headBefore = gitR(coord, ["rev-parse", "HEAD"]);
+  await assert.rejects(runMerge(PARAMS, deps), (e: unknown) => {
+    assert.ok(e instanceof OrchestratorError);
+    assert.equal(e.code, "role-path-violation");
+    assert.match(e.message, /f\.txt/);
+    return true;
+  });
+  assert.equal(gitR(coord, ["rev-parse", "HEAD"]), headBefore, "no merge step ran");
+  assert.equal(store.get(row.id)!.merge_status ?? null, null);
+});

@@ -86,7 +86,9 @@ const noProbes: RoleDecisionProbes = {
 };
 
 test("migrations add pending_roles and thread_roles", () => {
-  const { db } = makeStore();
+  const db = new Database(":memory:");
+  // The added columns are covered by the separate migration 82 test.
+  for (const migration of MIGRATIONS.slice(0, 82)) db.exec(migration);
   const pending = (db
     .prepare(`PRAGMA table_info(pending_roles)`)
     .all() as { name: string }[]).map((c) => c.name);
@@ -100,6 +102,7 @@ test("migrations add pending_roles and thread_roles", () => {
     "source",
     "thread_id",
   ]);
+  db.close();
 });
 
 test("store: pending pick upserts per project; thread role records source", () => {
@@ -753,10 +756,11 @@ test("a role row beats the fallback markers in both directions", () => {
   );
   assert.deepEqual(exec.tools, ["orchestrator_helper", "orchestrator_kb"]);
   assert.equal(exec.instructions, ROLES.executor.instructions);
-  // orchestrator role + executor-looking facts (a parent) → coordinator
+  // orchestrator role + executor-looking facts (a dispatch title) → coordinator
+  // (custom-roles §9 п.2, PLUG-539: a PARENT now resets orchestrator to none)
   const orch = buildAgentConfiguration(
     makePluginAgentConfigurationContext({
-      thread: { id: "thr_o", parentThreadId: "thr_p" },
+      thread: { id: "thr_o", parentThreadId: null, title: "PLUG-1 · task" },
     }),
     {
       injectInstructions: true,
@@ -1823,4 +1827,70 @@ test("PLUG-534 (H2) architect role includes {handoff} recovery guidance in ru/en
       `${lang}: architect auto + 256-char handoffPath (${autoMax.length}) must be < ${ROLE_INSTRUCTIONS_MAX}`,
     );
   }
+});
+
+test("PLUG-539 (CR4) hook: a delegated thread's first turn records role and pinned binding before configure; extends beats a drifted level", async () => {
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const store = new DelegationStore(db);
+  const md = `---\n${JSON.stringify({ id: "syn-exec", name: "Syn", description: "Synthetic", extends: "executor", git: "docs-only" })}\n---\nBody.\n`;
+  const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+  assert.ok(compiled.ok);
+  const { revId } = installRolePackRevision(store, compiled.compiled, { scope: "*", sourceKind: "test" });
+  const row = store.insert({
+    taskKey: "TST-4", coordinatorThreadId: "thr_coord", projectId: "proj_a",
+    level: "review-mid", route: "r", preset: "p", provider: "claude-code",
+  });
+  db.prepare("UPDATE delegations SET role_pack = 'syn-exec', role_pack_rev = ? WHERE id = ?").run(revId, row.id);
+  // the level later became an auditor level in the policy
+  const policy = parsePolicy(JSON.stringify({
+    version: 1, publicProjects: ["proj_a"],
+    levels: { "review-mid": { role: "auditor", chain: ["r"] } },
+    routes: { r: { preset: "p", provider: "x" } },
+  })).policy;
+  const order: string[] = [];
+  const logs: string[] = [];
+  const probes: RoleDecisionProbes = {
+    threadRole: (id) => store.threadRole(id),
+    pendingRole: (p) => store.pendingRole(p),
+    activeDelegationByTaskKey: (k) => store.activeByTaskKey(k),
+    rolePackRevision: (r) => store.rolePackRevision(r),
+    policy: () => policy,
+    log: (m) => logs.push(m),
+  };
+  handleMessageDispatch(
+    dispatch({ thread: { id: "thr_w", status: "pending", originPluginId: "tasks", title: "TST-4 · work" } }),
+    probes,
+    (threadId, role, pack) => {
+      order.push("record");
+      store.setThreadRole(threadId, role, "hook", pack ?? null);
+    },
+  );
+  order.push("configure");
+  const cfg = buildAgentConfiguration(
+    makePluginAgentConfigurationContext({
+      thread: { id: "thr_w", parentThreadId: null, title: "TST-4 · work" },
+      project: { id: "proj_a" },
+      origin: { pluginId: "tasks" },
+    } as never),
+    {
+      injectInstructions: true,
+      instructionsText: "RULE",
+      probes: {
+        delegationByThreadId: () => undefined,
+        hasFreshDispatching: () => false,
+        roleByThreadId: (id) => store.threadRole(id)?.role,
+        threadRolePack: (id) => store.threadRolePack(id),
+        rolePackRevision: (r) => store.rolePackRevision(r),
+      },
+    },
+  );
+  assert.deepEqual(order, ["record", "configure"]);
+  const written = store.threadRole("thr_w")!;
+  assert.equal(written.role, "executor");
+  assert.equal(written.role_pack, "syn-exec");
+  assert.equal(written.role_pack_rev, revId);
+  assert.ok(logs.some((l) => /role-pack-level-drift/.test(l)));
+  assert.deepEqual(cfg.skills, []);
 });

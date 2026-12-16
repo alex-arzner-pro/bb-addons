@@ -24,7 +24,17 @@ import {
   ROLES,
   type RoleId,
 } from "./roles.js";
-import type { DelegationStore, ThreadRoleSource } from "./store.js";
+import type {
+  DelegationStore,
+  RolePackBinding,
+  RolePackRevisionRow,
+  ThreadRoleSource,
+} from "./store.js";
+import {
+  composeRolePackInstructions,
+  parseJsonStringArray,
+  ROLE_DOC_TOOL,
+} from "./role-packs.js";
 
 export const COORDINATOR_TOOLS = [
   "orchestrator_delegate",
@@ -120,6 +130,12 @@ export interface ExecutorProbes {
   handoffInherited?(threadId: string): boolean;
   /** §39.2 (PLUG-510): helper row for the thread, if any. */
   helperByThreadId?(threadId: string): unknown;
+  /** custom-roles §6 п.1: the thread's pack binding from `thread_roles`. */
+  threadRolePack?(threadId: string): RolePackBinding | undefined;
+  /** custom-roles §6 п.1: one compiled revision by id. */
+  rolePackRevision?(rev: number): RolePackRevisionRow | undefined;
+  /** custom-roles §11: journal lines (binding ignored / revision missing). */
+  log?(message: string): void;
 }
 
 /** §19.3.6: a thread younger than the r33 mark is «new» — the hook was
@@ -211,10 +227,63 @@ export function effectiveRoleId(
     probes.writeRole?.(facts.threadId, NO_ROLE);
     return NO_ROLE;
   }
+  // custom-roles §9 п.2 (PLUG-539): an `orchestrator` row on a thread that
+  // fails the §9 condition — a parent, an executor delegation, a helper
+  // row or a delegate-sourced row — reads as `none` (lazy write, which
+  // also clears the binding). Added with «or» to the rule above.
+  if (roleId === "orchestrator" && !coordinatorAllowed(facts, probes)) {
+    probes.writeRole?.(facts.threadId, NO_ROLE);
+    return NO_ROLE;
+  }
   // r33 (§19.3): a recorded `none` is a REAL verdict — the window pick,
   // `role set … none`, or a CLI thread's own decision — and is never
   // rewritten. The r26 none→orchestrator rewrite is gone with it.
   return roleId;
+}
+
+/** custom-roles §9: the coordinator condition on the read side. */
+export function coordinatorAllowed(
+  facts: Pick<ThreadFacts, "threadId" | "parentThreadId">,
+  probes: Pick<ExecutorProbes, "delegationByThreadId" | "helperByThreadId" | "roleSourceByThreadId">,
+): boolean {
+  return (
+    facts.parentThreadId == null &&
+    // Partial probe fixtures (and older callers) may omit the lookup.
+    !probes.delegationByThreadId?.(facts.threadId) &&
+    !probes.helperByThreadId?.(facts.threadId) &&
+    probes.roleSourceByThreadId?.(facts.threadId) !== "delegate"
+  );
+}
+
+/**
+ * custom-roles §6 п.1: the effective role together with its ACTIVE
+ * binding — the pinned revision exists, its `extends` equals the
+ * effective role and the anti-nesting reset did not drop it.
+ */
+export function effectiveRoleBinding(
+  facts: ThreadFacts,
+  probes: ExecutorProbes,
+): { roleId: string | undefined; rev: RolePackRevisionRow | undefined; binding: RolePackBinding | undefined } {
+  const roleId = effectiveRoleId(facts, probes);
+  if (roleId === undefined || roleId === NO_ROLE) {
+    return { roleId, rev: undefined, binding: undefined };
+  }
+  const binding = probes.threadRolePack?.(facts.threadId);
+  if (!binding) return { roleId, rev: undefined, binding: undefined };
+  const rev = probes.rolePackRevision?.(binding.rev);
+  if (!rev) {
+    probes.log?.(
+      `orchestrator: role-pack-rev-missing: ${binding.packId}@${binding.rev} — issuing ${roleId}`,
+    );
+    return { roleId, rev: undefined, binding };
+  }
+  if (rev.extends !== roleId) {
+    probes.log?.(
+      `orchestrator: role pack ${binding.packId}@${binding.rev} extends ${rev.extends}, row role ${roleId} — ignored`,
+    );
+    return { roleId, rev: undefined, binding: undefined };
+  }
+  return { roleId, rev, binding };
 }
 
 export function isCoordinator(
@@ -274,6 +343,10 @@ export interface AgentConfigDeps {
   /** §19.3.6: journal warning when a new thread has no role row (the
    * hook should have written one — its failure surfaces here). */
   warn?(message: string): void;
+  /** custom-roles §6 п.2: the composed pack instruction in the plugin's
+   * language and the thread project's `approvalMode`. Default: RU catalog
+   * without the auto fragment. */
+  rolePackInstructions?(rev: RolePackRevisionRow, projectId?: string | null): string;
 }
 
 export function buildAgentConfiguration(
@@ -290,7 +363,7 @@ export function buildAgentConfiguration(
   // §13.2 п.3: `configure` only reads `thread_roles` — it never writes a
   // decision (the §17.1 r26 lazy rewrite in `effectiveRoleId` is a
   // correction, not a decision). No row → the §3 fallback criterion.
-  const roleId = effectiveRoleId(facts, deps.probes);
+  const { roleId, rev: packRev } = effectiveRoleBinding(facts, deps.probes);
   const role = roleId !== undefined ? ROLES[roleId as RoleId] : undefined;
   // §19.3 (r33): `none` — a recorded pick or a NEW thread without a row
   // (the hook failed) — gets NOTHING from the plugin, whatever the
@@ -318,10 +391,32 @@ export function buildAgentConfiguration(
       return { tools: [], skills: [] };
     }
     if (roleId === undefined || roleId === "orchestrator") {
-      return { tools: [], skills: [skills.setup] };
+      // custom-roles §6 п.2: a pack thread never gets skills — the
+      // policy fix happens in a thread with the built-in orchestrator.
+      return { tools: [], skills: packRev ? [] : [skills.setup] };
     }
   } else if (newThreadRoleless) {
     return { tools: [], skills: [] };
+  }
+  // custom-roles §6 п.2 (PLUG-539): the issuance of a thread with an
+  // active pack binding — revision tools (+ orchestrator_role_doc when
+  // the revision has materials), NO skills, the composed L1 text; the
+  // coordinator flag still comes from the archetype.
+  if (packRev && role) {
+    const tools = parseJsonStringArray(packRev.tools_json);
+    if (parseJsonStringArray(packRev.doc_paths_json).length > 0) tools.push(ROLE_DOC_TOOL);
+    const config: PluginAgentConfiguration = { tools, skills: [] };
+    if (deps.injectInstructions) {
+      const text =
+        deps.rolePackInstructions?.(packRev, context.project?.id) ??
+        composeRolePackInstructions(packRev, {});
+      config.instructions = role.delegates
+        ? `${text}
+
+${deps.instructionsText}`
+        : text;
+    }
+    return config;
   }
   const coordinator =
     roleId !== undefined

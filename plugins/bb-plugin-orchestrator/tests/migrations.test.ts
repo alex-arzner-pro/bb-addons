@@ -894,7 +894,7 @@ test("PLUG-523 (C1) thread facts backfill aggregates non-null projects and exclu
 });
 
 test("PLUG-537 (A1) migration 81 adds delegations_task_id_idx and delegations_level_status_idx and query plans use them", () => {
-  assert.equal(MIGRATIONS.length - 1, 81, "migration 81 is appended at the tail of MIGRATIONS");
+  assert.ok(MIGRATIONS.length - 1 >= 81, "migration 81 exists");
   assert.match(
     MIGRATIONS[81]!,
     /CREATE INDEX IF NOT EXISTS delegations_task_id_idx ON delegations\(task_key, id DESC\)/,
@@ -959,5 +959,36 @@ test("PLUG-537 (A1) migration 81 adds delegations_task_id_idx and delegations_le
     `expected delegations_level_status_idx in activeCountByLevel plan: ${levelPlan}`,
   );
 
+  db.close();
+});
+
+test("PLUG-539 (CR1) migration 82 adds the role pack tables and eight columns, keeping existing rows", () => {
+  assert.equal(MIGRATIONS.length - 1, 82, "migration 82 is the last one");
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS.slice(0, 82)) db.exec(m);
+  db.prepare(
+    `INSERT INTO delegations (task_key, coordinator_thread_id, level, route, preset, provider, status, created_at, updated_at)
+     VALUES ('TST-1', 'thr_coord', 'simple', 'r', 'p', 'claude-code', 'running', 1, 1)`,
+  ).run();
+  db.prepare("INSERT INTO thread_roles (thread_id, role, source, decided_at) VALUES ('thr_a', 'executor', 'hook', 1)").run();
+  db.prepare("INSERT INTO pending_roles (project_id, role, updated_at) VALUES ('proj_a', 'executor', 1)").run();
+  db.exec(MIGRATIONS[82]!);
+  const cols = (table: string) =>
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name);
+  for (const c of ["role_pack", "role_pack_rev"]) assert.ok(cols("thread_roles").includes(c), c);
+  assert.ok(cols("pending_roles").includes("role_pack"));
+  for (const c of ["role_pack", "role_pack_rev", "role_pack_base_sha", "role_pack_target_url", "role_pack_target_branch"]) {
+    assert.ok(cols("delegations").includes(c), c);
+  }
+  for (const table of ["role_pack_revisions", "role_packs", "role_pack_files"]) {
+    assert.ok(cols(table).length > 0, table);
+  }
+  const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'role_pack_revisions_content_idx'").get();
+  assert.ok(idx, "unique content index");
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM delegations").get() as { n: number }).n, 1);
+  const role = db.prepare("SELECT role, role_pack, role_pack_rev FROM thread_roles WHERE thread_id = 'thr_a'").get();
+  assert.deepEqual({ ...(role as object) }, { role: "executor", role_pack: null, role_pack_rev: null });
+  const store = new DelegationStore(db);
+  assert.equal(store.pendingRole("proj_a"), "executor");
   db.close();
 });

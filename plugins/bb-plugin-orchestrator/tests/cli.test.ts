@@ -556,7 +556,9 @@ test("PLUG-406 r3 / PLUG-495: CLI worktree create end-to-end spawns the coordina
       threadId: "thr_new",
     })) as { role?: string; source?: string | null };
     assert.equal(roleRes.role, "orchestrator");
-    assert.equal(roleRes.source, "delegate");
+    // custom-roles §9 (PLUG-539): a "delegate" source fails the
+    // anti-nesting condition, so the owner's copy is written as "owner".
+    assert.equal(roleRes.source, "owner");
   });
 });
 

@@ -94,6 +94,8 @@ function makeHarness(
     /** §5.4: replace the serial delegate queue (decision-guard tests run
      * a reconcile pass truly concurrently with a live decision). */
     enqueue?: WatchdogDeps["enqueue"];
+    /** PLUG-539: role pack gate seam (git spy / clean env). */
+    rolePackGate?: WatchdogDeps["rolePackGate"];
   } = {},
 ) {
   const db = opts.db ?? new Database(":memory:");
@@ -435,6 +437,7 @@ function makeHarness(
       : {}),
     ...(opts.workGraphMode ? { workGraphMode: opts.workGraphMode } : {}),
     ...(opts.fs ? { fs: opts.fs } : {}),
+    ...(opts.rolePackGate ? { rolePackGate: opts.rolePackGate } : {}),
     enqueue,
     now: () => nowVal,
     log: { warn: (m) => warns.push(m), info: () => {}, error: () => {} },
@@ -8367,4 +8370,139 @@ test("PLUG-534 (H2) §16.5 compaction reminder includes recovery hint in ru and 
       `${lang}: no duplicate reminder on second pass`,
     );
   }
+});
+
+// ── PLUG-539: role packs at the round final (custom-roles §8 п.4, §10.3) ──
+
+async function pinRolePack(
+  h: ReturnType<typeof makeHarness>,
+  rowId: number,
+  fm: { extends: string; git: string; allowedPaths?: string[] },
+  anchor: string,
+) {
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  const md = `---\n${JSON.stringify({ id: "syn-pack", name: "Syn", description: "Synthetic", ...fm })}\n---\nBody.\n`;
+  const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+  assert.ok(compiled.ok, JSON.stringify(!compiled.ok && compiled.issues));
+  const { revId } = installRolePackRevision(h.store, compiled.compiled, { scope: "*", sourceKind: "test" });
+  h.db
+    .prepare("UPDATE delegations SET role_pack = 'syn-pack', role_pack_rev = ?, role_pack_base_sha = ? WHERE id = ?")
+    .run(revId, anchor, rowId);
+  return revId;
+}
+
+const gateEnv = (): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("GIT_")) env[k] = v;
+  return env;
+};
+
+async function runPinnedRound(
+  h: ReturnType<typeof makeHarness>,
+  rowId: number,
+  output?: string,
+) {
+  h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  if (output !== undefined) h.outputs.set("thr_e1", output);
+  h.eventLog.set("thr_e1", [
+    ev(1, "turn/started", T0),
+    ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+  ]);
+  await idleOnce(h, "thr_e1", 2);
+  return h.store.get(rowId)!;
+}
+
+test("PLUG-539 (CR5) a local final with a path violation: failed excluded:role-path-violation, no result, one line, no reissue", async () => {
+  const repo = makeExecutorRepo({ commits: 1 });
+  const anchor = git(repo, ["rev-parse", "HEAD~1"]);
+  const h = makeHarness({ round: roundDeps(repo), rolePackGate: { env: gateEnv() } });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+  await pinRolePack(h, row.id, { extends: "executor", git: "docs-only" }, anchor);
+  const fresh = await runPinnedRound(h, row.id);
+  await settleResults(h);
+  assert.equal(fresh.status, "failed");
+  assert.match(fresh.setup_errors, /excluded:role-path-violation/);
+  assert.match(fresh.setup_errors, /w0\.txt/);
+  assert.equal(fresh.result_sha ?? null, null);
+  assert.equal(h.store.delegationsByTask("PLUG-1").length, 1, "no reissue");
+  const lines = h.sends.filter((s) => /нарушил ограничение путей/.test(JSON.stringify(s.input)));
+  assert.equal(lines.length, 1);
+});
+
+test("PLUG-539 (CR5) a passing local final records the verified SHA even if HEAD moves right after the gate", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  mkdirSync(join(repo, "docs"), { recursive: true });
+  writeFileSync(join(repo, "docs", "x.md"), "x\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "docs"]);
+  const verified = git(repo, ["rev-parse", "HEAD"]);
+  const { defaultGateGitRunner } = await import("../src/role-pack-gate.js");
+  let moved = false;
+  const h = makeHarness({
+    round: roundDeps(repo),
+    rolePackGate: {
+      env: gateEnv(),
+      git: async (args, opts) => {
+        const res = await defaultGateGitRunner(args, opts);
+        const ci = args.indexOf("-C");
+        if (!moved && ci >= 0 && args[ci + 2] === "diff") {
+          moved = true;
+          writeFileSync(join(repo, "evil.ts"), "x\n");
+          git(repo, ["add", "."]);
+          git(repo, ["commit", "-m", "late forbidden commit"]);
+        }
+        return res;
+      },
+    },
+  });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+  await pinRolePack(h, row.id, { extends: "executor", git: "docs-only" }, anchor);
+  const fresh = await runPinnedRound(h, row.id);
+  assert.ok(moved, "HEAD moved after the gate");
+  assert.notEqual(git(repo, ["rev-parse", "HEAD"]), verified);
+  assert.equal(fresh.status, "done");
+  assert.equal(fresh.result_sha, verified);
+  assert.equal(fresh.result_commits, 1);
+});
+
+test("PLUG-539 (CR4) the pinned extends decides the verdict: auditor pack on an executor level needs and counts it", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  const h = makeHarness({ round: roundDeps(repo), rolePackGate: { env: gateEnv() } });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple", level: "simple" });
+  await pinRolePack(h, row.id, { extends: "auditor", git: "none" }, anchor);
+  const fresh = await runPinnedRound(h, row.id, 'итог\n{"verdict":"OK","blockers":0}');
+  assert.equal(fresh.status, "done");
+  const verdicts = h.store.listEvents("review.verdict");
+  assert.equal(verdicts.length, 1);
+  assert.equal(JSON.parse(verdicts[0]!.payload).verdict, "OK");
+  assert.ok(h.warns.some((w) => /role-pack-level-drift/.test(w)), "drift journaled");
+});
+
+test("PLUG-539 (CR4) an executor pack on an auditor level needs no verdict", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  const h = makeHarness({ round: roundDeps(repo), rolePackGate: { env: gateEnv() } });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple", level: "review" });
+  await pinRolePack(h, row.id, { extends: "executor", git: "docs-only" }, anchor);
+  const fresh = await runPinnedRound(h, row.id, "просто отчёт, вердикта нет");
+  assert.equal(fresh.status, "done");
+  assert.equal(h.store.listEvents("review.verdict").length, 0);
+});
+
+test("PLUG-539 (CR5) a local git:none final on the anchor with a deleted revision row is unverifiable, not a pass", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  const h = makeHarness({ round: roundDeps(repo), rolePackGate: { env: gateEnv() } });
+  const row = h.insertActive({ threadId: "thr_e1", route: "simple", level: "review" });
+  const revId = await pinRolePack(h, row.id, { extends: "auditor", git: "none" }, anchor);
+  h.db.prepare("DELETE FROM role_pack_files WHERE rev_id = ?").run(revId);
+  h.db.prepare("DELETE FROM role_packs WHERE active_rev = ?").run(revId);
+  h.db.prepare("DELETE FROM role_pack_revisions WHERE id = ?").run(revId);
+  const fresh = await runPinnedRound(h, row.id, 'итог\n{"verdict":"OK","blockers":0}');
+  assert.equal(fresh.status, "failed");
+  assert.match(fresh.setup_errors, /unverifiable/);
+  assert.equal(h.store.listEvents("review.verdict").length, 0, "verdict not counted");
 });

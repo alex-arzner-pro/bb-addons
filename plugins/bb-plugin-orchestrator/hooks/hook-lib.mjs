@@ -272,10 +272,10 @@ export function bbDbPath() {
  */
 export async function readThreadRole(threadId) {
   const db = await openDbReadOnly(pluginDbPath());
-  if (!db) return { role: null, error: "db-unavailable", db: null };
+  if (!db) return { role: null, error: "db-unavailable", db: null, ...NO_ROLE_PACK };
   try {
     if (db.get("SELECT 1 AS x FROM helpers WHERE thread_id = ?", threadId)) {
-      return { role: "helper", error: null, db };
+      return { role: "helper", error: null, db, ...NO_ROLE_PACK };
     }
     const row = db.get("SELECT role FROM thread_roles WHERE thread_id = ?", threadId);
     let role = row && row.role ? String(row.role) : null;
@@ -283,10 +283,70 @@ export async function readThreadRole(threadId) {
       const del = db.get("SELECT 1 AS x FROM delegations WHERE thread_id = ? LIMIT 1", threadId);
       role = del ? "executor" : role;
     }
-    return { role, error: null, db };
+    return { role, error: null, db, ...readRolePackPin(db, threadId) };
   } catch (e) {
     db.close();
-    return { role: null, error: String(e?.message ?? e), db: null };
+    return { role: null, error: String(e?.message ?? e), db: null, ...NO_ROLE_PACK };
+  }
+}
+
+const NO_ROLE_PACK = Object.freeze({
+  rolePackRev: null,
+  rolePackId: null,
+  rolePackExtends: null,
+  gitMode: null,
+  allowedPaths: null,
+  rolePackWarning: null,
+});
+
+/**
+ * custom-roles §10.4 п.1: the thread's pinned role pack, straight from
+ * the plugin's `data.db` by thread id. The pin source is the gate's:
+ * the thread's LATEST delegation (`role_pack_rev`, NULL = no pack), else
+ * `thread_roles.role_pack_rev`. An old database without the columns
+ * reads as "no pack"; a pin whose revision is missing returns a warning
+ * (the hook fails open, the server gate refuses).
+ */
+function readRolePackPin(db, threadId) {
+  let rev = null;
+  try {
+    const del = db.get(
+      "SELECT role_pack_rev FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
+      threadId,
+    );
+    if (del) {
+      rev = del.role_pack_rev ?? null;
+    } else {
+      const tr = db.get("SELECT role_pack_rev FROM thread_roles WHERE thread_id = ?", threadId);
+      rev = tr?.role_pack_rev ?? null;
+    }
+  } catch (e) {
+    const text = String(e?.message ?? e);
+    if (/no such (column|table)/i.test(text)) return { ...NO_ROLE_PACK };
+    return { ...NO_ROLE_PACK, rolePackWarning: text };
+  }
+  if (rev === null || rev === undefined) return { ...NO_ROLE_PACK };
+  try {
+    const r = db.get(
+      "SELECT pack_id, extends, git_mode, allowed_paths_json FROM role_pack_revisions WHERE id = ?",
+      Number(rev),
+    );
+    if (!r) {
+      return { ...NO_ROLE_PACK, rolePackRev: Number(rev), rolePackWarning: `role pack revision ${rev} is missing` };
+    }
+    let allowedPaths = [];
+    const parsed = JSON.parse(String(r.allowed_paths_json ?? "[]"));
+    if (Array.isArray(parsed)) allowedPaths = parsed.filter((x) => typeof x === "string");
+    return {
+      rolePackRev: Number(rev),
+      rolePackId: String(r.pack_id),
+      rolePackExtends: String(r.extends),
+      gitMode: String(r.git_mode),
+      allowedPaths,
+      rolePackWarning: null,
+    };
+  } catch (e) {
+    return { ...NO_ROLE_PACK, rolePackRev: Number(rev), rolePackWarning: String(e?.message ?? e) };
   }
 }
 

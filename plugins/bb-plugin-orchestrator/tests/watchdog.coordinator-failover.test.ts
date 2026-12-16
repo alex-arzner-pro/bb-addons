@@ -664,3 +664,46 @@ test("PLUG-523 (C5) reserves hourly capacity for transfers awaiting recovery", a
   await h.fail();
   assert.equal(h.handoffs().length, 1);
 });
+
+test("PLUG-539 (CR2) a pack coordinator's failover moves role and binding in one write; a non-root target gets no role", async (t) => {
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  for (const isRoot of [true, false]) {
+    await t.test(isRoot ? "root successor" : "parented successor", async (t) => {
+      const h = harness(t);
+      const md = `---\n${JSON.stringify({ id: "coord-pack", name: "Coord", description: "Synthetic", extends: "orchestrator" })}\n---\nBody.\n`;
+      const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+      assert.ok(compiled.ok);
+      const { revId } = installRolePackRevision(h.store, compiled.compiled, { scope: "*", sourceKind: "test" });
+      h.store.setThreadRole(ROOT, "orchestrator", "owner", { packId: "coord-pack", rev: revId });
+      h.threads.set(NEXT, {
+        id: NEXT, status: "idle", projectId: PROJECT, providerId: "agy", visibility: "visible",
+        parentThreadId: isRoot ? null : "thr_elsewhere",
+      });
+      await h.fail();
+      const row = h.store.threadRole(NEXT);
+      if (!isRoot) {
+        assert.equal(row, undefined, "no role on a target failing §9");
+        assert.equal(h.lock().state, "failed");
+        assert.equal(h.lock().reason, "handoff-failed");
+        return;
+      }
+      assert.equal(row?.role, "orchestrator");
+      assert.equal(row?.source, "owner");
+      assert.equal(row?.role_pack, "coord-pack");
+      assert.equal(row?.role_pack_rev, revId);
+      const mark = h.store.handoffRoleMark(NEXT);
+      assert.equal(mark?.via, "failover");
+      assert.equal(mark?.rolePack, "coord-pack");
+      assert.equal(mark?.rolePackRev, revId);
+      const inherited = h.store.listEvents("role.inherited").map((e) => JSON.parse(e.payload));
+      assert.equal(inherited.length, 1);
+      assert.equal(inherited[0].rolePack, "coord-pack");
+      assert.ok(h.calls.includes(`metadata:${NEXT}:orchestrator`));
+      // a second pass changes nothing
+      const before = JSON.stringify(h.store.threadRole(NEXT));
+      await h.scan();
+      assert.equal(JSON.stringify(h.store.threadRole(NEXT)), before);
+      assert.equal(h.store.listEvents("role.inherited").length, 1);
+    });
+  }
+});

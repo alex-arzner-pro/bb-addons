@@ -48,6 +48,33 @@ const ROLE_OPTIONS = [
 type RoleId = (typeof ROLE_OPTIONS)[number]["id"];
 const DEFAULT_ROLE: RoleId = "executor";
 const PICKABLE = new Set<string>(ROLE_OPTIONS.map((o) => o.id));
+const ROLE_LABEL_KEYS = new Map<string, (typeof ROLE_OPTIONS)[number]["labelKey"]>(
+  ROLE_OPTIONS.map((o) => [o.id, o.labelKey]),
+);
+// custom-roles §7.2: a pack token selects a role pack in the menu.
+const PACK_TOKEN_RE = /^pack:[a-z][a-z0-9-]{1,47}$/;
+
+/** custom-roles §7.2 п.1: one entry of `availableRoles`. */
+type RoleEntry = {
+  token: string;
+  kind: "builtin" | "pack";
+  base: string;
+  name?: string;
+  description?: string;
+  scope?: string;
+  revId?: number;
+  disabled?: boolean;
+  pinned?: { rev: number; active: boolean };
+};
+const BUILTIN_ENTRIES: RoleEntry[] = ROLE_OPTIONS.map((o) => ({
+  token: o.id,
+  kind: "builtin",
+  base: o.id,
+}));
+
+/** custom-roles §7.4 п.2: the thread's pack binding as `threadRole` reports it. */
+type PackView = { rev: number | null; active: boolean | null; name: string | null };
+const NO_PACK_VIEW: PackView = { rev: null, active: null, name: null };
 
 /**
  * §29.2 (20.11 решение владельца, PLUG-359):
@@ -71,6 +98,13 @@ function RoleApprovalMenu() {
   const threadId = scope?.kind === "thread" ? scope.threadId : null;
 
   const [role, setRole] = useState<string>(DEFAULT_ROLE);
+  // custom-roles §7.4: the archetype of the current pick, the pack binding
+  // of the thread, the role list and the last refusal text.
+  const [base, setBase] = useState<string>(DEFAULT_ROLE);
+  const [packView, setPackView] = useState<PackView>(NO_PACK_VIEW);
+  const [entries, setEntries] = useState<RoleEntry[] | null>(null);
+  const [roleError, setRoleError] = useState<string | null>(null);
+  const [roleRefresh, setRoleRefresh] = useState(0);
   const [lockedLabel, setLockedLabel] = useState<string | null>(null);
   const [taskKey, setTaskKey] = useState<string | null>(null);
   const [mode, setMode] = useState<"auto" | "manual" | null>(null);
@@ -80,6 +114,10 @@ function RoleApprovalMenu() {
   // Reset per-thread/scope state when threadId or projectId changes (§32.2)
   useEffect(() => {
     setRole(DEFAULT_ROLE);
+    setBase(DEFAULT_ROLE);
+    setPackView(NO_PACK_VIEW);
+    setEntries(null);
+    setRoleError(null);
     setLockedLabel(null);
     setTaskKey(null);
     setMode(null);
@@ -104,22 +142,23 @@ function RoleApprovalMenu() {
     setServerWorkGraph(null);
   }, [rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs]);
 
-  const report = (next: RoleId) => {
-    setRole(next);
-    if (isThread && threadId) {
-      void rpc
-        .call("setThreadRole", { threadId, role: next })
-        .catch(() => undefined);
-      return;
-    }
-    void rpc
-      .call("setPendingRole", { projectId, role: next })
-      .catch(() => undefined);
+  const report = (entry: RoleEntry) => {
+    // Keep the saved selection visible until the write succeeds.
+    setRoleError(null);
+    const reportError = (e: unknown) => {
+      setRoleError(e instanceof Error ? e.message : String(e));
+    };
+    const save = isThread && threadId
+      ? rpc.call("setThreadRole", { threadId, role: entry.token })
+      : rpc.call("setPendingRole", { projectId, role: entry.token });
+    void save
+      .then(() => setRoleRefresh((current) => current + 1))
+      .catch(reportError);
   };
 
   const switchMode = (nextMode: "auto" | "manual") => {
     setMode(nextMode);
-    if (role === "orchestrator") {
+    if (base === "orchestrator") {
       const targetPid = isThread ? undefined : (projectId ?? undefined);
       void rpc
         .call("setProjectApprovalMode", { projectId: effectivePid, mode: nextMode })
@@ -136,7 +175,7 @@ function RoleApprovalMenu() {
             })
             .catch(() => {});
         });
-    } else if (role === "executor" && taskKey) {
+    } else if (base === "executor" && taskKey) {
       void rpc
         .call("setTaskConfirmationMode", { taskKey, mode: nextMode })
         .catch(() => {});
@@ -147,10 +186,29 @@ function RoleApprovalMenu() {
     let alive = true;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const applyRole = (next: string) => {
+    type RoleAnswer = {
+      role?: string | null;
+      base?: string | null;
+      rolePackRev?: number | null;
+      rolePackActive?: boolean | null;
+      rolePackName?: string | null;
+    } | null | undefined;
+    const applyRole = (res: RoleAnswer, fallback: string) => {
       if (!alive) return;
-      if (PICKABLE.has(next)) {
+      const next = res?.role ?? fallback;
+      const nextBase = res?.base ?? next;
+      if (PICKABLE.has(next) || (PACK_TOKEN_RE.test(next) && PICKABLE.has(nextBase))) {
         setRole(next);
+        setBase(nextBase);
+        setPackView(
+          res?.rolePackRev !== undefined
+            ? {
+                rev: res?.rolePackRev ?? null,
+                active: res?.rolePackActive ?? null,
+                name: res?.rolePackName ?? null,
+              }
+            : NO_PACK_VIEW,
+        );
         setLockedLabel(null);
       } else {
         setLockedLabel(next === "helper" ? t("app.roleHelper") : next);
@@ -161,34 +219,42 @@ function RoleApprovalMenu() {
       isThread && threadId
         ? rpc
             .call("threadRole", { threadId })
-            .then((res) => applyRole(res?.role ?? "none"))
+            .then((res) => applyRole(res, "none"))
             .catch(() => {
               retryTimer = setTimeout(() => {
                 if (!alive) return;
                 void rpc
                   .call("threadRole", { threadId })
-                  .then((res) => applyRole(res?.role ?? "none"))
-                  .catch(() => applyRole("none"));
+                  .then((res) => applyRole(res, "none"))
+                  .catch(() => applyRole(null, "none"));
               }, 1000);
             })
         : rpc
             .call("pendingRole", { projectId })
-            .then((res) => applyRole(res?.role ?? DEFAULT_ROLE))
+            .then((res) => applyRole(res, DEFAULT_ROLE))
             .catch(() => {
               retryTimer = setTimeout(() => {
                 if (!alive) return;
                 void rpc
                   .call("pendingRole", { projectId })
-                  .then((res) => applyRole(res?.role ?? DEFAULT_ROLE))
-                  .catch(() => applyRole(DEFAULT_ROLE));
+                  .then((res) => applyRole(res, DEFAULT_ROLE))
+                  .catch(() => applyRole(null, DEFAULT_ROLE));
               }, 1000);
             });
 
     void loadRole();
+    // custom-roles §7.4 п.1: the list comes from `availableRoles`; a failed
+    // read keeps the built-in list (the menu without packs).
+    void rpc
+      .call("availableRoles", { projectId, threadId })
+      .then((res) => {
+        if (alive && Array.isArray(res?.roles)) setEntries(res.roles as RoleEntry[]);
+      })
+      .catch(() => {});
 
     // Mode loading for current thread/project: inside thread, omit targetPid so thread's project resolves cleanly without stale state from previous thread
     const targetPid = isThread ? undefined : (projectId ?? undefined);
-    if (role === "orchestrator") {
+    if (base === "orchestrator") {
       void rpc
         .call("projectApprovalMode", { projectId: targetPid, threadId: threadId ?? undefined })
         .then((res) => {
@@ -198,7 +264,7 @@ function RoleApprovalMenu() {
           if (res?.projectId) setResolvedProjectId(res.projectId);
         })
         .catch(() => {});
-    } else if (role === "executor") {
+    } else if (base === "executor") {
       void rpc
         .call("taskConfirmationMode", {
           threadId: threadId ?? undefined,
@@ -230,7 +296,7 @@ function RoleApprovalMenu() {
       alive = false;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
-  }, [projectId, threadId, isThread, role, rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs, effectivePid]);
+  }, [projectId, threadId, isThread, role, base, roleRefresh, rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs, effectivePid]);
 
   // Determine if workGraph is active: effective project mode (server is canonical source of truth; falls back to client project override and normalized global) (§29.2, §32.2)
   const workGraphVal = computeEffectiveWorkGraphMode(
@@ -238,19 +304,37 @@ function RoleApprovalMenu() {
     projectOverride,
     rawWorkGraph,
   );
-  const hasApproval = shouldShowApprovalMenu(workGraphVal, role);
+  // custom-roles §7.4 п.4: the approval section follows the archetype.
+  const hasApproval =
+    shouldShowApprovalMenu(workGraphVal, base) &&
+    (base !== "executor" || !PACK_TOKEN_RE.test(role) || taskKey !== null);
 
   const currentMode =
-    role === "orchestrator" ? mode : (mode ?? "auto");
+    base === "orchestrator" ? mode : (mode ?? "auto");
   const modeGlyph = currentMode === "manual" ? "👤" : "✅";
 
-  const activeOption = ROLE_OPTIONS.find((o) => o.id === role);
+  const list = entries ?? BUILTIN_ENTRIES;
+  const archetypeLabel = (id: string) => {
+    const key = ROLE_LABEL_KEYS.get(id);
+    return key ? t(key) : id;
+  };
+  const entryLabel = (entry: RoleEntry) =>
+    entry.kind === "pack" ? (entry.name ?? entry.token) : archetypeLabel(entry.token);
+  // custom-roles §7.4 п.2: a pack binding matches by revision, never by token.
+  const isCurrent = (entry: RoleEntry) =>
+    packView.rev !== null ? entry.pinned?.rev === packView.rev : entry.token === role;
+  const currentEntry = list.find(isCurrent);
+  const inactivePack = packView.rev !== null && packView.active === false;
   const roleLabel =
     lockedLabel !== null
       ? lockedLabel
-      : activeOption
-      ? t(activeOption.labelKey)
-      : role;
+      : inactivePack
+      ? (packView.name ?? role)
+      : currentEntry
+      ? entryLabel(currentEntry)
+      : PACK_TOKEN_RE.test(role)
+      ? (packView.name ?? role)
+      : archetypeLabel(role);
 
   return (
     <DropdownMenu.Root>
@@ -260,7 +344,7 @@ function RoleApprovalMenu() {
           className="orch-role-menu-trigger"
           title={
             hasApproval
-              ? role === "orchestrator"
+              ? base === "orchestrator"
                 ? `${roleLabel} (${t("app.approvalModeProject")}: ${
                     currentMode === "manual" ? t("app.modeManual") : t("app.modeAuto")
                   })`
@@ -284,6 +368,20 @@ function RoleApprovalMenu() {
           <DropdownMenu.Label className="orch-role-menu-label">
             {t("app.role")}
           </DropdownMenu.Label>
+          {inactivePack && lockedLabel === null && (
+            <DropdownMenu.Label className="orch-role-menu-label">
+              <span>{packView.name ?? role}</span>{" "}
+              <span style={{ opacity: 0.6 }}>
+                {t("app.rolePackBadge", { base: archetypeLabel(base) })}
+              </span>
+              <div style={{ opacity: 0.6, fontWeight: 400 }}>{t("app.rolePackInactive")}</div>
+            </DropdownMenu.Label>
+          )}
+          {roleError !== null && (
+            <DropdownMenu.Label className="orch-role-menu-label" style={{ color: "#f87171" }}>
+              {roleError}
+            </DropdownMenu.Label>
+          )}
           {lockedLabel !== null ? (
             <DropdownMenu.Item
               disabled
@@ -293,18 +391,27 @@ function RoleApprovalMenu() {
               <span style={{ color: "#4ade80", fontWeight: 600 }}>✓</span>
             </DropdownMenu.Item>
           ) : (
-            ROLE_OPTIONS.map((opt) => {
-              const isSelected = role === opt.id;
+            list.map((entry) => {
+              const isSelected = isCurrent(entry);
+              const disabled = entry.disabled === true;
               return (
                 <DropdownMenu.Item
-                  key={opt.id}
+                  key={entry.token}
                   className="orch-role-menu-item"
+                  disabled={disabled}
+                  title={entry.description}
+                  style={disabled ? { opacity: 0.45 } : undefined}
                   onSelect={() => {
-                    report(opt.id);
+                    if (!disabled) report(entry);
                   }}
                 >
                   <span style={{ fontWeight: isSelected ? 600 : 400 }}>
-                    {t(opt.labelKey)}
+                    {entryLabel(entry)}
+                    {entry.kind === "pack" && (
+                      <span style={{ opacity: 0.6, marginLeft: 6, fontSize: 11 }}>
+                        {t("app.rolePackBadge", { base: archetypeLabel(entry.base) })}
+                      </span>
+                    )}
                   </span>
                   {isSelected && (
                     <span style={{ color: "#4ade80", fontWeight: 600 }}>✓</span>

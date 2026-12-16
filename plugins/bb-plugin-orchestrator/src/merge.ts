@@ -7,7 +7,7 @@
  * `not-done`, `no-result`, `no-environment`, `dirty-coordinator`,
  * `detached-head`, `unknown-branch`, `result-missing`, `merge-in-progress`,
  * `already-merged`, `fix-delegated`, `merge-hook-failed`, `copy-not-restored`,
- * `copy-busy`, `nothing-to-merge`.
+ * `copy-busy`, `nothing-to-merge`, `role-path-violation` (custom-roles §10.3).
  *
  * Order: row checks (done, result, `merged`/`fix-delegated` repeats) →
  * coordinator environment → copy lock (a lock file in the copy's git dir,
@@ -37,6 +37,12 @@
  * git operations run off the `delegate` queue (§16.8): the autofix
  * delegation itself goes through `delegate`, which is queued internally.
  */
+import {
+  rolePackPinOf,
+  rolePackViolationSummary,
+  verifyRolePackPathsRange,
+  type RolePackGateDeps,
+} from "./role-pack-gate.js";
 import {
   existsSync,
   readFileSync,
@@ -171,6 +177,8 @@ export interface MergeDeps {
    */
   isExecutorLevel?(level: string, projectId?: string | null): boolean;
   protectedBranches?: readonly string[];
+  /** custom-roles §10.3: gate deps (tests inject a git spy / env). */
+  rolePackGate?: RolePackGateDeps;
   /** §16.6 + §41.9 п.6: `mergeAutofix` setting (per-project with global fallback) — off by default (report only). */
   mergeAutofix?: (projectId?: string | null) => boolean;
   /** §14 `--mark-merged` (r34.1): upstream-verification seams — bb
@@ -633,6 +641,30 @@ export async function runMerge(
       );
     }
     row = fresh;
+
+    // custom-roles §10.3 п.8: a pinned round merges only after the path
+    // gate passes on its result_sha in the coordinator repo.
+    if (row.role_pack_rev != null) {
+      const gate = await verifyRolePackPathsRange(
+        {
+          repoPath: repo,
+          row: rolePackPinOf(row),
+          rev: store.rolePackRevision(row.role_pack_rev),
+          resultSha,
+          remote: row.remote_host_id != null,
+        },
+        deps.rolePackGate ?? {},
+      );
+      if (!gate.ok) {
+        throw new OrchestratorError(
+          "role-path-violation",
+          t("mg.rolePathViolation", {
+            task: row.task_key,
+            paths: rolePackViolationSummary(gate.violations),
+          }),
+        );
+      }
+    }
 
     // §14 check 2: no unfinished merge/cherry-pick/revert/rebase in the
     // coordinator copy. `merge --no-commit` leaves a clean status, so the

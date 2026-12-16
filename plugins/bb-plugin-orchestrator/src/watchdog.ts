@@ -110,7 +110,15 @@ import {
   upstreamMergedSha,
   type UpstreamGit,
 } from "./upstream.js";
-import { DEFAULT_HANDOFF_PATH } from "./roles.js";
+import { DEFAULT_HANDOFF_PATH, delegationRoleBinding } from "./roles.js";
+import {
+  checkRolePackPin,
+  rolePackPinOf,
+  rolePackViolationSummary,
+  verifyRolePackPathsRange,
+  type RolePackGateDeps,
+  type RolePackViolation,
+} from "./role-pack-gate.js";
 import { isPluginUiFile, pluginNameForPaths } from "./staged.js";
 import { T_RU, type T } from "./i18n/index.js";
 import {
@@ -406,7 +414,7 @@ export interface WatchdogThreads {
   updatePluginMetadata?(args: {
     threadId: string;
     pluginId: "orchestrator";
-    set: { role: string };
+    set: { role: string; rolePack?: string };
   }): Promise<unknown>;
   /** §16.5: the executor's own report text (`bb thread output`). */
   output(args: { threadId: string }): Promise<{ output?: string | null } | null>;
@@ -457,6 +465,8 @@ export interface ReconcileSummary {
 
 export interface WatchdogDeps {
   store: DelegationStore;
+  /** custom-roles §10.3 (PLUG-539): role-pack gate seams (git runner, env). */
+  rolePackGate?: RolePackGateDeps;
   coordinatorWorktreeStore?: CoordinatorWorktreeStore;
   /** Zero-Leak §3.2 п.3: the task's repository for its diff (reissue gate). */
   resolveRepoRoot?: (row: DelegationRow) => Promise<string | undefined>;
@@ -1020,6 +1030,8 @@ type CoordinatorFailoverState = {
   effort?: string;
   projectId?: string;
   role?: CoordinatorRole;
+  /** custom-roles §8 п.5: the source binding, copied as is. */
+  rolePack?: { packId: string; rev: number } | null;
   targetThreadId?: string;
   reason?: CoordinatorFailoverReason;
   selfStopped?: boolean;
@@ -2233,17 +2245,115 @@ export function createWatchdog(deps: WatchdogDeps) {
   const isRemoteDelegationRow = (row: DelegationRow): boolean =>
     row.remote_host_id != null || row.remote_epoch != null;
 
+  // custom-roles §8 п.4 (PLUG-539): the round's reference role of a row
+  // with a pinned pack — the revision's extends, never the current level
+  // role nor the thread's current role.
+  const rolePackRevOf = (row: DelegationRow) =>
+    row.role_pack_rev != null ? store.rolePackRevision(row.role_pack_rev) : undefined;
+  const pinnedRoundRole = (
+    row: DelegationRow,
+    policy: Policy | null | undefined,
+  ): string | undefined => {
+    if (row.role_pack_rev == null) return undefined;
+    const b = delegationRoleBinding(row, policy, (rev) => store.rolePackRevision(rev));
+    if (b.revMissing) {
+      log.warn?.(`orchestrator: role-pack-rev-missing: ${row.role_pack ?? "?"}@${row.role_pack_rev} — #${row.id}`);
+    } else if (b.drift) {
+      log.warn?.(`orchestrator: role-pack-level-drift: #${row.id} level ${row.level} extends ${b.role}`);
+    }
+    return b.role;
+  };
+
+  const rolePackGateDeps = (): RolePackGateDeps => ({
+    ...deps.rolePackGate,
+    log: (m) => log.warn?.(m),
+  });
+  /** custom-roles §10.3 п.8: the pull input of a pinned remote row. */
+  const rolePackPullInput = (row: DelegationRow) =>
+    row.role_pack_rev != null
+      ? {
+          revId: row.role_pack_rev,
+          rev: rolePackRevOf(row),
+          anchor: row.role_pack_base_sha ?? "",
+          targetUrl: row.role_pack_target_url ?? null,
+          targetBranch: row.role_pack_target_branch ?? null,
+        }
+      : null;
+  /** custom-roles §10.3 п.9: terminal refusal without reissue — one
+   * transaction, one coordinator line; a remote row is fenced and freed. */
+  const rolePathViolationFinal = async (
+    row: DelegationRow,
+    violations: readonly RolePackViolation[],
+  ): Promise<boolean> => {
+    const paths = rolePackViolationSummary(violations);
+    let moved = false;
+    store.inTransaction(() => {
+      store.addSetupError(row.id, "role-path-violation", paths);
+      moved = store.markFailedFinal(row.id, "excluded:role-path-violation", now(), ["running"]);
+    });
+    if (!moved) return false;
+    clearMarks(row.id);
+    const failed = store.get(row.id) ?? row;
+    await report(
+      failed,
+      t("wd.rolePathViolation", {
+        task: failed.task_key,
+        pack: failed.role_pack ?? "?",
+        paths,
+      }),
+    );
+    if (isRemoteDelegationRow(failed)) {
+      await stopRemoteLeaseLoop(failed.id);
+      store.closeRemoteEpoch(failed.task_key);
+      deps.workerPoolHealth?.releaseDelegateSlot(failed.id);
+      await fenceRemoteRowBestEffort(failed, "role-path-violation");
+      await cleanupRemoteRowBestEffort(failed);
+    }
+    return true;
+  };
+  /** custom-roles §10.3 п.8: the local final — HEAD of the round's copy is
+   * read ONCE, gated, and that same SHA becomes the result. */
+  const localRolePackGate = async (
+    row: DelegationRow,
+  ): Promise<{ ok: true; verifiedSha: string } | { ok: false; violations: RolePackViolation[] }> => {
+    const anchor = row.role_pack_base_sha ?? "";
+    const unverifiable = {
+      ok: false as const,
+      violations: [{ commit: anchor, path: "", reason: "unverifiable" as const }],
+    };
+    if (!deps.round || !row.thread_id) return unverifiable;
+    let envPath: string | undefined;
+    let head = "";
+    try {
+      const env = await deps.round.environment(row.thread_id);
+      envPath = env?.path ?? undefined;
+      if (!envPath) return unverifiable;
+      head = (await deps.round.git(envPath, ["rev-parse", "HEAD"])).trim();
+    } catch {
+      return unverifiable;
+    }
+    if (!SHA40_RE.test(head)) return unverifiable;
+    const res = await verifyRolePackPathsRange(
+      { repoPath: envPath, row: rolePackPinOf(row), rev: rolePackRevOf(row), resultSha: head },
+      rolePackGateDeps(),
+    );
+    return res.ok ? { ok: true, verifiedSha: head } : { ok: false, violations: res.violations };
+  };
+
   const isAuditorDelegationRow = (
     row: DelegationRow,
     resolvedPolicy?: Policy | null,
   ): boolean => {
-    if (row.level === "review" || row.level === RELEASE_AUDIT_LEVEL) return true;
+    if (row.level === RELEASE_AUDIT_LEVEL) return true;
+    if (row.role_pack_rev == null && row.level === "review") return true;
     const pid = rowEffectiveProjectId(row);
     const pol =
       resolvedPolicy ??
       (pid && deps.policyForProject ? deps.policyForProject(pid) : null) ??
       deps.policy?.() ??
       null;
+    const pinned = pinnedRoundRole(row, pol);
+    if (pinned !== undefined) return pinned === "auditor";
     if (pol && levelRole(pol, row.level) === "auditor") return true;
     const role = row.thread_id ? store.threadRole(row.thread_id)?.role : null;
     return role === "auditor" || role === "release-auditor";
@@ -2733,6 +2843,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     ) {
       return;
     }
+    // custom-roles §10.3 п.8: a `git: none` round never runs checkpoints.
+    if (row.role_pack_rev != null && rolePackRevOf(row)?.git_mode === "none") return;
     if (remoteCheckpointLoops.has(row.id)) return;
     const pool = deps.workerPoolHealth;
     const hostClient = pool?.getHostClient();
@@ -2771,7 +2883,9 @@ export function createWatchdog(deps: WatchdogDeps) {
         const attachNow = parseRowAttach(cur);
         const isSpecOnly =
           isSpecLevel(policyNow, cur.level) || attachNow?.specOnly === true;
-        const continueFromSha = await resolveRemoteContinueFromSha(repoPath, cur);
+        // custom-roles §2 п.1: a pinned round never re-resolves continue_from.
+        const continueFromSha =
+          cur.role_pack_rev != null ? null : await resolveRemoteContinueFromSha(repoPath, cur);
         const nodeLookup = pool.getNodeByHostId(cur.remote_host_id);
         return pullRemoteDelegationIntoQuarantine({
           store,
@@ -2785,6 +2899,8 @@ export function createWatchdog(deps: WatchdogDeps) {
           epoch: cur.remote_epoch,
           baseSha: cur.remote_base_sha,
           continueFromSha,
+          rolePack: rolePackPullInput(cur),
+          rolePackGateDeps: rolePackGateDeps(),
           bundleMaxBytes: pool.getConfig().bundleMaxBytes,
           cacheRoot: nodeLookup?.node.cacheRoot,
           final: false,
@@ -2820,6 +2936,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       hasSetupError(fresh0, "audit-input-lost") ||
       hasSetupError(fresh0, "review-verdict-unreadable") ||
       hasSetupError(fresh0, "spec-code-violation") ||
+      hasSetupError(fresh0, "role-path-violation") ||
       hasSetupError(fresh0, "remote-pull-failed");
     if (isRemoteDelegationRow(fresh0) && !exclBeforeGate) {
       const gate = await gateRemoteDelegationForFailover(fresh0, {
@@ -2845,6 +2962,8 @@ export function createWatchdog(deps: WatchdogDeps) {
         ? "review-verdict-unreadable"
         : hasSetupError(cur, "spec-code-violation")
           ? "spec-code-violation"
+          : hasSetupError(cur, "role-path-violation")
+            ? "role-path-violation"
           : hasSetupError(cur, "remote-pull-failed")
             ? "remote-pull-failed"
             : null;
@@ -3191,13 +3310,20 @@ export function createWatchdog(deps: WatchdogDeps) {
    * nothing, so the check does not run for them; env/git failures land
    * in `round-result`, never in the outcome.
    */
-  const collectRoundResult = async (row: DelegationRow) => {
+  const collectRoundResult = async (
+    row: DelegationRow,
+    opts?: { verifiedSha?: string },
+  ) => {
     // §6.2 п.1, §6.4 п.3 (PLUG-486): remote delegations NEVER query local
     // `deps.round.environment(row.thread_id)` (the worker path lives on a remote host).
     if (isRemoteDelegationRow(row)) return;
     if (!deps.round || !row.thread_id) return;
     if (row.level === "review") return;
-    const role = store.threadRole(row.thread_id)?.role;
+    // custom-roles §8 п.4: a pinned round classifies by its revision.
+    const pinned = row.role_pack_rev != null;
+    const role = pinned
+      ? pinnedRoundRole(row, await monitoringPolicyForRow(row))
+      : store.threadRole(row.thread_id)?.role;
     if (role === "auditor" || role === "release-auditor") return;
     try {
       const env = await deps.round.environment(row.thread_id);
@@ -3210,7 +3336,25 @@ export function createWatchdog(deps: WatchdogDeps) {
         return;
       }
       const git = (args: string[]) => deps.round!.git(env.path!, args);
-      const sha = (await git(["rev-parse", "HEAD"])).trim();
+      // custom-roles §10.3 п.8: a pinned row records exactly the gated SHA —
+      // the local final passes it; other paths read HEAD ONCE and gate it
+      // before anything is written.
+      let sha: string;
+      if (pinned && opts?.verifiedSha) {
+        sha = opts.verifiedSha;
+      } else {
+        sha = (await git(["rev-parse", "HEAD"])).trim();
+        if (pinned) {
+          const gate = await verifyRolePackPathsRange(
+            { repoPath: env.path, row: rolePackPinOf(row), rev: rolePackRevOf(row), resultSha: sha },
+            rolePackGateDeps(),
+          );
+          if (!gate.ok) {
+            store.addSetupError(row.id, "role-path-violation", rolePackViolationSummary(gate.violations));
+            return;
+          }
+        }
+      }
       const branch = await git(["symbolic-ref", "--short", "HEAD"])
         .then((s) => s.trim())
         .catch(() => null);
@@ -3231,8 +3375,11 @@ export function createWatchdog(deps: WatchdogDeps) {
       // never from `mergeBaseBranch`, whose drift made «коммитов нет»
       // unsound in later rounds.
       let commits: number | null = null;
-      let start = row.continue_from?.trim() || null;
-      if (!start) {
+      // custom-roles §2 п.1: a pinned round counts from its immutable anchor.
+      let start = pinned
+        ? row.role_pack_base_sha?.trim() || null
+        : row.continue_from?.trim() || null;
+      if (!start && !pinned) {
         const ref = (branch ?? env.branchName)?.trim();
         if (ref) {
           const reflog = await git([
@@ -3252,7 +3399,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
       }
       if (start) {
-        const out = await git(["rev-list", "--count", `${start}..HEAD`]);
+        const out = await git(["rev-list", "--count", `${start}..${pinned ? sha : "HEAD"}`]);
         const n = Number(out.trim());
         commits = Number.isFinite(n) ? n : 0;
       }
@@ -4340,6 +4487,233 @@ ${specNextStep}` : ""),
     }
   };
 
+  /**
+   * custom-roles §10.3 п.8 (PLUG-539): the ONE remote final of a pinned
+   * row — verdict, second missing verdict, round without review. Order:
+   * checkpoints stopped → pin check (no snapshot on failure) → gated pull
+   * → `done` + verdict → contract materialization → result → cleanup.
+   */
+  const finalizeRemoteRolePackRound = async (
+    row: DelegationRow,
+    opts: {
+      reviewVerdict:
+        | { verdict: string; blockers: number | null; findings?: unknown; target?: "code" | "design" | "spec" }
+        | undefined;
+      noVerdict: boolean;
+      thread: WatchdogThreadDto;
+      isSpecOnly: boolean;
+    },
+  ): Promise<void> => {
+    const { reviewVerdict } = opts;
+    await stopRemoteCheckpointLoop(row.id);
+    const rev = rolePackRevOf(row);
+    const anchor = row.role_pack_base_sha ?? "";
+    const unverifiable: RolePackViolation[] = [{ commit: anchor, path: "", reason: "unverifiable" }];
+    // (2a) the pin precondition — before any snapshot request.
+    if (
+      !rev ||
+      rev.id !== row.role_pack_rev ||
+      !SHA40_RE.test(anchor) ||
+      row.remote_base_sha !== anchor
+    ) {
+      await rolePathViolationFinal(row, unverifiable);
+      return;
+    }
+    const pool = deps.workerPoolHealth;
+    const hostClient = pool?.getHostClient();
+    const repoPath = await deps.resolveRepoRoot?.(row);
+    if (!pool || !hostClient || !repoPath || !row.remote_host_id || !row.remote_epoch) {
+      const reason = "remote-pull-context-unavailable";
+      if (row.remote_node_id) pool?.reportNodeFailure(row.remote_node_id, reason);
+      await toFailed(row, reason, { infrastructureFailover: true });
+      return;
+    }
+    const pin = await checkRolePackPin(
+      { repoPath, row: rolePackPinOf(row), rev, remote: true },
+      rolePackGateDeps(),
+    );
+    if (!pin.ok) {
+      await rolePathViolationFinal(row, pin.violations);
+      return;
+    }
+    let agentOutput: string | null = null;
+    if (rev.git_mode !== "none" && row.thread_id) {
+      try {
+        agentOutput = (await deps.threads.output({ threadId: row.thread_id }))?.output ?? null;
+      } catch {
+        agentOutput = null;
+      }
+      if (!agentOutput) {
+        const fallbackText = (opts.thread as { lastAssistantText?: string | null }).lastAssistantText;
+        if (typeof fallbackText === "string" && fallbackText.trim()) agentOutput = fallbackText;
+      }
+    }
+    const nodeLookup = pool.getNodeByHostId(row.remote_host_id);
+    const pullRes = await pullRemoteDelegationIntoQuarantine({
+      store,
+      hostClient,
+      repoPath,
+      delegationId: row.id,
+      taskKey: row.task_key,
+      threadId: row.thread_id,
+      hostId: row.remote_host_id,
+      nodeId: row.remote_node_id ?? nodeLookup?.node.id ?? row.remote_host_id,
+      epoch: row.remote_epoch,
+      baseSha: anchor,
+      continueFromSha: null,
+      bundleMaxBytes: pool.getConfig().bundleMaxBytes,
+      cacheRoot: nodeLookup?.node.cacheRoot,
+      final: true,
+      isSpecOnly: opts.isSpecOnly,
+      rolePack: rolePackPullInput(row),
+      rolePackGateDeps: rolePackGateDeps(),
+      recordEvent: (kind, payload) => store.recordTaskEvent(kind, payload, now()),
+    });
+    if (!pullRes.ok) {
+      if (pullRes.kind === "role-path-violation") {
+        await rolePathViolationFinal(row, pullRes.violations ?? unverifiable);
+        return;
+      }
+      if (pullRes.kind === "stale-epoch") return;
+      if (pullRes.kind === "spec-code-violation" || pullRes.kind === "integrity") {
+        const spec = pullRes.kind === "spec-code-violation";
+        const code = spec ? "spec-code-violation" : "remote-pull-failed";
+        const detail = spec
+          ? (pullRes.codePaths ?? []).slice(0, 5).join(", ")
+          : `${pullRes.code}: ${pullRes.message}`;
+        let moved = false;
+        store.inTransaction(() => {
+          store.addSetupError(row.id, code, detail);
+          moved = store.markFailedFinal(row.id, `excluded:${code}`, now(), ["running"]);
+        });
+        if (!moved) return;
+        clearMarks(row.id);
+        const failed = store.get(row.id) ?? row;
+        await report(
+          failed,
+          spec
+            ? t("wd.specCodeViolation", { task: failed.task_key, id: failed.id, files: detail })
+            : t("wd.remotePullFailed", { task: failed.task_key, id: failed.id, reason: detail.slice(0, 300) }),
+        );
+        await stopRemoteLeaseLoop(failed.id);
+        store.closeRemoteEpoch(failed.task_key);
+        deps.workerPoolHealth?.releaseDelegateSlot(failed.id);
+        await fenceRemoteRowBestEffort(failed, code);
+        await cleanupRemoteRowBestEffort(failed);
+        return;
+      }
+      const reason = `${pullRes.code}: ${pullRes.message}`;
+      if (row.remote_node_id) pool.reportNodeFailure(row.remote_node_id, reason);
+      await toFailed(row, reason, { infrastructureFailover: true });
+      return;
+    }
+    // (4) only now — done + the verdict claim.
+    let verdictClaimed = false;
+    if (
+      !store.setStatusIf(row.id, "running", "done", {
+        reviewVerdict,
+        onVerdictClaimed: () => {
+          verdictClaimed = true;
+        },
+      })
+    ) {
+      return;
+    }
+    clearMarks(row.id);
+    const finished = store.get(row.id) ?? row;
+    // (5) a successful remote spec_review materializes the contract.
+    if (verdictClaimed && reviewVerdict?.verdict === "OK" && reviewVerdict.blockers === 0) {
+      const taskProjId =
+        store.getTask(finished.task_key)?.project_id ?? rowEffectiveProjectId(finished);
+      const policyNow = deps.loadPolicyForProject
+        ? (await deps.loadPolicyForProject(taskProjId).catch(() => null))?.policy ?? null
+        : deps.policy?.() ?? (await deps.loadPolicy().catch(() => null))?.policy ?? null;
+      await materializeSpecReviewContractOnVerdict({
+        store,
+        delegation: finished,
+        reviewVerdict,
+        cmd: deps.cmd,
+        approvalMode: deps.approvalMode,
+        policy: policyNow,
+        project: deps.project,
+        resolveProject: deps.resolveProject,
+        workGraphMode: deps.workGraphMode,
+        log,
+      }).catch((e) =>
+        log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
+      );
+    }
+    // (6) the round's outcome.
+    if (rev.git_mode !== "none") {
+      const problems: string[] = [];
+      if (finished.no_code) {
+        if (pullRes.commits > 0) problems.push(t("wd.noCodeCommits", { n: pullRes.commits }));
+      } else if (pullRes.commits === 0) {
+        problems.push(t("wd.noCommits"));
+      }
+      if (pullRes.dirty) problems.push(t("wd.dirtyCopy"));
+      if (problems.length) {
+        store.addSetupError(finished.id, "round-problems", problems.join("; "));
+      } else {
+        store.clearSetupError(finished.id, "round-problems");
+      }
+      try {
+        if (pullRes.headSha && anchor !== pullRes.headSha) {
+          const diffRes = await runRemoteGitAsync(repoPath, [
+            "diff",
+            "--name-only",
+            anchor,
+            pullRes.headSha,
+          ]);
+          const changed = diffRes.exitCode === 0 ? diffRes.stdout.split("\n").filter(Boolean) : [];
+          if (changed.length > 0) {
+            const uiFiles = changed.filter(isPluginUiFile);
+            store.recordStagedFeature({
+              taskKey: finished.task_key,
+              projectId: finished.project_id,
+              pluginName: pluginNameForPaths(uiFiles.length ? uiFiles : changed, repoPath),
+              branchName: pullRes.promotedBranch,
+              resultSha: pullRes.headSha,
+              uiTouched: uiFiles.length > 0,
+              uiFiles,
+            });
+          }
+        }
+      } catch (e) {
+        log.warn?.(`orchestrator: remote staged feature ${finished.task_key}: ${message(e)}`);
+      }
+      await reportRemoteDelegationToTracker({
+        store,
+        bbCli: deps.bbCli,
+        row: finished,
+        agentOutput,
+        promotedBranch: pullRes.promotedBranch,
+        headSha: pullRes.headSha,
+        commits: pullRes.commits,
+        dirty: pullRes.dirty,
+        isAuditor: false,
+        log,
+      }).catch((e) => {
+        log.warn?.(
+          `orchestrator: remote tracker bridge ${finished.task_key} #${finished.id}: ${message(e)}`,
+        );
+      });
+    }
+    if (opts.noVerdict) {
+      await report(
+        finished,
+        t("wd.reviewNoVerdict", { task: finished.task_key, thread: finished.thread_id ?? "—" }),
+      );
+      store.setResultNotified(finished.id, "plugin");
+    } else {
+      await deliverResult(store.get(finished.id) ?? finished);
+    }
+    // (7)
+    await stopRemoteLeaseLoop(finished.id);
+    await fenceRemoteRowBestEffort(finished, "done");
+    await cleanupRemoteRowBestEffort(finished);
+  };
+
   const evaluateIdle = async (
     row: DelegationRow,
     thread: WatchdogThreadDto,
@@ -4430,10 +4804,12 @@ ${specNextStep}` : ""),
       // the one coordinator line instead of §16.5's delivery; the
       // auditor's release is rejected «аудит без вердикта»).
       const r31Policy = await monitoringPolicyForRow(row);
+      // custom-roles §8 п.4: a pinned pack classifies by its extends.
       const r31Role =
         row.level === RELEASE_AUDIT_LEVEL
           ? "release-audit"
-          : levelRole(r31Policy, row.level);
+          : (pinnedRoundRole(row, r31Policy) ?? levelRole(r31Policy, row.level));
+      let pinnedVerifiedSha: string | undefined;
       // §18.5: вердикт ревьюера — в событие review.verdict той же
       // транзакцией, что и переход в done (у release-audit исход —
       // события выкладки).
@@ -4536,6 +4912,25 @@ ${specNextStep}` : ""),
           ) {
             return;
           }
+          // custom-roles §10.3 п.8: a pinned row is gated before `done` —
+          // the remote one through the single remote final path.
+          if (row.role_pack_rev != null) {
+            if (isRemoteDelegationRow(row)) {
+              await finalizeRemoteRolePackRound(row, {
+                reviewVerdict: undefined,
+                noVerdict: true,
+                thread,
+                isSpecOnly: false,
+              });
+              return;
+            }
+            const gate = await localRolePackGate(row);
+            if (!gate.ok) {
+              await rolePathViolationFinal(row, gate.violations);
+              return;
+            }
+            pinnedVerifiedSha = gate.verifiedSha;
+          }
           // Н10 (ревью PLUG-244 заход 1): выкладка аудитора отклоняется
           // ДО перехода делегирования в done — насос, прочитав
           // «done + auditing», успел бы отклонить её своей строкой
@@ -4571,7 +4966,7 @@ ${specNextStep}` : ""),
           if (!store.setStatusIf(row.id, "running", "done")) return;
           clearMarks(row.id);
           const finished = store.get(row.id) ?? row;
-          await collectRoundResult(finished);
+          await collectRoundResult(finished, { verifiedSha: pinnedVerifiedSha });
           if (finished.level !== RELEASE_AUDIT_LEVEL) {
             await report(
               finished,
@@ -4615,6 +5010,17 @@ ${specNextStep}` : ""),
         isSpecLevel(policyForSpec, row.level) ||
         attachForSpec?.specOnly === true;
 
+      // custom-roles §10.3 п.8: EVERY outcome of a pinned remote row (any
+      // archetype) goes through the one remote final path.
+      if (isRemoteDelegationRow(row) && row.role_pack_rev != null) {
+        await finalizeRemoteRolePackRound(row, {
+          reviewVerdict,
+          noVerdict: false,
+          thread,
+          isSpecOnly: isSpecOnlyRound,
+        });
+        return;
+      }
       if (
         isRemoteDelegationRow(row) &&
         r31Role !== "auditor" &&
@@ -4871,6 +5277,17 @@ ${specNextStep}` : ""),
         }
       }
 
+      // custom-roles §10.3 п.8: the local final of a pinned round — HEAD
+      // read once, gated BEFORE `done` / verdict / result; that SHA is the
+      // result (HEAD is not re-read afterwards).
+      if (row.role_pack_rev != null) {
+        const gate = await localRolePackGate(row);
+        if (!gate.ok) {
+          await rolePathViolationFinal(row, gate.violations);
+          return;
+        }
+        pinnedVerifiedSha = gate.verifiedSha;
+      }
       // PLUG-184: the status move is conditional — a row that left
       // `running` meanwhile (manual cancel, revive) never flips to done.
       let verdictClaimed = false;
@@ -4919,7 +5336,7 @@ ${specNextStep}` : ""),
           log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
         );
       }
-      await collectRoundResult(finished);
+      await collectRoundResult(finished, { verifiedSha: pinnedVerifiedSha });
       // §16.5: the §4.1 round result is collected — now the result
       // message goes out (or is recorded for the §7 resend pass).
       await deliverResult(finished);
@@ -5207,20 +5624,44 @@ ${specNextStep}` : ""),
       if (!state.role || !state.projectId || !state.toProvider || !deps.threads.updatePluginMetadata) {
         throw new Error("coordinator failover is missing the transfer context");
       }
+      const pack = state.rolePack ?? null;
+      if (state.role === "orchestrator" && pack) {
+        // custom-roles §9 п.3: the successor must be a root coordinator before
+        // the write. Only a pack transfer is checked here — the failover of a
+        // thread without a pack keeps its behavior (PLUG-539 «не менять»);
+        // the read side (§9 п.2) still resets a non-root built-in row.
+        const dto = await getFailoverThread(target);
+        const targetRow = store.threadRole(target);
+        if (!dto || dto.parentThreadId != null || store.byThreadId(target) || store.helperByThreadId(target) ||
+            targetRow?.source === "delegate") {
+          await blockCoordinatorFailover(id, { ...state, targetThreadId: target }, "handoff-failed");
+          return;
+        }
+      }
       const mark = store.handoffRoleMark(target);
+      const written = store.threadRole(target);
       if (mark?.via !== "failover" || mark.source !== id ||
-          store.threadRole(target)?.role !== state.role || store.threadRole(target)?.source !== "owner") {
+          written?.role !== state.role || written?.source !== "owner" ||
+          (written?.role_pack ?? null) !== (pack?.packId ?? null) ||
+          (written?.role_pack_rev ?? null) !== (pack?.rev ?? null)) {
         store.inTransaction(() => {
-          store.setThreadRole(target, state.role!, "owner");
+          store.setThreadRole(target, state.role!, "owner", pack);
           store.metaSet(`handoff_role:${target}`, JSON.stringify({
             source: id, role: state.role, via: "failover", at: now(), listChecked: true,
+            ...(pack ? { rolePack: pack.packId, rolePackRev: pack.rev } : {}),
           }));
           if (mark?.source !== id || mark.role !== state.role) {
-            store.recordTaskEvent("role.inherited", { thread: target, source: id, role: state.role, via: "failover" }, now());
+            store.recordTaskEvent("role.inherited", {
+              thread: target, source: id, role: state.role, via: "failover",
+              ...(pack ? { rolePack: pack.packId, rolePackRev: pack.rev } : {}),
+            }, now());
           }
         });
       }
-      await deps.threads.updatePluginMetadata({ threadId: target, pluginId: "orchestrator", set: { role: state.role } });
+      await deps.threads.updatePluginMetadata({
+        threadId: target, pluginId: "orchestrator",
+        set: pack ? { role: state.role, rolePack: pack.packId } : { role: state.role },
+      });
 
       const rebound = store.inTransaction(() => {
         if (current?.state.rebound) return current.state.rebound;
@@ -5453,7 +5894,10 @@ ${specNextStep}` : ""),
       return;
     }
     const projectId = fresh.projectId;
-    const state = { ...detected, fromProvider: fresh.providerId, projectId, role };
+    const sourceRow = store.threadRole(id);
+    const rolePack = sourceRow?.role_pack != null && sourceRow.role_pack_rev != null
+      ? { packId: sourceRow.role_pack, rev: sourceRow.role_pack_rev } : null;
+    const state = { ...detected, fromProvider: fresh.providerId, projectId, role, rolePack };
     const projectRole = JSON.stringify([projectId, role]);
     // Keep the limit atomic across different failed roots in the same project and role.
     if (coordFailoverProjects.has(projectRole)) return;

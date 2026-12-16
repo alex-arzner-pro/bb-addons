@@ -1063,3 +1063,106 @@ export function parseAddedLines(diffText: string): AddedLine[] {
   return parsePatchWithCompleteness(diffText).addedLines;
 }
 
+
+// ── custom-roles §10.1–§10.2 (PLUG-539, ADR-0083): role-pack commit paths ──
+// Shared by the server gate (`src/role-pack-gate.ts`) and the shipped
+// `pre-commit` hook — one implementation of the path rules.
+
+const roleGlobSegmentRe = (seg: string): RegExp =>
+  new RegExp(
+    "^" +
+      seg
+        .split("*")
+        .map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+        .join("[^/]*") +
+      "$",
+  );
+
+function matchRoleGlobSegments(globSegs: readonly string[], pathSegs: readonly string[]): boolean {
+  const go = (i: number, j: number): boolean => {
+    if (i === globSegs.length) return j === pathSegs.length;
+    const g = globSegs[i]!;
+    if (g === "**") {
+      for (let k = j; k <= pathSegs.length; k++) if (go(i + 1, k)) return true;
+      return false;
+    }
+    if (j === pathSegs.length) return false;
+    return roleGlobSegmentRe(g).test(pathSegs[j]!) && go(i + 1, j + 1);
+  };
+  return go(0, 0);
+}
+
+/** custom-roles §10.1 п.1: segment glob matcher (`*` within a segment,
+ * a whole `**` segment = zero or more segments); path and glob in NFC,
+ * case-sensitive. True when the path matches at least one glob. */
+export function matchRoleAllowedPath(path: string, globs: readonly string[]): boolean {
+  if (typeof path !== "string" || path.length === 0) return false;
+  const pathSegs = path.normalize("NFC").split("/");
+  return globs.some(
+    (g) => typeof g === "string" && g.length > 0 && matchRoleGlobSegments(g.normalize("NFC").split("/"), pathSegs),
+  );
+}
+
+/** custom-roles §10.1 п.2: `.bb/orchestrator/roles` or anything under it,
+ * in any letter case and any Unicode composition. */
+export function isProtectedDotBbRolePath(path: string): boolean {
+  if (typeof path !== "string") return false;
+  const p = path.normalize("NFC").toLowerCase();
+  return p === ".bb/orchestrator/roles" || p.startsWith(".bb/orchestrator/roles/");
+}
+
+const COORDINATOR_ROOT_DOC_FILES = new Set([
+  "README.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
+  ".bb/AGENTS.md",
+  ".gitignore",
+  ".gitattributes",
+  ".editorconfig",
+]);
+
+/** custom-roles §10.1 п.3: the same logic as `isCoordinatorDocPath` in
+ * `hooks/pre-commit` (orchestrator §24.1 п.4) — the hook keeps its own
+ * copy; a test compares both on one path table. */
+export function isCoordinatorDocPath(p: string): boolean {
+  if (typeof p !== "string" || p.length === 0) return false;
+  let clean = p;
+  while (clean.startsWith("./")) {
+    clean = clean.slice(2);
+  }
+  if (clean.length === 0 || clean.startsWith("/") || clean.includes("\\")) return false;
+  const segments = clean.split("/");
+  if (segments.includes("..")) return false;
+  if (COORDINATOR_ROOT_DOC_FILES.has(clean)) return true;
+  if (clean.startsWith("docs/") && clean.length > "docs/".length) return true;
+  if (clean.startsWith(".bb/acceptance/") && clean.length > ".bb/acceptance/".length) return true;
+  return false;
+}
+
+export type RolePackGitMode = "none" | "docs-only" | "paths" | "worktree";
+export type RolePackViolationReason =
+  | "commit-forbidden"
+  | "outside-allowed"
+  | "protected-role-path"
+  | "symlink"
+  | "gitlink"
+  | "unverifiable";
+
+/** custom-roles §10.2: the violation of one raw diff entry, or null.
+ * `D` and `T` are checked like additions and edits. */
+export function checkRolePackEntry(
+  entry: Pick<RawDiffEntry, "oldMode" | "newMode" | "path">,
+  gitMode: RolePackGitMode | string,
+  allowedPaths: readonly string[],
+): RolePackViolationReason | null {
+  const strict = gitMode === "docs-only" || gitMode === "paths";
+  if (strict) {
+    if (entry.oldMode === "120000" || entry.newMode === "120000") return "symlink";
+    if (entry.oldMode === "160000" || entry.newMode === "160000") return "gitlink";
+  }
+  if (isProtectedDotBbRolePath(entry.path)) return "protected-role-path";
+  if (gitMode === "docs-only" && !isCoordinatorDocPath(entry.path)) return "outside-allowed";
+  if (gitMode === "paths" && !matchRoleAllowedPath(entry.path, allowedPaths)) return "outside-allowed";
+  return null;
+}

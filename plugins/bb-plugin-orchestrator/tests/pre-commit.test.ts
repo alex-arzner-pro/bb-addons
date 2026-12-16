@@ -965,3 +965,113 @@ if (isDriverCfg) {
     assert.ok(logged[0]!.includes("^diff\\.swift\\.(binary|command|textconv)$"));
   }
 });
+
+// ────────────────────────────────────────────────────────────────────────
+// PLUG-539 (CR5): the early barrier of role packs (custom-roles §10.4)
+// ────────────────────────────────────────────────────────────────────────
+
+async function setupPackHookRepo(
+  prefix: string,
+  fm: { extends: string; git: string; allowedPaths?: string[] },
+  opts: { specRound?: boolean } = {},
+) {
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  const base = await setupHookRepo(prefix, "executor");
+  // the base tree: one code file and one doc, committed without a role
+  assert.equal(stageAndCommit(base.repo, base.noRoleEnv, { "src/app.ts": "export const app = 1;\n", "docs/a.md": "a\n" }).status, 0);
+  const db = new Database(base.dbPath);
+  const store = new DelegationStore(db);
+  const roleMd = `---\n${JSON.stringify({ id: "syn-pack", name: "Syn", description: "Synthetic", ...fm })}\n---\nBody.\n`;
+  const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(roleMd)]]), { scope: "*" });
+  assert.ok(compiled.ok, JSON.stringify(!compiled.ok && compiled.issues));
+  const { revId } = installRolePackRevision(store, compiled.compiled, { scope: "*", sourceKind: "test" });
+  store.setThreadRole(base.threadId, fm.extends, "owner", { packId: "syn-pack", rev: revId });
+  if (opts.specRound) {
+    const row = store.insert({
+      taskKey: "TST-9", coordinatorThreadId: "coord-thread-1", projectId: "proj_syn",
+      level: "spec", route: "r", preset: "p", provider: "claude-code",
+    });
+    db.prepare("UPDATE delegations SET thread_id = ?, role_pack = 'syn-pack', role_pack_rev = ? WHERE id = ?")
+      .run(base.threadId, revId, row.id);
+    rmSync(base.bbDb, { force: true });
+    initBbDb(base.bbDb, [[base.threadId, "env_syn"]], [["env_syn", base.repo]]);
+  }
+  db.close();
+  return base;
+}
+
+const RP_PATH = /пакет роли разрешает коммит только в свои пути/;
+const RP_MODE = /пакет роли запрещает символические ссылки и подмодули/;
+const RP_NONE = /роль без git: коммиты запрещены/;
+
+test("PLUG-539 (CR5) hook: paths executor — outside path refused, allowed passes, a symlink outside is rolePackMode, a copy of an untouched file passes", async () => {
+  const { repo, env } = await setupPackHookRepo("orch-pc-539-paths-", { extends: "executor", git: "paths", allowedPaths: ["docs/**"] });
+  const bad = stageAndCommit(repo, env, { "src/new.ts": "export {};\n" });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, RP_PATH);
+  assert.match(bad.stderr, /src\/new\.ts/);
+  assert.equal(git(repo, ["reset", "-q", "HEAD"], env).status, 0);
+  rmSync(join(repo, "src", "new.ts"));
+
+  symlinkSync("../README.md", join(repo, "outside-link"));
+  assert.equal(git(repo, ["add", "outside-link"], env).status, 0);
+  const link = git(repo, ["commit", "-q", "-m", "link"], env);
+  assert.notEqual(link.status, 0);
+  assert.match(link.stderr, RP_MODE, "mode wins over the path rule");
+  assert.equal(git(repo, ["reset", "-q", "HEAD"], env).status, 0);
+  rmSync(join(repo, "outside-link"));
+
+  const copy = stageAndCommit(repo, env, { "docs/app-copy.ts": "export const app = 1;\n", "docs/b.md": "b\n" });
+  assert.equal(copy.status, 0, copy.stderr);
+});
+
+test("PLUG-539 (CR5) hook: an existing gitlink moved under diff.ignoreSubmodules=all and ignore=all is rolePackMode", async () => {
+  const { repo, env, noRoleEnv } = await setupPackHookRepo("orch-pc-539-sub-", { extends: "executor", git: "paths", allowedPaths: ["docs/**", ".gitmodules"] });
+  const head = git(repo, ["rev-parse", "HEAD"], noRoleEnv).stdout.trim();
+  assert.equal(git(repo, ["update-index", "--add", "--cacheinfo", `160000,${head},docs/vendor`], noRoleEnv).status, 0);
+  writeFileSync(join(repo, ".gitmodules"), '[submodule "vendor"]\n\tpath = docs/vendor\n\turl = ./vendor\n\tignore = all\n');
+  assert.equal(git(repo, ["add", ".gitmodules"], noRoleEnv).status, 0);
+  assert.equal(git(repo, ["commit", "-q", "-m", "sub"], noRoleEnv).status, 0);
+  assert.equal(git(repo, ["config", "diff.ignoreSubmodules", "all"], noRoleEnv).status, 0);
+  assert.equal(git(repo, ["update-index", "--cacheinfo", `160000,${"1".repeat(40)},docs/vendor`], env).status, 0);
+  const res = git(repo, ["commit", "-q", "-m", "move"], env);
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, RP_MODE);
+});
+
+test("PLUG-539 (CR5) hook: auditor and researcher packs get rolePackNoCommit, not architectNoCode", async () => {
+  for (const ext of ["auditor", "researcher"]) {
+    const { repo, env } = await setupPackHookRepo(`orch-pc-539-${ext}-`, { extends: ext, git: "none" });
+    const res = stageAndCommit(repo, env, { "docs/note.md": "n\n" });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, RP_NONE, ext);
+    assert.doesNotMatch(res.stderr, /архитектор код не коммитит/, ext);
+  }
+});
+
+test("PLUG-539 (CR5) hook: an architect docs-only pack commits docs; code is rolePackPath", async () => {
+  const { repo, env } = await setupPackHookRepo("orch-pc-539-arch-", { extends: "architect", git: "docs-only" });
+  const ok = stageAndCommit(repo, env, { "docs/design.md": "d\n" });
+  assert.equal(ok.status, 0, ok.stderr);
+  const bad = stageAndCommit(repo, env, { "src/x.ts": "x\n" });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, RP_PATH);
+});
+
+test("PLUG-539 (CR5) hook: a worktree executor may not touch .bb/orchestrator/roles in any case", async () => {
+  const { repo, env } = await setupPackHookRepo("orch-pc-539-wt-", { extends: "executor", git: "worktree" });
+  const ok = stageAndCommit(repo, env, { "src/any.ts": "export {};\n" });
+  assert.equal(ok.status, 0, ok.stderr);
+  const bad = stageAndCommit(repo, env, { ".BB/Orchestrator/Roles/x.md": "x\n" });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, RP_PATH);
+});
+
+test("PLUG-539 (CR5) hook: a copy of an untouched code file into docs is no false refusal for a coordinator pack or a spec round", async () => {
+  const coord = await setupPackHookRepo("orch-pc-539-coord-", { extends: "orchestrator", git: "docs-only" });
+  const c1 = stageAndCommit(coord.repo, coord.env, { "docs/app-copy.md": "export const app = 1;\n" });
+  assert.equal(c1.status, 0, c1.stderr);
+  const spec = await setupPackHookRepo("orch-pc-539-spec-", { extends: "executor", git: "paths", allowedPaths: ["docs/**"] }, { specRound: true });
+  const c2 = stageAndCommit(spec.repo, spec.env, { "docs/app-copy.md": "export const app = 1;\n" });
+  assert.equal(c2.status, 0, c2.stderr);
+});

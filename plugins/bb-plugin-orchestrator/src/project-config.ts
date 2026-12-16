@@ -35,6 +35,7 @@ import {
   WINDOW_ROLE_IDS,
   type CustomizableRoleId,
   type RoleId,
+  type RolePackTokenString,
 } from "./roles.js";
 import type { DelegationRow, DelegationStore } from "./store.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
@@ -129,7 +130,7 @@ export interface ProjectConfigLayer {
   policy?: Record<string, unknown>;
   approvalMode?: "auto" | "manual" | "";
   workGraph?: "off" | "shadow" | "strict";
-  defaultRole?: (typeof WINDOW_ROLE_IDS)[number];
+  defaultRole?: (typeof WINDOW_ROLE_IDS)[number] | RolePackTokenString;
   gitInstructions?: string;
   roleTexts?: Partial<Record<CustomizableRoleId, string>>;
   handoffPath?: string;
@@ -211,7 +212,7 @@ export interface ParseProjectConfigsOptions {
 /** §41.9: resolved global behavioral inputs passed to `resolveProjectBehavior`. */
 export interface ProjectBehaviorGlobals {
   approvalMode: "auto" | "manual" | null;
-  defaultRole: RoleId | typeof NO_ROLE | undefined;
+  defaultRole: RoleId | typeof NO_ROLE | RolePackTokenString | undefined;
   roleTexts: Partial<Record<CustomizableRoleId, string>>;
   gitInstructions: string | undefined;
   handoffPath: string;
@@ -227,7 +228,7 @@ export interface ProjectBehavior {
   /** §41.9 п.7: `"project"` only when the valid layer sets a non-empty `approvalMode`. */
   approvalModeSource: "project" | "global" | "invalid";
   workGraph: WorkGraphMode | undefined;
-  defaultRole: RoleId | typeof NO_ROLE | undefined;
+  defaultRole: RoleId | typeof NO_ROLE | RolePackTokenString | undefined;
   roleTexts: Partial<Record<CustomizableRoleId, string>>;
   gitInstructions: string | undefined;
   handoffPath: string;
@@ -449,16 +450,21 @@ export function resolveEffectivePolicy(
 
   if (rawLayer.defaultRole !== undefined && rawLayer.defaultRole !== null) {
     const v = rawLayer.defaultRole;
+    // custom-roles §7.3 (PLUG-539): a syntactically valid `pack:<id>` is
+    // always valid here; it resolves at role-decision time.
     if (
       typeof v !== "string" ||
-      !(WINDOW_ROLE_IDS as readonly string[]).includes(v)
+      !(
+        (WINDOW_ROLE_IDS as readonly string[]).includes(v) ||
+        /^pack:[a-z][a-z0-9-]{1,47}$/.test(v)
+      )
     ) {
       err(
         `${basePath}.defaultRole`,
-        `must be one of ${WINDOW_ROLE_IDS.join("|")}`,
+        `must be one of ${WINDOW_ROLE_IDS.join("|")} or pack:<id>`,
       );
     } else {
-      parsedLayer.defaultRole = v as (typeof WINDOW_ROLE_IDS)[number];
+      parsedLayer.defaultRole = v as (typeof WINDOW_ROLE_IDS)[number] | RolePackTokenString;
     }
   }
 

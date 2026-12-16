@@ -935,7 +935,9 @@ test("a thread with role orchestrator delegates despite executor markers", async
     {
       taskKey: "PLUG-1",
       level: "simple",
-      caller: { ...COORDINATOR, threadId: "thr_exec2", parentThreadId: "thr_p" },
+      // custom-roles §9 п.2 (PLUG-539): a parented orchestrator row reads
+      // as `none`, so the executor marker here is the task-style title.
+      caller: { ...COORDINATOR, threadId: "thr_exec2", parentThreadId: null, title: "PLUG-1 · task" },
     },
     deps,
   );
@@ -4232,4 +4234,53 @@ test("§37.2: dispatch-time remote-empty (base check) removes the row — repeat
     assert.equal(store.list().length, 0, `attempt ${attempt}: row removed`);
     assert.equal(spawnArgs.length, 0);
   }
+});
+
+test("PLUG-539 (CR4) full cycle: hook → finishDispatchSteps → retrySetupSteps keep the pinned pair and the rolePack metadata", async () => {
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  const { handleMessageDispatch } = await import("../src/roles.js");
+  const { finishDispatchSteps } = await import("../src/delegate.js");
+  const { makeMessageDispatchHookContext } = await import("@get-bb/plugin-sdk/testing");
+  let failMeta = true;
+  const { deps, store, db, metadata } = makeDeps({
+    updatePluginMetadata: async () => {
+      if (failMeta) throw new Error("metadata endpoint down");
+      return {};
+    },
+  });
+  const md = `---\n${JSON.stringify({ id: "syn-exec", name: "Syn", description: "Synthetic", extends: "executor", git: "paths", allowedPaths: ["src/**"] })}\n---\nBody.\n`;
+  const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+  assert.ok(compiled.ok);
+  const { revId } = installRolePackRevision(store, compiled.compiled, { scope: "*", sourceKind: "test" });
+  const row = store.insert({
+    taskKey: "PLUG-1", coordinatorThreadId: "thr_coord", projectId: "proj_main",
+    level: "simple", route: "simple", preset: "simple", provider: "claude-code",
+  });
+  db.prepare("UPDATE delegations SET role_pack = 'syn-exec', role_pack_rev = ? WHERE id = ?").run(revId, row.id);
+  const pair = () => {
+    const r = store.threadRole("thr_exec");
+    return [r?.role, r?.role_pack ?? null, r?.role_pack_rev ?? null];
+  };
+  handleMessageDispatch(
+    makeMessageDispatchHookContext({ thread: { id: "thr_exec", status: "pending", originPluginId: "tasks", title: "PLUG-1 · work" } }),
+    {
+      threadRole: (id) => store.threadRole(id),
+      pendingRole: (p) => store.pendingRole(p),
+      activeDelegationByTaskKey: (k) => store.activeByTaskKey(k),
+      rolePackRevision: (r) => store.rolePackRevision(r),
+    },
+    (threadId, role, pack) => store.setThreadRole(threadId, role, "hook", pack ?? null),
+  );
+  assert.deepEqual(pair(), ["executor", "syn-exec", revId]);
+  store.setThreadInfo(row.id, "thr_exec");
+  // the explicit opts.role does not override a pinned pack
+  await finishDispatchSteps(store.get(row.id)!, deps as never, { role: "auditor" });
+  assert.deepEqual(pair(), ["executor", "syn-exec", revId]);
+  assert.ok(store.findSetupError(store.get(row.id)!, "role-metadata"));
+  store.addSetupError(row.id, "thread-role", "simulated");
+  failMeta = false;
+  await retrySetupSteps(store.get(row.id)!, deps);
+  assert.deepEqual(pair(), ["executor", "syn-exec", revId]);
+  const last = metadata[metadata.length - 1] as { threadId: string; set: Record<string, unknown> };
+  assert.deepEqual(last, { threadId: "thr_exec", set: { role: "executor", rolePack: "syn-exec" } });
 });

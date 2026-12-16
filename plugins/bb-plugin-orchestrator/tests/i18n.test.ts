@@ -341,3 +341,15 @@ test("PLUG-538 (U4) renderPreCommit(T_RU) is byte-identical to hooks/pre-commit 
   assert.equal(readFileSync(join(dir, "leak-scan.ts")).equals(shippedLeakScan), true);
   assert.equal(syncInstalledGateHooks(dir, T_RU), false);
 });
+
+test("PLUG-539 (CR5) role pack hook texts are in both catalogs and renderPreCommit(T_RU) stays byte-identical", () => {
+  const en = createT("en");
+  for (const key of ["hookPc.rolePackNoCommit", "hookPc.rolePackPath", "hookPc.rolePackMode", "wd.rolePathViolation", "mg.rolePathViolation", "role.pack.docs", "app.rolePackBadge", "app.rolePackInactive", "tool.roleDoc", "tool.roleDocPath"]) {
+    assert.notEqual(T_RU(key as never), key, `ru ${key}`);
+    assert.notEqual(en(key as never), key, `en ${key}`);
+  }
+  const shipped = readFileSync(join(pluginDir, "hooks", "pre-commit"));
+  assert.equal(renderPreCommit(T_RU).equals(shipped), true);
+  const enHook = renderPreCommit(en).toString("utf8");
+  assert.ok(enHook.includes(JSON.stringify(en("hookPc.rolePackNoCommit" as never)).slice(1, -1)));
+});

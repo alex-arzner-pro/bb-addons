@@ -729,6 +729,50 @@ export const MIGRATIONS: readonly string[] = [
   // §40.1 (PLUG-537, ADR-0079): non-partial indexes on delegations for task lookup and level/status counts.
   `CREATE INDEX IF NOT EXISTS delegations_task_id_idx ON delegations(task_key, id DESC);
   CREATE INDEX IF NOT EXISTS delegations_level_status_idx ON delegations(level, status);`,
+  // custom-roles §2 (PLUG-539, ADR-0083): role packs — immutable compiled
+  // revisions, the active pointer per (scope, pack_id), pack files, and the
+  // nullable binding/pin columns next to the built-in role.
+  `CREATE TABLE IF NOT EXISTS role_pack_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL,
+  pack_id TEXT NOT NULL,
+  content_sha256 TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  extends TEXT NOT NULL,
+  default_level TEXT,
+  git_mode TEXT NOT NULL,
+  allowed_paths_json TEXT NOT NULL,
+  tools_json TEXT NOT NULL,
+  body_markdown TEXT NOT NULL,
+  doc_paths_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS role_pack_revisions_content_idx
+  ON role_pack_revisions(scope, pack_id, content_sha256);
+CREATE TABLE IF NOT EXISTS role_packs (
+  scope TEXT NOT NULL,
+  pack_id TEXT NOT NULL,
+  active_rev INTEGER NOT NULL REFERENCES role_pack_revisions(id),
+  active INTEGER NOT NULL DEFAULT 1,
+  source_kind TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope, pack_id)
+);
+CREATE TABLE IF NOT EXISTS role_pack_files (
+  rev_id INTEGER NOT NULL REFERENCES role_pack_revisions(id),
+  rel_path TEXT NOT NULL,
+  content TEXT NOT NULL,
+  PRIMARY KEY (rev_id, rel_path)
+);
+ALTER TABLE thread_roles ADD COLUMN role_pack TEXT;
+ALTER TABLE thread_roles ADD COLUMN role_pack_rev INTEGER;
+ALTER TABLE pending_roles ADD COLUMN role_pack TEXT;
+ALTER TABLE delegations ADD COLUMN role_pack TEXT;
+ALTER TABLE delegations ADD COLUMN role_pack_rev INTEGER;
+ALTER TABLE delegations ADD COLUMN role_pack_base_sha TEXT;
+ALTER TABLE delegations ADD COLUMN role_pack_target_url TEXT;
+ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
 ];
 
 /**
@@ -903,6 +947,13 @@ export interface DelegationRow {
   remote_base_sha?: string | null;
   remote_last_pulled_sha?: string | null;
   remote_boot_id?: string | null;
+  /** custom-roles §2 п.1 (PLUG-539): the round's pinned role pack — written
+   * once at dispatch (Wave 2; fixtures in Wave 1), never updated. */
+  role_pack?: string | null;
+  role_pack_rev?: number | null;
+  role_pack_base_sha?: string | null;
+  role_pack_target_url?: string | null;
+  role_pack_target_branch?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -934,6 +985,8 @@ export type { RouteHoldScope } from "./migrations.js";
 export interface PendingRoleRow {
   project_id: string;
   role: string;
+  /** custom-roles §1 п.5: the picked pack id (`role` = its archetype). */
+  role_pack?: string | null;
   updated_at: number;
 }
 
@@ -1034,6 +1087,44 @@ export interface ThreadRoleRow {
   role: string;
   decided_at: number;
   source: ThreadRoleSource;
+  /** custom-roles §1 п.2 / §8 п.3 (PLUG-539): the role-pack binding next to
+   * the built-in role — `NULL` both when the thread has no pack. */
+  role_pack?: string | null;
+  role_pack_rev?: number | null;
+}
+
+/** custom-roles §8 п.3: the binding written together with a role. */
+export interface RolePackBinding {
+  packId: string;
+  rev: number;
+}
+
+/** custom-roles §2: one immutable compiled revision. */
+export interface RolePackRevisionRow {
+  id: number;
+  scope: string;
+  pack_id: string;
+  content_sha256: string;
+  name: string;
+  description: string;
+  extends: string;
+  default_level: string | null;
+  git_mode: string;
+  allowed_paths_json: string;
+  tools_json: string;
+  body_markdown: string;
+  doc_paths_json: string;
+  created_at: number;
+}
+
+/** custom-roles §2: the active pointer of one pack in one scope. */
+export interface RolePackRow {
+  scope: string;
+  pack_id: string;
+  active_rev: number;
+  active: number;
+  source_kind: string;
+  updated_at: number;
 }
 
 /** §5.6 (r33.11): the coordinator watchdog row — one per thread with the
@@ -1442,6 +1533,9 @@ export interface HandoffRoleMark {
   via: "source-thread-id" | "attachment" | "handoff-list" | "failover" | "unresolved";
   at: number;
   listChecked?: boolean;
+  /** custom-roles §8 п.5: inherited binding, when the source had one. */
+  rolePack?: string;
+  rolePackRev?: number;
 }
 
 export class DelegationStore {
@@ -1495,6 +1589,20 @@ export class DelegationStore {
 
   constructor(db: Database) {
     this.db = db;
+  }
+
+  /** custom-roles §2 (PLUG-539): does the schema already carry the
+   * migration-82 binding column? Partial schemas (upgrade fixtures) keep
+   * the pre-82 writes; a positive answer is cached. */
+  private rolePackColumnsCache = new Map<string, boolean>();
+  private hasColumn(table: string, column: string): boolean {
+    const key = `${table}.${column}`;
+    if (this.rolePackColumnsCache.get(key)) return true;
+    const has = (
+      this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+    ).some((c) => c.name === column);
+    if (has) this.rolePackColumnsCache.set(key, true);
+    return has;
   }
 
   /** §32.5.2: одна транзакция на «оценку + следование» зеркала. */
@@ -4203,16 +4311,37 @@ export class DelegationStore {
     )?.role;
   }
 
-  /** Current selection wins: the row stores only the latest pick. */
-  setPendingRole(projectId: string, role: string): void {
+  /** custom-roles §7.2 п.3: the whole remembered pick — archetype and pack. */
+  pendingRoleRow(projectId: string): PendingRoleRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM pending_roles WHERE project_id = ?`)
+      .get(projectId) as PendingRoleRow | undefined;
+  }
+
+  /** Current selection wins: the row stores only the latest pick.
+   * custom-roles §7.2 п.2: a pack pick stores `role = extends`,
+   * `role_pack = packId`; a built-in pick clears `role_pack`. */
+  setPendingRole(projectId: string, role: string, rolePack: string | null = null): void {
+    if (!this.hasColumn("pending_roles", "role_pack")) {
+      this.db
+        .prepare(
+          `INSERT INTO pending_roles (project_id, role, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(project_id) DO UPDATE SET
+             role = excluded.role, updated_at = excluded.updated_at`,
+        )
+        .run(projectId, role, Date.now());
+      return;
+    }
     this.db
       .prepare(
-        `INSERT INTO pending_roles (project_id, role, updated_at)
-         VALUES (?, ?, ?)
+        `INSERT INTO pending_roles (project_id, role, role_pack, updated_at)
+         VALUES (?, ?, ?, ?)
          ON CONFLICT(project_id) DO UPDATE SET
-           role = excluded.role, updated_at = excluded.updated_at`,
+           role = excluded.role, role_pack = excluded.role_pack,
+           updated_at = excluded.updated_at`,
       )
-      .run(projectId, role, Date.now());
+      .run(projectId, role, rolePack, Date.now());
   }
 
   /** All recorded thread roles, optionally filtered — the §17.1 r26
@@ -4255,17 +4384,211 @@ export class DelegationStore {
     threadId: string,
     role: string,
     source: ThreadRoleSource,
+    pack: RolePackBinding | null = null,
   ): void {
+    // custom-roles §1 п.4: every write sets BOTH binding columns — a write
+    // without a pack clears a stale binding.
+    if (!this.hasColumn("thread_roles", "role_pack")) {
+      this.db
+        .prepare(
+          `INSERT INTO thread_roles (thread_id, role, decided_at, source)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(thread_id) DO UPDATE SET
+             role = excluded.role,
+             decided_at = excluded.decided_at,
+             source = excluded.source`,
+        )
+        .run(threadId, role, Date.now(), source);
+      return;
+    }
     this.db
       .prepare(
-        `INSERT INTO thread_roles (thread_id, role, decided_at, source)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO thread_roles (thread_id, role, decided_at, source, role_pack, role_pack_rev)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
            role = excluded.role,
            decided_at = excluded.decided_at,
-           source = excluded.source`,
+           source = excluded.source,
+           role_pack = excluded.role_pack,
+           role_pack_rev = excluded.role_pack_rev`,
       )
-      .run(threadId, role, Date.now(), source);
+      .run(threadId, role, Date.now(), source, pack?.packId ?? null, pack?.rev ?? null);
+  }
+
+  // ── Role packs (custom-roles §2, PLUG-539) ────────────────────────
+
+  /** custom-roles §6 п.1: the thread's pack binding, if any. */
+  threadRolePack(threadId: string): RolePackBinding | undefined {
+    const row = this.threadRole(threadId);
+    return row?.role_pack != null && row.role_pack_rev != null
+      ? { packId: row.role_pack, rev: row.role_pack_rev }
+      : undefined;
+  }
+
+  rolePackRevision(id: number): RolePackRevisionRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM role_pack_revisions WHERE id = ?`)
+      .get(id) as RolePackRevisionRow | undefined;
+  }
+
+  rolePackRevisionByContent(
+    scope: string,
+    packId: string,
+    contentSha256: string,
+  ): RolePackRevisionRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM role_pack_revisions
+         WHERE scope = ? AND pack_id = ? AND content_sha256 = ?`,
+      )
+      .get(scope, packId, contentSha256) as RolePackRevisionRow | undefined;
+  }
+
+  rolePackFile(revId: number, relPath: string): string | undefined {
+    return (
+      this.db
+        .prepare(`SELECT content FROM role_pack_files WHERE rev_id = ? AND rel_path = ?`)
+        .get(revId, relPath) as { content: string } | undefined
+    )?.content;
+  }
+
+  rolePackRow(scope: string, packId: string): RolePackRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM role_packs WHERE scope = ? AND pack_id = ?`)
+      .get(scope, packId) as RolePackRow | undefined;
+  }
+
+  /** Active packs of the given scopes (custom-roles §7.1 candidates). */
+  activeRolePacks(scopes: readonly string[]): RolePackRow[] {
+    if (scopes.length === 0) return [];
+    return this.db
+      .prepare(
+        `SELECT * FROM role_packs WHERE active = 1 AND scope IN (${scopes
+          .map(() => "?")
+          .join(",")}) ORDER BY pack_id, scope`,
+      )
+      .all(...scopes) as RolePackRow[];
+  }
+
+  /** custom-roles §4 п.3: one `BEGIN IMMEDIATE` transaction — reuse the
+   * revision with the same content in the same (scope, pack_id), else
+   * insert it with its files; then point `role_packs` at it. */
+  installRolePackRevisionRows(input: {
+    scope: string;
+    packId: string;
+    contentSha256: string;
+    name: string;
+    description: string;
+    extends: string;
+    defaultLevel: string | null;
+    gitMode: string;
+    allowedPathsJson: string;
+    toolsJson: string;
+    bodyMarkdown: string;
+    docPathsJson: string;
+    files: ReadonlyArray<{ relPath: string; content: string }>;
+    sourceKind: string;
+    now: number;
+  }): { revId: number; reused: boolean } {
+    return this.db
+      .transaction(() => {
+        const existing = this.rolePackRevisionByContent(
+          input.scope,
+          input.packId,
+          input.contentSha256,
+        );
+        let revId: number;
+        let reused: boolean;
+        if (existing) {
+          revId = existing.id;
+          reused = true;
+        } else {
+          const info = this.db
+            .prepare(
+              `INSERT INTO role_pack_revisions (
+                 scope, pack_id, content_sha256, name, description, extends,
+                 default_level, git_mode, allowed_paths_json, tools_json,
+                 body_markdown, doc_paths_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              input.scope,
+              input.packId,
+              input.contentSha256,
+              input.name,
+              input.description,
+              input.extends,
+              input.defaultLevel,
+              input.gitMode,
+              input.allowedPathsJson,
+              input.toolsJson,
+              input.bodyMarkdown,
+              input.docPathsJson,
+              input.now,
+            );
+          revId = Number(info.lastInsertRowid);
+          reused = false;
+          const insertFile = this.db.prepare(
+            `INSERT INTO role_pack_files (rev_id, rel_path, content) VALUES (?, ?, ?)`,
+          );
+          for (const f of input.files) insertFile.run(revId, f.relPath, f.content);
+        }
+        this.db
+          .prepare(
+            `INSERT INTO role_packs (scope, pack_id, active_rev, active, source_kind, updated_at)
+             VALUES (?, ?, ?, 1, ?, ?)
+             ON CONFLICT(scope, pack_id) DO UPDATE SET
+               active_rev = excluded.active_rev, active = 1,
+               source_kind = excluded.source_kind, updated_at = excluded.updated_at`,
+          )
+          .run(input.scope, input.packId, revId, input.sourceKind, input.now);
+        return { revId, reused };
+      })
+      .immediate();
+  }
+
+  /** custom-roles §4 п.5: `active = 0` (the caller checked references). */
+  setRolePackActive(scope: string, packId: string, active: boolean, now: number): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE role_packs SET active = ?, updated_at = ? WHERE scope = ? AND pack_id = ?`,
+        )
+        .run(active ? 1 : 0, now, scope, packId).changes > 0
+    );
+  }
+
+  /** custom-roles §4 п.5: live references to a pack in one scope. */
+  rolePackReferenceRows(scope: string, packId: string): {
+    delegations: Array<{ id: number; task_key: string; project_id: string | null }>;
+    pendingRoles: Array<{ project_id: string }>;
+    threadRoles: Array<{ thread_id: string }>;
+  } {
+    const delegations = this.db
+      .prepare(
+        `SELECT d.id, d.task_key, d.project_id FROM delegations d
+         JOIN role_pack_revisions r ON r.id = d.role_pack_rev
+         WHERE d.status IN ('dispatching','running') AND d.role_pack = ?
+           AND r.scope = ? ORDER BY d.id`,
+      )
+      .all(packId, scope) as Array<{ id: number; task_key: string; project_id: string | null }>;
+    const pendingRoles = (
+      this.db
+        .prepare(`SELECT project_id FROM pending_roles WHERE role_pack = ? ORDER BY project_id`)
+        .all(packId) as Array<{ project_id: string }>
+    ).filter((r) =>
+      scope === "*"
+        ? !this.rolePackRow(r.project_id, packId)
+        : r.project_id === scope,
+    );
+    const threadRoles = this.db
+      .prepare(
+        `SELECT t.thread_id FROM thread_roles t
+         JOIN role_pack_revisions r ON r.id = t.role_pack_rev
+         WHERE t.role_pack = ? AND r.scope = ? ORDER BY t.thread_id`,
+      )
+      .all(packId, scope) as Array<{ thread_id: string }>;
+    return { delegations, pendingRoles, threadRoles };
   }
 
   // ── Coordinator watchdog (§5.6, r33.11) ──────────────────────────
@@ -4923,11 +5246,12 @@ export class DelegationStore {
     role: string,
     actor: string,
     source: "delegate" | "owner" = "delegate",
+    pack: RolePackBinding | null = null,
   ): void {
     const previous = this.threadRole(threadId)?.role ?? null;
     const at = Date.now();
     this.db.transaction(() => {
-      this.setThreadRole(threadId, role, source);
+      this.setThreadRole(threadId, role, source, pack);
       const mark = this.handoffRoleMark(threadId);
       if (mark && mark.via !== "unresolved") {
         this.metaSet(
@@ -4941,7 +5265,14 @@ export class DelegationStore {
       }
       this.emitEvent(
         "role.manual",
-        { thread: threadId, role, previous, actor },
+        {
+          thread: threadId,
+          role,
+          previous,
+          actor,
+          rolePack: pack?.packId ?? null,
+          rolePackRev: pack?.rev ?? null,
+        },
         at,
       );
     })();

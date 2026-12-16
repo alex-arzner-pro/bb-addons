@@ -51,6 +51,7 @@ import { createJanitor } from "../src/janitor.js";
 import { createCmd } from "../src/cmd.js";
 import { createWatchdog, type WatchdogDeps } from "../src/watchdog.js";
 import { parsePolicy } from "../src/policy.js";
+import { compileRolePackFiles, installRolePackRevision } from "../src/role-packs.js";
 import { DelegationStore, JanitorStore, MIGRATIONS } from "../src/store.js";
 import type { BbCli } from "../src/bb-cli.js";
 
@@ -214,6 +215,129 @@ function makePoolConfig(
     })),
   });
 }
+
+test("PLUG-539 (CR5) remote review checks the pin and snapshot before accepting a verdict or a second miss", async (t) => {
+  const cases = [
+    { name: "accepts spec review", contract: true },
+    { name: "rejects a bundle in read-only review", bundle: true, reason: "commit-forbidden" },
+    { name: "rejects measured head after a bundle error", moved: true, error: "bundle-too-large", reason: "commit-forbidden" },
+    { name: "logs a second miss on the anchor", noVerdict: true },
+    { name: "rejects a second miss off the anchor", moved: true, noVerdict: true, reason: "commit-forbidden" },
+    { name: "refuses a missing revision before pulling", missingRevision: true, reason: "unverifiable" },
+    { name: "refuses a mismatched anchor before pulling", differentBase: true, reason: "unverifiable" },
+  ];
+  for (const fixture of cases) {
+    await t.test(fixture.name, async () => {
+      const repo = join(makeTempDir("orch-remote-role-"), "repo");
+      const anchor = initRepo(repo);
+      const specSha = commitFile(repo, "docs/specs/example.md", "# Example specification\n");
+      const { db, store } = initStore();
+      const taskKey = "TST-71";
+      const threadId = "thr_review";
+      const row = store.insert({
+        taskKey, coordinatorThreadId: "thr_coord", projectId: "proj_demo",
+        level: "review", route: "r", preset: "p", provider: "codex",
+        attach: JSON.stringify({ kind: "spec_review", repo, baseSha: anchor, headSha: specSha }),
+      });
+      store.setThreadInfo(row.id, threadId);
+      store.setStatus(row.id, "running");
+      store.allocateRemoteEpoch({
+        taskKey, delegationId: row.id, hostId: "worker-demo", nodeId: "worker-demo",
+        baseSha: fixture.differentBase ? specSha : anchor,
+      });
+      const compiled = compileRolePackFiles(new Map([["ROLE.md", Buffer.from(
+        "---\nid: syn-review\nname: Review\ndescription: Check specifications\nextends: auditor\n---\nReview the specification.\n",
+      )]]), { scope: "*" });
+      assert.ok(compiled.ok);
+      const { revId } = installRolePackRevision(store, compiled.compiled, { scope: "*", sourceKind: "test" });
+      db.prepare("UPDATE delegations SET role_pack = 'syn-review', role_pack_rev = ?, role_pack_base_sha = ? WHERE id = ?")
+        .run(fixture.missingRevision ? revId + 1 : revId, anchor, row.id);
+      if (fixture.noVerdict) store.setVerdictNudge(row.id, 0);
+
+      const snapshotMethods: string[] = [];
+      const hostClient: WorkerPoolHostClient = {
+        async call(method) {
+          if (method === "worker-pool.ping") return healthyHeartbeat("boot-demo") as never;
+          if (method === "worker-pool.pullSnapshot") {
+            snapshotMethods.push(String(method));
+            assert.equal(store.get(row.id)?.status, "running");
+            assert.equal(store.listEvents("review.verdict").length, 0);
+            return {
+              ok: !fixture.error, errorCode: fixture.error, hasBundle: !!fixture.bundle,
+              headSha: fixture.moved ? specSha : anchor,
+              protocolVersion: WORKER_POOL_PROTOCOL_VERSION, sandboxBootId: "boot-demo",
+            } as never;
+          }
+          return {} as never;
+        },
+      };
+      const pool = new WorkerPoolHealth({
+        hostClient,
+        readAcceptedPoolRaw: () => makePoolConfig([{ id: "worker-demo", hostId: "worker-demo" }]),
+        readAcceptedAllowRaw: () => JSON.stringify({ proj_demo: true }),
+      });
+      await pool.pingNode("worker-demo");
+      const policy = parsePolicy(JSON.stringify({
+        version: 1, levels: { review: { chain: ["r"] } },
+        routes: { r: { preset: "p", provider: "codex" } },
+      }), new Set(["p"])).policy;
+      const messages: string[] = [];
+      const at = Date.now();
+      const wd = createWatchdog({
+        store, workerPoolHealth: pool, resolveRepoRoot: async () => repo,
+        approvalMode: () => "auto", workGraphMode: () => "strict", cmd: createCmd(),
+        bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) },
+        loadPolicy: async () => ({ policy, unavailableRoutes: [], warnings: [], errors: [] }),
+        enqueue: async (fn) => fn(),
+        dispatch: async () => { throw new Error("review must not be reissued"); },
+        finalize: async () => ({ status: "running", setupErrors: [] }),
+        retrySetup: async () => [],
+        threads: {
+          get: async ({ threadId: id }) => ({ id, status: "idle" }),
+          events: { list: async ({ afterSeq, types, order }) => {
+            const journal = [
+              { seq: 1, type: "turn/started", createdAt: at - 1000, data: {} },
+              { seq: 2, type: "turn/completed", createdAt: at, data: {} },
+            ].filter((event) =>
+              (afterSeq === undefined || event.seq > Number(afterSeq)) &&
+              (!types?.length || types.includes(event.type)),
+            );
+            return order === "desc" ? journal.reverse() : journal;
+          } },
+          queuedMessages: { list: async () => [], delete: async () => ({}) },
+          output: async () => ({ output: fixture.noVerdict ? "Review text" : '{"verdict":"OK","blockers":0}' }),
+          send: async ({ input }) => {
+            messages.push(JSON.stringify(input));
+            return {};
+          },
+          stop: async () => ({}), update: async () => ({}),
+        },
+      });
+      try {
+        await wd.onThreadIdle({ id: threadId, status: "idle" });
+        const final = store.get(row.id)!;
+        assert.equal(final.status, fixture.reason ? "failed" : "done", final.setup_errors);
+        assert.equal(final.result_sha, null);
+        assert.equal(snapshotMethods.length, fixture.missingRevision || fixture.differentBase ? 0 : 1);
+        assert.equal(store.listEvents("review.verdict").length, fixture.contract ? 1 : 0);
+        assert.equal(store.getSpecContract(taskKey)?.spec_sha ?? null, fixture.contract ? specSha : null);
+        assert.equal(final.spec_contract_at != null, !!fixture.contract);
+        assert.equal(store.delegationsByTask(taskKey).length, 1);
+        if (fixture.reason) {
+          assert.match(final.setup_errors, /excluded:role-path-violation/);
+          assert.match(final.setup_errors, new RegExp(fixture.reason));
+        }
+        assert.equal(
+          messages.filter((msg) => msg.includes("без вердикта")).length,
+          fixture.noVerdict && !fixture.reason ? 1 : 0,
+        );
+      } finally {
+        await wd.stopAllRemoteCheckpoints();
+        db.close();
+      }
+    });
+  }
+});
 
 test("PLUG-486 (P4) prepareDelegation materializes persistent dataDir workspace without origin url or hooks, spawns unmanaged host environment and tracks delegateSlots idempotently across exits and reload", async () => {
   const tmp = makeTempDir("orch-p4-");

@@ -66,7 +66,7 @@ import {
   type ExecutorProbes,
   type ThreadFacts,
 } from "./agent-config.js";
-import { NO_ROLE, roleForLevel } from "./roles.js";
+import { delegationRoleBinding, NO_ROLE, roleForLevel } from "./roles.js";
 import { delegateBase, projectLocalPath, projectRepoPath, type BbProjectListItem } from "./delegate-base.js";
 import {
   presetModelMap,
@@ -398,7 +398,7 @@ export interface DelegateThreads {
   /** §13.2 п.4 display metadata; absent in tests that do not fake it. */
   updatePluginMetadata?(args: {
     threadId: string;
-    set: { role: string };
+    set: { role: string; rolePack?: string };
   }): Promise<unknown>;
 }
 
@@ -4196,9 +4196,14 @@ export async function finishDispatchSteps(
   const rowPolicy =
     deps.policyForProject?.(delegationEffectiveProjectId(store, row)) ??
     deps.policy?.();
-  const role = opts.role ?? roleForLevel(row.level, rowPolicy);
+  // custom-roles §8 п.4 (PLUG-539): a pinned pack decides by its
+  // revision's extends (one function with the hook and the watchdog);
+  // the explicit `opts.role` wins only for a row without a pin.
+  const binding = delegationRoleBinding(row, rowPolicy, (rev) => store.rolePackRevision(rev));
+  const role =
+    row.role_pack_rev != null ? binding.role : (opts.role ?? binding.role);
   try {
-    store.setThreadRole(threadId, role, "delegate");
+    store.setThreadRole(threadId, role, "delegate", binding.pack);
   } catch (e) {
     noteError("thread-role", e);
   }
@@ -4206,7 +4211,7 @@ export async function finishDispatchSteps(
     try {
       await deps.threads.updatePluginMetadata({
         threadId,
-        set: { role },
+        set: binding.pack ? { role, rolePack: binding.pack.packId } : { role },
       });
     } catch (e) {
       noteError("role-metadata", e);
@@ -4417,20 +4422,20 @@ export async function retrySetupSteps(
   const rowPolicy =
     deps.policyForProject?.(delegationEffectiveProjectId(store, row)) ??
     deps.policy?.();
+  // custom-roles §8 п.4: the retry writes the SAME pair as the hook.
+  const binding = delegationRoleBinding(row, rowPolicy, (rev) => store.rolePackRevision(rev));
   if (recorded.has("thread-role")) {
     await attempt("thread-role", async () => {
-      store.setThreadRole(
-        threadId,
-        roleForLevel(row.level, rowPolicy),
-        "delegate",
-      );
+      store.setThreadRole(threadId, binding.role, "delegate", binding.pack);
     });
   }
   if (recorded.has("role-metadata") && deps.threads.updatePluginMetadata) {
     await attempt("role-metadata", () =>
       deps.threads.updatePluginMetadata!({
         threadId,
-        set: { role: roleForLevel(row.level, rowPolicy) },
+        set: binding.pack
+          ? { role: binding.role, rolePack: binding.pack.packId }
+          : { role: binding.role },
       }),
     );
   }

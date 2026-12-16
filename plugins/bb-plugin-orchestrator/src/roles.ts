@@ -16,7 +16,11 @@ import type {
   MessageDispatchHookContext,
   MessageDispatchHookDecision,
 } from "@get-bb/plugin-sdk";
-import type { ThreadRoleSource } from "./store.js";
+import type {
+  RolePackBinding,
+  RolePackRevisionRow,
+  ThreadRoleSource,
+} from "./store.js";
 import { levelRole, type Policy, type PolicyIssue } from "./policy.js";
 import { T_RU, type T } from "./i18n/index.js";
 
@@ -445,14 +449,36 @@ export interface RoleDecisionFacts {
  * source lookup.
  */
 export interface RoleDecisionProbes {
-  threadRole(threadId: string): { role: string; source?: ThreadRoleSource } | undefined;
+  threadRole(threadId: string): {
+    role: string;
+    source?: ThreadRoleSource;
+    /** custom-roles §8 п.2: the source binding a side chat / handoff copies. */
+    role_pack?: string | null;
+    role_pack_rev?: number | null;
+  } | undefined;
   byThreadId?(threadId: string): unknown;
   helperByThreadId?(threadId: string): unknown;
   threadFacts?(threadId: string): { projectId: string | null; parentThreadId?: string | null } | undefined;
   pendingRole(projectId: string): string | undefined;
+  /** custom-roles §8 п.2: the whole remembered pick (archetype + pack). */
+  pendingRoleRow?(projectId: string): { role: string; role_pack?: string | null } | undefined;
   activeDelegationByTaskKey(
     taskKey: string,
-  ): { level: string; project_id?: string | null } | undefined;
+  ): {
+    level: string;
+    project_id?: string | null;
+    role_pack?: string | null;
+    role_pack_rev?: number | null;
+  } | undefined;
+  /** custom-roles §8 п.4: synchronous revision read by id. */
+  rolePackRevision?(rev: number): Pick<RolePackRevisionRow, "id" | "pack_id" | "extends"> | undefined;
+  /** custom-roles §7.1: a pack token resolved to its ACTIVE revision. */
+  resolveRolePack?(
+    token: string,
+    projectId: string | null,
+  ): { packId: string; revId: number; extends: string } | undefined;
+  /** custom-roles §11: journal lines without refusal. */
+  log?(message: string): void;
   /**
    * The live parsed policy (in-memory, sync — the hook may not call out).
    * Drives the §2.3 level→role map; `null` while the policy is invalid
@@ -474,7 +500,7 @@ export interface RoleDecisionProbes {
    * or per-project layer override), `none` included. An absent probe means the
    * r33 default — `executor`; a returned `undefined` means the setting is INVALID —
    * a `needs-configuration` state, no role is written. */
-  defaultRole?(projectId?: string | null): RoleId | typeof NO_ROLE | undefined;
+  defaultRole?(projectId?: string | null): RoleId | typeof NO_ROLE | RolePackTokenString | undefined;
   /** §19.1: a `helper#<id>` spawn title is verified against the helpers
    * table before the helper role is written (a faked title alone does
    * not get it). */
@@ -498,7 +524,74 @@ export interface RoleDecisionProbes {
 export const NO_ROLE = "none";
 export type HandoffRole = Exclude<RoleId, "helper" | "release-auditor"> | typeof NO_ROLE;
 export type RecordInherited = (threadId: string, role: HandoffRole, source: string,
-  via: "attachment" | "source-thread-id") => void;
+  via: "attachment" | "source-thread-id", pack?: RolePackBinding | null) => void;
+
+/** custom-roles §1 п.5: `pack:<id>` (kept as a plain string type here so
+ * roles.ts does not depend on role-packs.ts). */
+export type RolePackTokenString = `pack:${string}`;
+const ROLE_PACK_TOKEN_SYNTAX = /^pack:[a-z][a-z0-9-]{1,47}$/;
+
+/** custom-roles §8 п.1: a role decision with its pack binding. */
+export interface RoleBinding {
+  role: RoleId | typeof NO_ROLE;
+  pack: RolePackBinding | null;
+}
+
+/** The pack binding of a thread_roles-like row, if complete. */
+export const rowPackBinding = (
+  row: { role_pack?: string | null; role_pack_rev?: number | null } | undefined,
+): RolePackBinding | null =>
+  row?.role_pack != null && row.role_pack_rev != null
+    ? { packId: row.role_pack, rev: row.role_pack_rev }
+    : null;
+
+/**
+ * custom-roles §8 п.4: the round's reference role — ONE function for the
+ * hook, the dispatch steps and the watchdog. A pinned revision decides by
+ * its `extends`, not by the current policy's level role.
+ */
+export function delegationRoleBinding(
+  row: { level: string; role_pack?: string | null; role_pack_rev?: number | null },
+  policy: Policy | null | undefined,
+  rolePackRevision: ((rev: number) => Pick<RolePackRevisionRow, "pack_id" | "extends"> | undefined) | undefined,
+): { role: RoleId; pack: RolePackBinding | null; drift: boolean; revMissing: boolean } {
+  const levelRoleId = roleForLevel(row.level, policy);
+  if (row.role_pack_rev == null) {
+    return { role: levelRoleId, pack: null, drift: false, revMissing: false };
+  }
+  const rev = rolePackRevision?.(row.role_pack_rev);
+  if (
+    !rev ||
+    rev.extends === "orchestrator" ||
+    !isRoleId(rev.extends) ||
+    rev.extends === "helper" ||
+    rev.extends === "release-auditor"
+  ) {
+    return { role: levelRoleId, pack: null, drift: false, revMissing: true };
+  }
+  return {
+    role: rev.extends,
+    pack: { packId: row.role_pack ?? rev.pack_id, rev: row.role_pack_rev },
+    drift: levelRoleId !== rev.extends,
+    revMissing: false,
+  };
+}
+
+/** custom-roles §9: may this thread hold the `orchestrator` archetype —
+ * no parent, no executor delegation, no helper row, not delegate-sourced.
+ * The hook-side check works on facts and the synchronous probes. */
+export function coordinatorAllowedByFacts(
+  threadId: string,
+  parentThreadId: string | null | undefined,
+  probes: Pick<RoleDecisionProbes, "byThreadId" | "helperByThreadId" | "threadRole">,
+): boolean {
+  return (
+    parentThreadId == null &&
+    !probes.byThreadId?.(threadId) &&
+    !probes.helperByThreadId?.(threadId) &&
+    probes.threadRole(threadId)?.source !== "delegate"
+  );
+}
 
 export const HANDOFF_ATTACHMENT_NAME_RE = /^handoff-(thr_[a-zA-Z0-9_-]+)-\d+\.md$/;
 
@@ -520,6 +613,13 @@ export function handoffSourceFromInput(input: RoleDecisionFacts["input"]): strin
 export function handoffSourceRole(
   threadId: string, projectId: string, sourceId: string, probes: RoleDecisionProbes,
 ): HandoffRole | undefined {
+  return handoffSourceBinding(threadId, projectId, sourceId, probes)?.role;
+}
+
+/** custom-roles §8 п.2: the handoff source's role AND its pack binding. */
+export function handoffSourceBinding(
+  threadId: string, projectId: string, sourceId: string, probes: RoleDecisionProbes,
+): { role: HandoffRole; pack: RolePackBinding | null } | undefined {
   if (!probes.byThreadId || !probes.helperByThreadId || !probes.threadFacts || sourceId === threadId) return;
   const facts = probes.threadFacts(sourceId);
   if (facts?.projectId !== projectId || facts.parentThreadId != null) return;
@@ -527,7 +627,10 @@ export function handoffSourceRole(
   if (!row?.source || row.source === "delegate" ||
       probes.byThreadId(sourceId) || probes.helperByThreadId(sourceId)) return;
   const { role } = row;
-  if (role === NO_ROLE || (isRoleId(role) && role !== "helper" && role !== "release-auditor")) return role;
+  if (role === NO_ROLE) return { role, pack: null };
+  if (isRoleId(role) && role !== "helper" && role !== "release-auditor") {
+    return { role, pack: rowPackBinding(row) };
+  }
 }
 
 /** §17.1 r32 (§18.6): plugins continuing a human chat when the
@@ -540,15 +643,35 @@ export const DEFAULT_USER_THREAD_PLUGINS: readonly string[] = [];
  * §13.2 п.2 — the role rule, evaluated strictly in the spec's branch order.
  * Returns `null` when this dispatch is not the thread's first message (or
  * the role is already recorded) and nothing may be written.
+ * custom-roles §8 п.1: a thin wrapper over `decideRoleBinding`.
  */
 export function decideRole(
   facts: RoleDecisionFacts,
   probes: RoleDecisionProbes,
   recordInherited?: RecordInherited | null,
 ): RoleId | typeof NO_ROLE | null {
+  return decideRoleBinding(facts, probes, recordInherited)?.role ?? null;
+}
+
+/**
+ * custom-roles §8 п.1–п.2: the §13.2 п.2 role rule together with the
+ * role-pack binding — same branch order as before; a pack never changes
+ * which branch decides.
+ */
+export function decideRoleBinding(
+  facts: RoleDecisionFacts,
+  probes: RoleDecisionProbes,
+  recordInherited?: RecordInherited | null,
+): RoleBinding | null {
   if (facts.attempt !== "start-turn") return null;
   if (facts.status !== "pending") return null;
   if (probes.threadRole(facts.threadId)) return null;
+  const bind = (role: RoleId | typeof NO_ROLE, pack: RolePackBinding | null): RoleBinding =>
+    role === "orchestrator" &&
+    !coordinatorAllowedByFacts(facts.threadId, facts.parentThreadId, probes)
+      ? { role: NO_ROLE, pack: null }
+      : { role, pack };
+  const plain = (role: RoleId | typeof NO_ROLE): RoleBinding => bind(role, null);
 
   // §17.1 r26 (PLUG-211 Б2): plugins that continue a human chat.
   const userPlugins =
@@ -557,8 +680,22 @@ export function decideRole(
   // policy no longer drops the decision (§16.7 r33); the `defaultRole`
   // setting picks the fallback — `executor` by default, `none`
   // allowed, an invalid value = needs-configuration (no role written).
-  const defaultRole: RoleId | typeof NO_ROLE | undefined =
-    probes.defaultRole === undefined ? "executor" : probes.defaultRole(facts.projectId);
+  // custom-roles §7.3: a `pack:<id>` token resolves to its active
+  // revision; a vanished pack falls back to `executor` (§4 п.6).
+  const defaultBinding = (): RoleBinding | null => {
+    const value =
+      probes.defaultRole === undefined ? "executor" : probes.defaultRole(facts.projectId);
+    if (value === undefined) return null;
+    if (ROLE_PACK_TOKEN_SYNTAX.test(value)) {
+      const resolved = probes.resolveRolePack?.(value, facts.projectId);
+      if (resolved && isRoleId(resolved.extends)) {
+        return bind(resolved.extends, { packId: resolved.packId, rev: resolved.revId });
+      }
+      probes.log?.(`orchestrator: role-pack-missing: defaultRole ${value} — using ${DEFAULT_ROLE}`);
+      return plain(DEFAULT_ROLE);
+    }
+    return plain(value as RoleId | typeof NO_ROLE);
+  };
 
   // 1. A thread created by `bb tasks dispatch` — or spawned by this
   //    plugin itself (§4 r30 д: `originPluginId = "orchestrator"`) — is
@@ -575,21 +712,35 @@ export function decideRole(
       if (helper) {
         // §21.2, §41.7: a helper on a researcher-role level is a researcher —
         // internet research without project tools.
-        return levelRole(
-          probes.policy?.(helper.project_id ?? facts.projectId),
-          helper.level ?? "",
-        ) === "researcher"
-          ? "researcher"
-          : "helper";
+        return plain(
+          levelRole(
+            probes.policy?.(helper.project_id ?? facts.projectId),
+            helper.level ?? "",
+          ) === "researcher"
+            ? "researcher"
+            : "helper",
+        );
       }
     }
     const key = taskKeyFromTitle(facts.title);
     const row = key ? probes.activeDelegationByTaskKey(key) : undefined;
     if (row) {
-      return roleForLevel(
-        row.level,
+      // custom-roles §8 п.4: the round's pinned pack decides by its extends.
+      const binding = delegationRoleBinding(
+        row,
         probes.policy?.(row.project_id ?? facts.projectId),
+        probes.rolePackRevision,
       );
+      if (binding.revMissing) {
+        probes.log?.(
+          `orchestrator: role-pack-rev-missing: ${row.role_pack ?? "?"}@${row.role_pack_rev} — role ${binding.role}`,
+        );
+      } else if (binding.drift) {
+        probes.log?.(
+          `orchestrator: role-pack-level-drift: ${row.role_pack}@${row.role_pack_rev} extends ${binding.role}, level ${row.level}`,
+        );
+      }
+      return bind(binding.role, binding.pack);
     }
     // §39.2 Trap A (PLUG-510): lazy auto-spawned root coordinator has
     // originPluginId === "orchestrator" during its first message.dispatch hook.
@@ -598,28 +749,53 @@ export function decideRole(
       !facts.parentThreadId &&
       isAutoCoordinatorTitle(facts.title)
     ) {
-      return "orchestrator";
+      return plain("orchestrator");
     }
-    return "executor";
+    return plain("executor");
   }
   // 2. A side chat / session handoff inherits the source thread's role —
   //    §19.3: including `none` (a none source stays none; strict mode
   //    never falls back to a plugin role).
+  //    custom-roles §8 п.2 / §9 п.3: the binding comes along; an
+  //    `orchestrator` archetype is inherited only by a thread passing §9.
   if (facts.sourceThreadId && facts.originPluginId !== "handoff") {
     const source = probes.threadRole(facts.sourceThreadId);
     if (source) {
-      if (source.role === NO_ROLE) return NO_ROLE;
-      if (isRoleId(source.role)) return source.role;
+      if (source.role === NO_ROLE) return plain(NO_ROLE);
+      if (isRoleId(source.role)) {
+        if (
+          source.role === "orchestrator" &&
+          !coordinatorAllowedByFacts(facts.threadId, facts.parentThreadId, probes)
+        ) {
+          probes.log?.(
+            `orchestrator: inherited coordinator refused on child ${facts.threadId}`,
+          );
+        } else {
+          return { role: source.role, pack: rowPackBinding(source) };
+        }
+      }
     }
   }
   if (facts.originPluginId === "handoff" && facts.parentThreadId == null &&
       facts.visibility !== "hidden" && recordInherited !== null) {
     const source = facts.sourceThreadId ?? handoffSourceFromInput(facts.input);
     if (source) {
-      const role = handoffSourceRole(facts.threadId, facts.projectId, source, probes);
-      if (role !== undefined) {
-        recordInherited?.(facts.threadId, role, source, facts.sourceThreadId ? "source-thread-id" : "attachment");
-        return role;
+      const inherited = handoffSourceBinding(facts.threadId, facts.projectId, source, probes);
+      if (
+        inherited !== undefined &&
+        !(
+          inherited.role === "orchestrator" &&
+          !coordinatorAllowedByFacts(facts.threadId, facts.parentThreadId, probes)
+        )
+      ) {
+        recordInherited?.(
+          facts.threadId,
+          inherited.role,
+          source,
+          facts.sourceThreadId ? "source-thread-id" : "attachment",
+          inherited.pack,
+        );
+        return { role: inherited.role, pack: inherited.pack };
       }
     }
   }
@@ -630,34 +806,46 @@ export function decideRole(
   //    arrive here.)
   if (facts.parentThreadId) {
     const parent = probes.threadRole(facts.parentThreadId);
-    if (parent?.role === NO_ROLE) return NO_ROLE;
-    return "executor";
+    if (parent?.role === NO_ROLE) return plain(NO_ROLE);
+    return plain("executor");
   }
   // §17.1 r26 (PLUG-211 Б2): a user-continuation plugin's thread IS a
   //    human chat — the source's role already applied when decidable;
   //    without it the thread gets the configured default.
   if (facts.originPluginId && userPlugins.includes(facts.originPluginId)) {
-    return defaultRole ?? null;
+    return defaultBinding();
   }
   // 4. A chat from the new-thread window takes the project's current
   //    pick; §19.3: `none` («Без плагина») is a real pick now.
+  //    custom-roles §8 п.2: a remembered pack binds its active revision;
+  //    a vanished pack falls back to the stored archetype.
   if (facts.origin === "app") {
-    const pending = probes.pendingRole(facts.projectId);
-    if (pending === NO_ROLE) return NO_ROLE;
+    const pendingRow = probes.pendingRoleRow?.(facts.projectId);
+    if (pendingRow?.role_pack) {
+      const resolved = probes.resolveRolePack?.(`pack:${pendingRow.role_pack}`, facts.projectId);
+      if (resolved && isRoleId(resolved.extends)) {
+        return bind(resolved.extends, { packId: resolved.packId, rev: resolved.revId });
+      }
+      probes.log?.(
+        `orchestrator: role-pack-missing: pending pack ${pendingRow.role_pack} — using ${pendingRow.role}`,
+      );
+    }
+    const pending = pendingRow ? pendingRow.role : probes.pendingRole(facts.projectId);
+    if (pending === NO_ROLE) return plain(NO_ROLE);
     if (
       pending !== undefined &&
       isRoleId(pending) &&
       pending !== "helper" &&
       pending !== "release-auditor"
     ) {
-      return pending;
+      return plain(pending);
     }
-    return defaultRole ?? null;
+    return defaultBinding();
   }
   // 5. §19.4 (r33): a CLI thread without a parent gets NO role — bb
   //    cannot tell an agent from a human. Plugin-, sdk- and
   //    automation-born threads keep `none` as before.
-  return NO_ROLE;
+  return plain(NO_ROLE);
 }
 
 /**
@@ -678,7 +866,11 @@ export function decideRole(
 export function handleMessageDispatch(
   context: MessageDispatchHookContext,
   probes: RoleDecisionProbes,
-  record: (threadId: string, role: RoleId | typeof NO_ROLE) => void,
+  record: (
+    threadId: string,
+    role: RoleId | typeof NO_ROLE,
+    pack?: RolePackBinding | null,
+  ) => void,
   warn?: (message: string) => void,
   opts?: {
     onRejectedChild?: (threadId: string) => void;
@@ -734,7 +926,7 @@ export function handleMessageDispatch(
     }
     let inherited = false;
     const recordInherited = opts?.recordInherited;
-    const role = decideRole(
+    const binding = decideRoleBinding(
       {
         threadId: context.thread.id,
         status: context.thread.status,
@@ -754,7 +946,9 @@ export function handleMessageDispatch(
         inherited = true;
       } : null,
     );
-    if (role && !inherited) record(context.thread.id, role);
+    // custom-roles §8 п.1: one thread_roles write with both binding
+    // columns, before the first `bb.agents.configure`.
+    if (binding && !inherited) record(context.thread.id, binding.role, binding.pack);
   } catch (e) {
     warn?.(e instanceof Error ? e.message : String(e));
   }

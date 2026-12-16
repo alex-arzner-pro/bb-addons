@@ -3245,6 +3245,9 @@ const PRE_COMMIT_MESSAGE_KEYS = [
   "patchHidden",
   "patchFailed",
   "patchTooLarge",
+  "rolePackNoCommit",
+  "rolePackPath",
+  "rolePackMode",
 ] as const;
 
 const PLUGIN_PRE_COMMIT = join(PLUGIN_HOOKS_DIR, "pre-commit");

@@ -111,6 +111,8 @@ import {
 } from "./src/bb-cli.js";
 import {
   buildAgentConfiguration,
+  coordinatorAllowed,
+  effectiveRoleBinding,
   fallbackAgentConfiguration,
   isCoordinator,
   migratePluginThreadRoles,
@@ -187,7 +189,18 @@ import {
   type RoleDecisionProbes,
   type HandoffRole,
   type RoleId,
+  type RolePackTokenString,
+  handoffSourceBinding,
 } from "./src/roles.js";
+import {
+  composeRolePackInstructions,
+  isRolePackToken,
+  listResolvedRolePacks,
+  parseJsonStringArray,
+  resolveRolePack,
+  ROLE_DOC_TOOL,
+  roleDocResult,
+} from "./src/role-packs.js";
 import {
   commitIdentityMissing,
   parseReleaseConfig,
@@ -333,19 +346,43 @@ import { runFastServiceTick } from "./src/service-ticks.js";
  * current selection through `setPendingRole`; `pendingRole` reads it back
  * so a reopened window shows the remembered pick. */
 export const rpcContract = defineRpcContract({
+  // custom-roles §7.2 (PLUG-539): `role` is a selector token — a window
+  // role id or `pack:<id>`; `base` is the archetype of a pack token.
   setPendingRole: {
     input: z.object({
       projectId: z.string().nullable(),
-      role: z.enum(["none", "orchestrator", "executor", "auditor", "researcher", "architect"]),
+      role: z.string(),
     }),
     output: z.object({ ok: z.literal(true) }),
   },
   pendingRole: {
     input: z.object({ projectId: z.string().nullable() }),
     output: z.object({
-      role: z
-        .enum(["none", "orchestrator", "executor", "auditor", "researcher", "architect"])
-        .nullable(),
+      role: z.string().nullable(),
+      base: z.string().nullable().optional(),
+    }),
+  },
+  // custom-roles §7.2 п.1: built-in roles + active packs (+ the pinned
+  // revision of a thread bound to a disabled pack).
+  availableRoles: {
+    input: z.object({
+      projectId: z.string().nullable().optional(),
+      threadId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      roles: z.array(
+        z.object({
+          token: z.string(),
+          kind: z.enum(["builtin", "pack"]),
+          base: z.string(),
+          name: z.string().optional(),
+          description: z.string().optional(),
+          scope: z.string().optional(),
+          revId: z.number().optional(),
+          disabled: z.boolean().optional(),
+          pinned: z.object({ rev: z.number(), active: z.boolean() }).optional(),
+        }),
+      ),
     }),
   },
   // §25 (r33.4): the thread window's «Роль» picker reads the decided
@@ -357,6 +394,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       role: z.string(),
       source: z.string().nullable(),
+      // custom-roles §7.2 п.4: present for threads with a pack binding.
+      base: z.string().optional(),
+      rolePackRev: z.number().nullable().optional(),
+      rolePackActive: z.boolean().nullable().optional(),
+      rolePackName: z.string().nullable().optional(),
     }),
   },
   setThreadRole: {
@@ -545,51 +587,137 @@ export const rpcContract = defineRpcContract({
   },
 });
 
+/** custom-roles §7.2: a window built-in role id (none included). */
+const isWindowRoleId = (role: string): boolean =>
+  (WINDOW_ROLE_IDS as readonly string[]).includes(role);
+
 /** The `pending_roles` RPC handlers; `projectId = null` (projectless
  * compose) stores nothing and reads back the default. §19.3.2 (r33):
  * with no remembered pick the window shows the CONFIGURED
  * `defaultRole` — `none` («Без плагина») included — never a hardcoded
- * executor; an invalid setting reports `null`. */
+ * executor; an invalid setting reports `null`.
+ * custom-roles §7.2 пп. 2–3 (PLUG-539): pack tokens — strict on write
+ * (`role-pack-not-found`), soft fallback on read. */
 export function pendingRoleRpc(
   store: DelegationStore,
-  defaultRole?: (projectId?: string | null) => "none" | RoleId | undefined,
+  defaultRole?: (projectId?: string | null) => "none" | RoleId | RolePackTokenString | undefined,
+  opts?: { log?: (message: string) => void },
 ) {
+  const builtinPick = (v: string | undefined): string | undefined =>
+    v === "none" ||
+    (v !== undefined && isRoleId(v) && v !== "release-auditor" && v !== "helper")
+      ? v
+      : undefined;
   return {
     setPendingRole({
       projectId,
       role,
     }: {
       projectId: string | null;
-      role: RoleId | "none";
+      role: string;
     }) {
-      if (projectId !== null) store.setPendingRole(projectId, role);
+      if (isWindowRoleId(role)) {
+        if (projectId !== null) store.setPendingRole(projectId, role, null);
+        return { ok: true as const };
+      }
+      const resolved = isRolePackToken(role)
+        ? resolveRolePack(store, role, projectId)
+        : undefined;
+      if (!resolved) {
+        throw new OrchestratorError(
+          "role-pack-not-found",
+          `role "${role}" is neither a window role nor an active role pack`,
+        );
+      }
+      if (projectId !== null) {
+        store.setPendingRole(projectId, resolved.extends, resolved.packId);
+      }
       return { ok: true as const };
     },
-    pendingRole({ projectId }: { projectId: string | null }) {
-      const remembered =
-        projectId === null ? undefined : store.pendingRole(projectId);
-      const picked =
-        remembered === "none" ||
-        (remembered !== undefined &&
-          isRoleId(remembered) &&
-          remembered !== "release-auditor" &&
-          remembered !== "helper")
-          ? (remembered as "none" | "orchestrator" | "executor" | "auditor")
-          : undefined;
+    pendingRole({ projectId }: { projectId: string | null }): {
+      role: string | null;
+      base?: string | null;
+    } {
+      const row = projectId === null ? undefined : store.pendingRoleRow(projectId);
+      if (row?.role_pack) {
+        const resolved = resolveRolePack(store, `pack:${row.role_pack}`, projectId);
+        if (resolved) return { role: `pack:${resolved.packId}`, base: resolved.extends };
+        opts?.log?.(
+          `orchestrator: role-pack-missing: pending pack ${row.role_pack} — using ${row.role}`,
+        );
+      }
+      const picked = builtinPick(row?.role);
       if (picked !== undefined) return { role: picked };
       const fallback = defaultRole?.(projectId);
-      return {
-        role:
-          fallback === "none" ||
-          (fallback !== undefined &&
-            isRoleId(fallback) &&
-            fallback !== "release-auditor" &&
-            fallback !== "helper")
-            ? (fallback as "none" | "orchestrator" | "executor" | "auditor")
-            : null,
-      };
+      if (fallback !== undefined && isRolePackToken(fallback)) {
+        const resolved = resolveRolePack(store, fallback, projectId);
+        if (resolved) return { role: fallback, base: resolved.extends };
+        opts?.log?.(`orchestrator: role-pack-missing: defaultRole ${fallback} — using executor`);
+        return { role: "executor" };
+      }
+      return { role: builtinPick(fallback) ?? null };
     },
   };
+}
+
+/** custom-roles §7.2 п.1 entry. */
+export interface AvailableRole {
+  token: string;
+  kind: "builtin" | "pack";
+  base: string;
+  name?: string;
+  description?: string;
+  scope?: string;
+  revId?: number;
+  disabled?: boolean;
+  pinned?: { rev: number; active: boolean };
+}
+
+/** The store-backed §9 / §6 probes the role RPC reads with. */
+function rpcRoleProbes(
+  store: DelegationStore,
+  userThreadPlugins?: ExecutorProbes["userThreadPlugins"],
+): ExecutorProbes {
+  return {
+    delegationByThreadId: (id) => store.byThreadId(id),
+    hasFreshDispatching: () => false,
+    roleByThreadId: (id) => store.threadRole(id)?.role,
+    writeRole: (id, role) => store.setThreadRole(id, role, "hook"),
+    roleSourceByThreadId: (id) => store.threadRole(id)?.source,
+    handoffInherited: (id) => store.handoffInherited(id),
+    helperByThreadId: (id) => store.helperByThreadId(id),
+    threadRolePack: (id) => store.threadRolePack(id),
+    rolePackRevision: (rev) => store.rolePackRevision(rev),
+    userThreadPlugins,
+  };
+}
+
+type RoleThreadFacts = {
+  parentThreadId: string | null;
+  originPluginId?: string | null;
+  title?: string | null;
+  projectId?: string | null;
+};
+
+/** custom-roles §7.2 п.4 / §9 п.2: the thread's EFFECTIVE role and its
+ * active binding — the anti-nesting reset applies on read. */
+function effectiveThreadRoleView(
+  store: DelegationStore,
+  threadId: string,
+  facts?: RoleThreadFacts,
+  userThreadPlugins?: ExecutorProbes["userThreadPlugins"],
+) {
+  const known = store.threadFacts(threadId);
+  const projectId = facts?.projectId ?? known?.projectId ?? null;
+  const tf = {
+    threadId,
+    parentThreadId: facts ? facts.parentThreadId : (known?.parentThreadId ?? null),
+    title: facts?.title ?? null,
+    originPluginId: facts?.originPluginId ?? null,
+    projectId: projectId ?? "",
+  };
+  const { roleId, rev } = effectiveRoleBinding(tf, rpcRoleProbes(store, userThreadPlugins));
+  return { roleId, rev, projectId };
 }
 
 /** §25 (r33.4): the thread-window picker's RPC — `threadRole` reads the
@@ -598,7 +726,9 @@ export function pendingRoleRpc(
  * (`pluginMetadata.role`) and journals `role.manual` (actor `ui`).
  * Participation in active delegations/helpers is NO refusal — the
  * owner may re-role any thread (the helper role itself is never a
- * pickable target). */
+ * pickable target).
+ * custom-roles §7.2, §9 (PLUG-539): pack tokens, the coordinator
+ * condition on write and read, and no pack on a delegated thread. */
 export function threadRoleRpc(
   store: DelegationStore,
   deps?: {
@@ -607,13 +737,101 @@ export function threadRoleRpc(
       set?: Record<string, unknown>;
       remove?: string[];
     }): Promise<unknown>;
+    /** custom-roles §9 п.1: the thread DTO (`bb.sdk.threads.get`); a read
+     * error refuses a coordinator pick. Absent — `thread_facts`. */
+    getThread?(threadId: string): Promise<RoleThreadFacts>;
+    userThreadPlugins?: ExecutorProbes["userThreadPlugins"];
     log?: { warn?(message: string): void };
   },
 ) {
   return {
-    threadRole({ threadId }: { threadId: string }) {
-      const row = store.threadRole(threadId);
-      return { role: row?.role ?? "none", source: row?.source ?? null };
+    threadRole({ threadId }: { threadId: string }, facts?: RoleThreadFacts): {
+      role: string;
+      source: string | null;
+      base?: string;
+      rolePackRev?: number | null;
+      rolePackActive?: boolean | null;
+      rolePackName?: string | null;
+    } {
+      const raw = store.threadRole(threadId);
+      const hadPack = raw?.role_pack != null || raw?.role_pack_rev != null;
+      const { roleId, rev, projectId } = effectiveThreadRoleView(
+        store, threadId, facts, deps?.userThreadPlugins,
+      );
+      const source = store.threadRole(threadId)?.source ?? null;
+      const base = roleId ?? "none";
+      // Without any pack binding the answer is the r34.57 shape.
+      if (!hadPack) return { role: base, source };
+      if (!rev) {
+        return { role: base, source, base, rolePackRev: null, rolePackActive: null, rolePackName: null };
+      }
+      const resolved = resolveRolePack(store, rev.pack_id, projectId);
+      return {
+        role: `pack:${rev.pack_id}`,
+        source,
+        base,
+        rolePackRev: rev.id,
+        rolePackActive:
+          resolved !== undefined && resolved.scope === rev.scope && resolved.packId === rev.pack_id,
+        rolePackName: rev.name,
+      };
+    },
+    availableRoles({
+      projectId,
+      threadId,
+    }: {
+      projectId?: string | null;
+      threadId?: string | null;
+    }): { roles: AvailableRole[] } {
+      const project =
+        projectId ?? (threadId ? store.threadFacts(threadId)?.projectId ?? null : null);
+      const roles: AvailableRole[] = WINDOW_ROLE_IDS.map((id) => ({
+        token: id,
+        kind: "builtin" as const,
+        base: id,
+      }));
+      const view = threadId ? effectiveThreadRoleView(store, threadId) : undefined;
+      const delegated = threadId ? store.byThreadId(threadId) != null : false;
+      const coordinatorOk = threadId
+        ? coordinatorAllowed(
+            {
+              threadId,
+              parentThreadId: store.threadFacts(threadId)?.parentThreadId ?? null,
+            },
+            rpcRoleProbes(store),
+          )
+        : true;
+      for (const p of listResolvedRolePacks(store, project)) {
+        const entry: AvailableRole = {
+          token: `pack:${p.packId}`,
+          kind: "pack",
+          base: p.extends,
+          name: p.name,
+          description: p.description,
+          scope: p.scope,
+          revId: p.revId,
+        };
+        if (delegated || (p.extends === "orchestrator" && !coordinatorOk)) entry.disabled = true;
+        if (view?.rev && view.rev.pack_id === p.packId && view.rev.scope === p.scope) {
+          entry.pinned = { rev: view.rev.id, active: true };
+        }
+        roles.push(entry);
+      }
+      const pinnedRev = view?.rev;
+      if (pinnedRev && !roles.some((r) => r.token === `pack:${pinnedRev.pack_id}`)) {
+        roles.push({
+          token: `pack:${pinnedRev.pack_id}`,
+          kind: "pack",
+          base: pinnedRev.extends,
+          name: pinnedRev.name,
+          description: pinnedRev.description,
+          scope: pinnedRev.scope,
+          revId: pinnedRev.id,
+          disabled: true,
+          pinned: { rev: pinnedRev.id, active: false },
+        });
+      }
+      return { roles };
     },
     async setThreadRole({
       threadId,
@@ -622,12 +840,41 @@ export function threadRoleRpc(
       threadId: string;
       role: string;
     }) {
-      if (!(WINDOW_ROLE_IDS as readonly string[]).includes(role)) {
+      const packToken = isRolePackToken(role);
+      if (!isWindowRoleId(role) && !packToken) {
+        if (role.startsWith("pack:")) {
+          throw new OrchestratorError("role-pack-not-found", `invalid role pack token "${role}"`);
+        }
         throw new OrchestratorError(
           "role-not-allowed",
           `role "${role}" is not a pickable role`,
-          "the pickable roles are: none, orchestrator, executor, auditor",
+          "the pickable roles are: none, orchestrator, executor, auditor, researcher, architect, pack:<id>",
         );
+      }
+      const known = store.threadFacts(threadId);
+      let dto: RoleThreadFacts | undefined;
+      const readDto = async () => {
+        if (!deps?.getThread) return undefined;
+        try {
+          return await deps.getThread(threadId);
+        } catch (e) {
+          throw new OrchestratorError(
+            "role-not-allowed",
+            `thread ${threadId} could not be read: ${describeError(e)}`,
+          );
+        }
+      };
+      let resolved: ReturnType<typeof resolveRolePack>;
+      if (packToken) {
+        dto = await readDto();
+        const project = dto?.projectId ?? known?.projectId ?? null;
+        resolved = resolveRolePack(store, role, project);
+        if (!resolved) {
+          throw new OrchestratorError(
+            "role-pack-not-found",
+            `role pack ${role} is not active for this thread's project`,
+          );
+        }
       }
       // §19.4: a helper thread's role is plugin-managed — the window
       // renders it disabled, and the RPC refuses it the same way.
@@ -637,14 +884,42 @@ export function threadRoleRpc(
           "a helper thread's role is plugin-managed — it cannot be changed",
         );
       }
-      store.setRoleManual(threadId, role, "ui", "owner");
+      // custom-roles §9 п.5: the round's pack is pinned by the dispatch only.
+      if (resolved && store.byThreadId(threadId) != null) {
+        throw new OrchestratorError(
+          "role-not-allowed",
+          "a delegated thread cannot take a role pack — the dispatch pins it",
+        );
+      }
+      const base = resolved ? resolved.extends : role;
+      // custom-roles §9 п.1: the coordinator archetype only on a root,
+      // non-delegated, non-helper thread whose row is not delegate-sourced.
+      if (base === "orchestrator") {
+        dto ??= await readDto();
+        const parentThreadId = dto ? dto.parentThreadId : (known?.parentThreadId ?? null);
+        if (!coordinatorAllowed({ threadId, parentThreadId }, rpcRoleProbes(store))) {
+          throw new OrchestratorError(
+            "role-not-allowed",
+            "only a root thread without a delegation, helper row or dispatch-written role can be a coordinator",
+          );
+        }
+      }
+      const previousPack = store.threadRole(threadId)?.role_pack ?? null;
+      const pack = resolved ? { packId: resolved.packId, rev: resolved.revId } : null;
+      if (dto) {
+        store.noteThreadSeen(
+          threadId, undefined, dto.projectId ?? known?.projectId ?? null, dto.parentThreadId,
+        );
+      }
+      store.setRoleManual(threadId, base, "ui", "owner", pack);
       if (deps?.updatePluginMetadata) {
+        const update: { threadId: string; set?: Record<string, unknown>; remove?: string[] } =
+          isRoleId(base)
+            ? { threadId, set: pack ? { role: base, rolePack: pack.packId } : { role: base } }
+            : { threadId, remove: ["role"] };
+        if (!pack && previousPack != null) update.remove = [...(update.remove ?? []), "rolePack"];
         await deps
-          .updatePluginMetadata(
-            isRoleId(role)
-              ? { threadId, set: { role } }
-              : { threadId, remove: ["role"] },
-          )
+          .updatePluginMetadata(update)
           .catch((e) =>
             deps.log?.warn?.(
               `orchestrator: role badge: ${describeError(e)}`,
@@ -654,6 +929,19 @@ export function threadRoleRpc(
       return { ok: true as const };
     },
   };
+}
+
+/** custom-roles §6 п.4: the `orchestrator_role_doc` answer for a thread
+ * (its effective binding after the §9 read-side reset). */
+export function roleDocForThread(
+  store: DelegationStore,
+  threadId: string,
+  path: string | undefined,
+  facts?: RoleThreadFacts,
+  userThreadPlugins?: ExecutorProbes["userThreadPlugins"],
+) {
+  const { rev } = effectiveThreadRoleView(store, threadId, facts, userThreadPlugins);
+  return roleDocResult(rev, path, (revId, rel) => store.rolePackFile(revId, rel));
 }
 
 export interface OrchestratorDeps {
@@ -1893,20 +2181,27 @@ export async function createPlugin(
     roleSourceByThreadId: (threadId) => store.threadRole(threadId)?.source,
     handoffInherited: (threadId) => store.handoffInherited(threadId),
     helperByThreadId: (threadId) => store.helperByThreadId(threadId),
+    // custom-roles §6 п.1 (PLUG-539): the pack binding and its revision.
+    threadRolePack: (threadId) => store.threadRolePack(threadId),
+    rolePackRevision: (rev) => store.rolePackRevision(rev),
+    log: (m) => bb.log.warn(m),
   };
 
   // §19.3 (r33) + §41.9 п.3 (PLUG-533): the configurable default — `executor`
   // when unset, `none` allowed; an INVALID global value is `undefined` — the
   // needs-configuration state (no role is written, the journal warns).
-  const globalDefaultRole = (): RoleId | "none" | undefined => {
+  const globalDefaultRole = (): RoleId | "none" | RolePackTokenString | undefined => {
     const v = currentSettings.defaultRole;
     if (v === undefined || v === "") return "executor";
     if (v === NO_ROLE) return NO_ROLE;
+    // custom-roles §7.3 (PLUG-539): a syntactically valid pack token is
+    // valid; it resolves (or falls back to executor) at decision time.
+    if (isRolePackToken(v)) return v;
     return isRoleId(v) && v !== "helper" && v !== "release-auditor"
       ? v
       : undefined;
   };
-  const defaultRole = (projectId?: string | null): RoleId | "none" | undefined => {
+  const defaultRole = (projectId?: string | null): RoleId | "none" | RolePackTokenString | undefined => {
     if (typeof projectId === "string" && projectId.trim()) {
       return projectBehavior(projectId).defaultRole;
     }
@@ -1918,6 +2213,11 @@ export async function createPlugin(
   const roleProbes: RoleDecisionProbes = {
     threadRole: (threadId) => store.threadRole(threadId),
     pendingRole: (projectId) => store.pendingRole(projectId),
+    // custom-roles §8 п.2 (PLUG-539): pack-aware reads (sync SQLite only).
+    pendingRoleRow: (projectId) => store.pendingRoleRow(projectId),
+    rolePackRevision: (rev) => store.rolePackRevision(rev),
+    resolveRolePack: (token, projectId) => resolveRolePack(store, token, projectId),
+    log: (m) => bb.log.warn(m),
     activeDelegationByTaskKey: (taskKey) =>
       store.activeByTaskKey(taskKey),
     // §16.7, §41.7: level→role map (project effective policy with global fallback) +
@@ -2775,6 +3075,16 @@ export async function createPlugin(
         policyOk:
           policyLoad.policy !== null && defaultRole() !== undefined,
         roleInstructions: roleTextFor,
+        // custom-roles §6 п.2: pack text in the plugin language and the
+        // thread project's approval mode.
+        rolePackInstructions: (rev, projectId) =>
+          composeRolePackInstructions(rev, {
+            t,
+            approvalMode:
+              typeof projectId === "string" && projectId.trim()
+                ? projectBehavior(projectId).approvalMode
+                : globalApprovalMode(),
+          }),
         skills: skillSet(lang),
         warn: (m) => bb.log.warn(m),
       });
@@ -2812,15 +3122,19 @@ export async function createPlugin(
           });
       }
       // §17.1: the `none` verdict is not a role — nothing to display.
+      const decidedPack = store.threadRolePack(context.thread.id)?.packId;
       if (
         decided &&
         isRoleId(decided) &&
-        context.pluginMetadata.role !== decided
+        (context.pluginMetadata.role !== decided ||
+          (decidedPack !== undefined && context.pluginMetadata.rolePack !== decidedPack))
       ) {
         void bb.sdk.threads
           .updatePluginMetadata({
             threadId: context.thread.id,
-            set: { role: decided },
+            set: decidedPack !== undefined
+              ? { role: decided, rolePack: decidedPack }
+              : { role: decided },
           })
           .catch((e) =>
             bb.log.warn(
@@ -2845,19 +3159,30 @@ export async function createPlugin(
     }
   });
 
-  const recordInheritedRole = (threadId: string, role: HandoffRole, mark: HandoffRoleMark) => {
+  const recordInheritedRole = (
+    threadId: string,
+    role: HandoffRole,
+    mark: HandoffRoleMark,
+    pack: { packId: string; rev: number } | null = null,
+  ) => {
     store.inTransaction(() => {
-      store.setThreadRole(threadId, role, "owner");
-      store.metaSet(`handoff_role:${threadId}`, JSON.stringify(mark));
-      store.recordTaskEvent("role.inherited", { thread: threadId, source: mark.source, role, via: mark.via }, mark.at);
+      // custom-roles §8 п.2: role and binding of the source in one write.
+      store.setThreadRole(threadId, role, "owner", pack);
+      const packFields = pack ? { rolePack: pack.packId, rolePackRev: pack.rev } : {};
+      store.metaSet(`handoff_role:${threadId}`, JSON.stringify({ ...mark, ...packFields }));
+      store.recordTaskEvent("role.inherited", {
+        thread: threadId, source: mark.source, role, via: mark.via, ...packFields,
+      }, mark.at);
     });
   };
 
-  const updateInheritedMetadata = (threadId: string, role: string) =>
+  const updateInheritedMetadata = (threadId: string, role: string, packId?: string | null) =>
     bb.sdk.threads.updatePluginMetadata({
       threadId,
       pluginId: "orchestrator",
-      ...(role === NO_ROLE ? { remove: ["role"] } : { set: { role } }),
+      ...(role === NO_ROLE
+        ? { remove: ["role"] }
+        : { set: packId ? { role, rolePack: packId } : { role } }),
     });
 
   const handoffRoleInFlight = new Set<string>();
@@ -2901,14 +3226,33 @@ export async function createPlugin(
         throw e;
       });
       if (!unchanged()) return;
-      const role = source && source.deletedAt == null
-        ? handoffSourceRole(threadId, thread.projectId, entry.sourceThreadId, {
+      const inherited = source && source.deletedAt == null
+        ? handoffSourceBinding(threadId, thread.projectId, entry.sourceThreadId, {
             ...roleProbes, threadFacts: () => source,
           })
         : undefined;
+      // custom-roles §8 п.2 / §9 п.3: the successor must pass the
+      // coordinator condition (DTO parent, delegation, helper, source)
+      // before an `orchestrator` archetype is written.
+      if (
+        inherited?.role === "orchestrator" &&
+        !coordinatorAllowed(
+          { threadId, parentThreadId: thread.parentThreadId ?? null },
+          probes,
+        )
+      ) {
+        bb.log.warn(`orchestrator: inherited coordinator refused on ${threadId}`);
+        store.metaSet(key, JSON.stringify(mark
+          ? { ...mark, listChecked: true }
+          : { via: "unresolved", at: now(), listChecked: true }));
+        return;
+      }
+      const role = inherited?.role;
       if (mark && entry.sourceThreadId === mark.source && role !== undefined) {
         store.metaSet(key, JSON.stringify({ ...mark, listChecked: true }));
-        if (mark.role) await updateInheritedMetadata(threadId, mark.role);
+        if (mark.role) {
+          await updateInheritedMetadata(threadId, mark.role, store.threadRolePack(threadId)?.packId);
+        }
         return;
       }
       const replacement: HandoffRoleMark = {
@@ -2930,13 +3274,15 @@ export async function createPlugin(
           }, replacement.at);
         }
         if (role !== undefined) {
-          recordInheritedRole(threadId, role, replacement);
+          recordInheritedRole(threadId, role, replacement, inherited?.pack ?? null);
         } else {
           if (mark) store.setThreadRole(threadId, fallback, "hook");
           store.metaSet(key, JSON.stringify(replacement));
         }
       });
-      if (role !== undefined || mark) await updateInheritedMetadata(threadId, role ?? fallback);
+      if (role !== undefined || mark) {
+        await updateInheritedMetadata(threadId, role ?? fallback, role !== undefined ? inherited?.pack?.packId : null);
+      }
     } finally {
       handoffRoleInFlight.delete(threadId);
     }
@@ -2957,11 +3303,12 @@ export async function createPlugin(
     handleMessageDispatch(
       context,
       roleProbes,
-      (threadId, role) => store.setThreadRole(threadId, role, "hook"),
+      // custom-roles §8 п.1: one write of role + binding before configure.
+      (threadId, role, pack) => store.setThreadRole(threadId, role, "hook", pack ?? null),
       (m) => bb.log.warn(`orchestrator: role hook skipped: ${m}`),
       {
-        recordInherited: (threadId, role, source, via) =>
-          recordInheritedRole(threadId, role, { source, role, via, at: now() }),
+        recordInherited: (threadId, role, source, via, pack) =>
+          recordInheritedRole(threadId, role, { source, role, via, at: now() }, pack ?? null),
         logHandoffHint: (header) => bb.log.info(`orchestrator: handoff hint: ${header}`),
         // §19.5: the refused manual child is archived in the background —
         // deferred so the hook's own decision lands before the archival.
@@ -6277,13 +6624,30 @@ export async function createPlugin(
       .catch(() => {});
   };
 
+  const roleThreadFacts = async (threadId: string): Promise<RoleThreadFacts> => {
+    const dto = await bb.sdk.threads.get({ threadId });
+    return {
+      parentThreadId: dto.parentThreadId ?? null,
+      projectId: dto.projectId ?? null,
+      originPluginId: dto.originPluginId ?? null,
+      title: dto.title ?? null,
+    };
+  };
+  const roleRpc = threadRoleRpc(store, {
+    updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a as never),
+    getThread: roleThreadFacts,
+    userThreadPlugins: userPlugins,
+    log: bb.log,
+  });
   bb.rpc.register(rpcContract, {
-    ...pendingRoleRpc(store, defaultRole),
-    ...threadRoleRpc(store, {
-      updatePluginMetadata: (a) =>
-        bb.sdk.threads.updatePluginMetadata(a as never),
-      log: bb.log,
-    }),
+    ...pendingRoleRpc(store, defaultRole, { log: (m) => bb.log.warn(m) }),
+    ...roleRpc,
+    async threadRole(input) {
+      const facts = store.threadRole(input.threadId)?.role === "orchestrator"
+        ? await roleThreadFacts(input.threadId).catch(() => undefined)
+        : undefined;
+      return roleRpc.threadRole(input, facts);
+    },
     async housekeepingProtection(input) {
       const requested = input.threadIds?.length ? new Set(input.threadIds) : null;
       const undeliveredRescueThreadIds = Array.from(
@@ -7082,6 +7446,25 @@ export async function createPlugin(
     });
 
   // §39 (r34.43, PLUG-510): first-class architect ↔ orchestrator peer channel
+  // custom-roles §6 п.3–п.4 (PLUG-539): registered ALWAYS (the SDK must
+  // know the name), issued only to threads whose pinned revision has
+  // materials; read-only, content from SQLite.
+  bb.agents.registerTool({
+    name: ROLE_DOC_TOOL,
+    description: t("tool.roleDoc"),
+    parameters: z.object({
+      path: z.string().optional().describe(t("tool.roleDocPath")),
+    }),
+    async execute(params, ctx) {
+      try {
+        const facts = await roleThreadFacts(ctx.threadId).catch(() => undefined);
+        return JSON.stringify(roleDocForThread(store, ctx.threadId, params.path, facts, userPlugins));
+      } catch (e) {
+        return JSON.stringify(errorJson(e));
+      }
+    },
+  });
+
   bb.agents.registerTool({
     name: "orchestrator_tell",
     description: t("tool.tell"),
@@ -8785,7 +9168,10 @@ export async function createPlugin(
           // the orchestrator — a freshly spawned BB thread defaults to the
           // executor role, and only the orchestrator qualifies for the
           // worktree binding.
-          store.setRoleManual(res.threadId, "orchestrator", "worktree-create");
+          // custom-roles §9 (PLUG-539): the owner's root coordinator copy
+          // is written with source "owner" — a "delegate" source would fail
+          // the anti-nesting condition and read as `none`.
+          store.setRoleManual(res.threadId, "orchestrator", "worktree-create", "owner");
           if (json) {
             return jsonOk({
               ok: true,

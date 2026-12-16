@@ -453,3 +453,34 @@ test("PLUG-534 (H3) buildAgentConfiguration is pure and deterministic across rep
   assert.deepEqual(first, second);
   assert.equal(first.instructions, second.instructions);
 });
+
+test("PLUG-539 (CR2) an orchestrator row with a pack binding on a parented thread issues nothing and reads as none", async () => {
+  const Database = (await import("better-sqlite3")).default;
+  const { DelegationStore, MIGRATIONS } = await import("../src/store.js");
+  const { compileRolePackFiles, installRolePackRevision } = await import("../src/role-packs.js");
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS) db.exec(m);
+  const store = new DelegationStore(db);
+  const md = `---\n${JSON.stringify({ id: "coord-pack", name: "Coord", description: "Synthetic", extends: "orchestrator" })}\n---\nPack text.\n`;
+  const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+  assert.ok(compiled.ok);
+  const { revId } = installRolePackRevision(store, compiled.compiled, { scope: "*", sourceKind: "test" });
+  store.setThreadRole("thr_child", "orchestrator", "owner", { packId: "coord-pack", rev: revId });
+  const probes: ExecutorProbes = {
+    delegationByThreadId: (id) => store.byThreadId(id),
+    hasFreshDispatching: () => false,
+    roleByThreadId: (id) => store.threadRole(id)?.role,
+    writeRole: (id, role) => store.setThreadRole(id, role, "hook"),
+    roleSourceByThreadId: (id) => store.threadRole(id)?.source,
+    threadRolePack: (id) => store.threadRolePack(id),
+    rolePackRevision: (r) => store.rolePackRevision(r),
+  };
+  const config = buildAgentConfiguration(ctx({ thread: { id: "thr_child", parentThreadId: "thr_parent" } } as CtxOverrides), {
+    ...deps,
+    probes,
+  });
+  assert.deepEqual(config, { tools: [], skills: [] });
+  assert.equal(store.threadRole("thr_child")?.role, "none");
+  assert.equal(store.threadRole("thr_child")?.role_pack ?? null, null);
+  db.close();
+});
