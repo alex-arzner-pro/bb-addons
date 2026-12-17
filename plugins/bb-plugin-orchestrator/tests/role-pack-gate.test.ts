@@ -718,16 +718,16 @@ async function pulseTimeoutCase(leaderWaits: boolean) {
   await new Promise((r) => setTimeout(r, 1_000));
   const second = existsSync(pulse) ? statSync(pulse).size : 0;
   assert.equal(second, first, "the background transport child kept writing after the timeout");
-  let aliveNonZombie = false;
+  if (process.platform !== "linux") return;
+  let stat: string;
   try {
-    process.kill(pid, 0);
-    const stat = existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, "utf8") : "";
-    const state = stat.split(/\s+/)[2];
-    aliveNonZombie = state !== "Z";
-  } catch {
-    aliveNonZombie = false;
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
   }
-  assert.equal(aliveNonZombie, false, `pid ${pid} is still a live non-zombie process`);
+  const [state] = stat.slice(stat.lastIndexOf(")") + 2).split(" ", 1);
+  assert.equal(state, "Z", `pid ${pid} is still a live non-zombie process`);
 }
 
 test("PLUG-540 (CR10) leader exit before close still times out and kills the process group", { skip: process.platform === "win32" }, async () => {

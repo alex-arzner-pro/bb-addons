@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
@@ -408,7 +408,7 @@ import { createPlugin } from "../server.js";
 import { resolveDelegatePlan, type DelegateThreads } from "../src/delegate.js";
 import { toErrorBody } from "../src/errors.js";
 import { ROLE_PRESETS_DIR, validateRolePackDir } from "../src/role-packs.js";
-import { resolveTaskProjectId } from "../src/workgraph.js";
+import { resolveTaskProjectId, runRunQueue, workgraphLevelForNode } from "../src/workgraph.js";
 
 const projectA = "fixture-a";
 const projectB = "fixture-b";
@@ -1021,25 +1021,81 @@ test("PLUG-540 (CR9) all eight bundled presets dispatch at their defaults and se
   }
 });
 
-test("PLUG-540 (CR6) strict run-queue dispatches a level's role pack at the node transition", async () => {
+async function roleQueueFixture() {
   const repo = roleTestRepo();
+  const policyText = roleTestPolicy({
+    levels: { ...roleTestLevels, research: { ...roleTestLevels.research, rolePack: "marketer" } },
+  });
+  const load = parsePolicy(policyText, new Set(["p"]));
+  assert.ok(load.policy);
   const h = await roleDelegateHost({
-    repo, trackerProject: projectA, workGraph: "strict",
-    policy: roleTestPolicy({ levels: { ...roleTestLevels, research: { ...roleTestLevels.research, rolePack: "marketer" } } }),
+    repo, trackerProject: projectA, workGraph: "strict", policy: policyText,
   });
   const pack = await installBundledRole(h.store, "marketer");
   h.store.insertTask({
     taskKey: taskKey540, projectId: projectA, coordinatorThreadId: coordinator,
     route: "research", level: "research", confirmationMode: "auto",
   });
-  const run = await h.host.harness.runCli(["run-queue", "--once", "--json"], { cwd: repo.repo });
-  assert.equal(run.exitCode, 0, run.stdout + run.stderr);
+  return { ...h, repo, load, policy: load.policy, pack };
+}
+
+test("PLUG-540 (CR6) a run-queue dispatcher injected in the test pins the policy level's role pack", async () => {
+  const h = await roleQueueFixture();
+  const cmd = createCmd();
+  await runRunQueue({
+    store: h.store,
+    policy: h.policy,
+    workGraphMode: "strict",
+    repoRoot: h.repo.repo,
+    cmd,
+    dispatchNode: async (task, node) => {
+      assert.equal(node, "research");
+      return runDelegate({
+        taskKey: task.task_key,
+        projectId: task.project_id,
+        level: workgraphLevelForNode(h.policy, task, node),
+        caller: {
+          threadId: task.coordinator_thread_id,
+          projectId: task.project_id,
+          parentThreadId: null,
+          title: null,
+          originPluginId: null,
+        },
+      }, {
+        store: h.store,
+        bbCli: h.bbCli,
+        threads: h.host.bb.sdk.threads as unknown as DelegateThreads,
+        loadPolicy: async () => h.load,
+        probes: { delegationByThreadId: () => undefined, hasFreshDispatching: () => false },
+        primaryHostId: async () => "fixture-host",
+        localHostId: () => "fixture-host",
+        cmd,
+        repoRoot: h.repo.repo,
+        workGraphMode: "strict",
+      });
+    },
+  });
   const row = h.store.activeByTaskKey(taskKey540);
   assert.ok(row, JSON.stringify({
     queue: h.store.getTask(taskKey540), transitions: h.store.listTransitions(taskKey540), logs: h.host.harness.logEntries,
   }));
-  assert.deepEqual([row.level, row.no_code, row.role_pack, row.role_pack_rev], ["research", 1, "marketer", pack.revId]);
+  assert.deepEqual([row.level, row.no_code, row.role_pack, row.role_pack_rev], ["research", 1, "marketer", h.pack.revId]);
   assert.equal(h.spawnCalls.length, 1);
+});
+
+test("PLUG-540 (CR6) the server queue advances with a policy pack and no dispatcher", async () => {
+  // Covers the wiring of both the service tick and the CLI entry point.
+  const server = readFileSync(new URL("../server.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(server, /\bdispatchNode\b/);
+
+  const h = await roleQueueFixture();
+  const run = await h.host.harness.runCli(["run-queue", "--once", "--json"], { cwd: h.repo.repo });
+  assert.equal(run.exitCode, 0, run.stdout + run.stderr);
+  const task = h.store.getTask(taskKey540);
+  assert.equal(task?.node, "research");
+  assert.equal(task?.status, "running");
+  assert.deepEqual(h.store.delegationsByTask(taskKey540), []);
+  assert.deepEqual(h.spawnCalls, []);
 });
 
 test("PLUG-540 (CR6) a helper at a policy-bound level keeps the built-in helper role", async () => {

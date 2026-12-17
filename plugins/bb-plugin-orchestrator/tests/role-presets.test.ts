@@ -145,7 +145,7 @@ import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { runRoleCli } from "../src/role-cli.js";
 import { makeTempDir } from "./helpers/temp.js";
 
-test("PLUG-540 (CR9) bundled names match the contract verbatim and DevOps requires owner approval for live changes", async () => {
+test("PLUG-540 (CR9) bundled names match the contract verbatim", async () => {
   const names = {
     "spec-writer": "Spec writer · Спецификатор",
     "qa-tester": "QA tester · Тестировщик",
@@ -160,10 +160,14 @@ test("PLUG-540 (CR9) bundled names match the contract verbatim and DevOps requir
     const valid = await validateRolePackDir(join(ROLE_PRESETS_DIR, id), "*");
     assert.ok(valid.ok);
     assert.equal(valid.compiled.name, name);
-    if (id === "devops-engineer") {
-      assert.match(valid.compiled.body, /Owner approval is required before deploying or changing any live system, network, VPN, or production/);
-    }
   }
+});
+
+test("PLUG-540 (CR9) DevOps forbids deployments and live changes without exceptions", async () => {
+  const manifest = await readFile(join(ROLE_PRESETS_DIR, "devops-engineer", "ROLE.md"), "utf8");
+  assert.match(manifest, /^Never deploy anything or modify any live system, infrastructure, network, VPN, or production environment\./m);
+  assert.match(manifest, /Only prepare code, configuration, scripts, and documentation in the allowed paths, and plans for the owner to run manually\.$/m);
+  assert.doesNotMatch(manifest, /\b(?:approv\w*|authoriz\w*|permission|consent|unless|except)\b/i);
 });
 
 test("PLUG-540 (CR9) --preset --all is idempotent and all eight exports round-trip reproducibly", async (t) => {

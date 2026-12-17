@@ -319,8 +319,6 @@ import {
   runReleaseNote,
   runResume,
   runRunQueue,
-  workgraphLevelForNode,
-  type RunQueueDeps,
   recoverSpecAmendState,
   resolveTransition,
   extractCounters,
@@ -3664,37 +3662,6 @@ export async function createPlugin(
       );
     });
 
-  // The graph has already applied its transition and admission gates before
-  // this callback. Enable dispatch for policy-bound packs without changing
-  // how ordinary nodes are handled.
-  const dispatchGraphRolePack: NonNullable<RunQueueDeps["dispatchNode"]> = async (task, node, launch) => {
-    if (node === "release" || node === "checks" || getWorkGraphMode(task.project_id) !== "strict") return;
-    const policy = strictPolicyForProject(task.project_id);
-    if (!policy || !Object.values(policy.levels).some((level) => level.rolePack)) return;
-    const level = workgraphLevelForNode(policy, task, node);
-    if (!policy.levels[level] || level === "release-audit") return;
-    const caller = await callerFacts(task.coordinator_thread_id);
-    assertCallerMayDelegate(caller, probes, t);
-    const payload = parseTaskPayload(task.payload);
-    const params = {
-      caller,
-      taskKey: task.task_key,
-      projectId: task.project_id,
-      level,
-      kind: node === "spec_review" ? "spec_review" : undefined,
-      from: typeof payload.from === "string" ? payload.from : undefined,
-      attach: Array.isArray(payload.attach_paths)
-        ? payload.attach_paths.filter((path): path is string => typeof path === "string")
-        : undefined,
-      privacy: launch?.privacy ?? parseZeroLeakPrivacy(payload.privacy),
-      graphTouchesConfidentialPaths: launch?.touchesConfidentialPaths ?? payload.touches_confidential_paths === true,
-    };
-    const plan = await resolveDelegatePlan(params, makeDelegateDeps(task.project_id, null));
-    if (!plan.pack) return;
-    const wtCtx = await resolveWorktreeContext(caller.threadId, task.project_id).catch(() => null);
-    return runDelegate({ ...params, plan }, makeDelegateDeps(task.project_id, wtCtx));
-  };
-
   const findDelegation = (ref: string): DelegationRow | undefined =>
     /^\d+$/.test(ref) ? store.get(Number(ref)) : store.byThreadId(ref);
 
@@ -5835,7 +5802,6 @@ export async function createPlugin(
       workGraphMode: mode,
       workGraphProjects: projectsMap,
       getWorkGraphMode: getWorkGraphMode,
-      dispatchNode: dispatchGraphRolePack,
       maxActiveTasks: getMaxActiveTasks(),
       repoRoot,
       cmd,
@@ -11205,7 +11171,6 @@ abandoned: ${res.reported
             workGraphMode: getWorkGraphMode(),
             workGraphProjects: getWorkGraphProjectsMap(),
             getWorkGraphMode: getWorkGraphMode,
-            dispatchNode: dispatchGraphRolePack,
             maxActiveTasks: getMaxActiveTasks(),
             repoRoot: ctx.cwd || process.cwd(),
             getTrackerStatus,
