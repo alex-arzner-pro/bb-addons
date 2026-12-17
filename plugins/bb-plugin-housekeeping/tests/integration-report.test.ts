@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import Database from "better-sqlite3";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
@@ -40,9 +39,6 @@ function storageRetentionResponse(args: RpcArgs): unknown {
  */
 test("integration: report has 0 unavailable protection data and 0 visible threads among archiveIdle candidates", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "hk-int-"));
-  const bbDb = new Database(join(dataDir, "bb.db"));
-  bbDb.exec("CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, sequence INTEGER NOT NULL, type TEXT)");
-  bbDb.close();
   const previousDataDir = process.env.BB_DATA_DIR;
   process.env.BB_DATA_DIR = dataDir;
 
@@ -142,6 +138,8 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
     },
   };
 
+  const eventsListCalls: Array<{ threadId: string; order?: string; limit?: string }> = [];
+
   try {
     const host = createFakePluginHost({
       pluginId: "housekeeping",
@@ -153,6 +151,12 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
           experimental_listDescendants: async ({ threadIds }: { threadIds: string[] }) => ({
             threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
           }),
+          events: {
+            list: async (args: { threadId: string; order?: string; limit?: string }) => {
+              eventsListCalls.push({ threadId: args.threadId, order: args.order, limit: args.limit });
+              return [{ seq: 12 }];
+            },
+          },
         },
         environments: { list: async () => [] },
         projects: { get: async () => ({ sources: [{ isDefault: true, path: "/tmp/repo" }] }) },
@@ -161,7 +165,7 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
     } as never);
     await plugin(host.bb);
 
-    for (const module of ["threads.archiveIdle", "threads.deleteArchived"]) {
+    for (const module of ["threads.archiveIdle", "threads.deleteArchived", "report.health"]) {
       const res = await host.harness.runCli(["report", "--module", module, "--json"]);
       assert.equal(res.exitCode, 0, res.stderr);
       const [result] = JSON.parse(res.stdout) as Array<{
@@ -218,8 +222,13 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
     assert.ok(calls.every((c) => typeof c.outputSchema?.parse === "function"));
     assert.equal(calls.filter((c) => c.method === "automations_list").length, 0);
     assert.ok(calls.some((c) => c.method === "automations_overview"));
+
+    // Thread event counts came from sdk.threads.events.list without any bb.db file.
+    assert.ok(eventsListCalls.length > 0);
+    assert.ok(eventsListCalls.every((c) => c.order === "desc" && c.limit === "1"));
   } finally {
     if (previousDataDir === undefined) delete process.env.BB_DATA_DIR;
     else process.env.BB_DATA_DIR = previousDataDir;
+    await rm(dataDir, { recursive: true, force: true });
   }
 });

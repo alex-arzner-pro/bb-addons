@@ -10,6 +10,7 @@ import { performBackupCheck } from "../backup-check.js";
 import type { JournalStore } from "../db.js";
 import { emptyProtectionSnapshot, type ThreadProtectionProvider, type ThreadProtectionSnapshot } from "../protection.js";
 import { asThreadArray, listAllThreads, threadIdOf, yieldEventLoop, parseDescendantsResponse, listThreadsByIds } from "../thread-utils.js";
+import type { SdkThreadEventsLike } from "../thread-events.js";
 
 export interface SdkThreadsApi {
   list(args?: {
@@ -27,6 +28,7 @@ export interface SdkThreadsApi {
     includeArchived?: boolean;
     includeHidden?: boolean;
   }): Promise<unknown>;
+  events?: SdkThreadEventsLike;
 }
 
 export interface DeleteArchivedDeps {

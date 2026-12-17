@@ -16,8 +16,7 @@ import { runHostProviderSessions } from "./modules/host-provider-sessions.js";
 import { runGitCopies } from "./modules/git-copies.js";
 import { generateGiantThreadSummary, type GiantThreadSummaryResult } from "./modules/giant-thread-summary.js";
 import type { ThreadProtectionProvider } from "./protection.js";
-import { SqliteThreadEventReader, type ThreadEventReader } from "./thread-events.js";
-import { join } from "node:path";
+import { SdkThreadEventReader, type ThreadEventReader } from "./thread-events.js";
 
 export interface HousekeepingEngineDeps {
   config: HousekeepingConfig;
@@ -64,9 +63,7 @@ export class HousekeepingEngine {
     this.config = deps.config;
     this.journal = new JournalStore(deps.db);
     this.journal.init();
-    this.eventReader =
-      deps.eventReader ??
-      new SqliteThreadEventReader(deps.dataDir ? join(deps.dataDir, "bb.db") : undefined);
+    this.eventReader = deps.eventReader ?? new SdkThreadEventReader(deps.sdkThreads);
   }
 
   public updateConfig(newConfig: HousekeepingConfig): void {

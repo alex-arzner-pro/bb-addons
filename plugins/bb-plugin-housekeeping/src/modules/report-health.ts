@@ -119,7 +119,7 @@ export async function runReportHealth(
   const allThreads = [...allArchived, ...allActive];
   result.itemsExamined = allThreads.length;
 
-  // FAIL-CLOSED: SQL event count reader must be available
+  // FAIL-CLOSED: SDK event count reader must be available
   if (!deps.eventReader) {
     result.status = "error";
     result.error = "Thread event count reader is unavailable; refusing health report";
@@ -148,7 +148,7 @@ export async function runReportHealth(
   let eventCounts: Map<string, number>;
   try {
     const allThreadIds = allThreads.map((t) => String(t.id ?? t.threadId)).filter(Boolean);
-    eventCounts = await deps.eventReader.getEventCounts(allThreadIds);
+    eventCounts = await deps.eventReader.getEventCounts(allThreadIds, { skipNotFound: true });
   } catch (err) {
     result.status = "error";
     result.error = `Failed to query event counts: ${String(err)}`;
@@ -178,7 +178,8 @@ export async function runReportHealth(
 
   for (const t of allThreads) {
     const threadId = String(t.id ?? t.threadId);
-    const events = eventCounts.get(threadId) ?? 0;
+    const events = eventCounts.get(threadId);
+    if (events === undefined) continue;
     if (events >= heavyThreshold) {
       const isArchived = Boolean(t.archivedAt);
       giantThreads.push({

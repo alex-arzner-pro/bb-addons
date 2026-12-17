@@ -5,6 +5,7 @@ import { JournalStore } from "../src/db.js";
 import { createTestDb } from "./mock-db.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { emptyProtectionSnapshot } from "../src/protection.js";
+import { SdkThreadEventReader } from "../src/thread-events.js";
 
 /**
  * Legacy root-archiving scenarios run with the explicit opt-in
@@ -1408,4 +1409,179 @@ test("§9: candidateReport.preview is capped at 100 while counters cover all can
   assert.equal(res.candidateReport?.byVisibility.hidden, 130);
   assert.equal(res.candidateReport?.preview.length, 100);
   assert.equal(res.itemsExamined, 130);
+});
+
+test("§8 / §11.21 (H3): snapshot event count failure (including not_found) aborts archiveIdle pass with status error and 0 archives", async () => {
+  const now = Date.now();
+  const archived: string[] = [];
+  const sub = {
+    id: "thr-sub-snap-err",
+    parentThreadId: "thr-coord",
+    visibility: "hidden",
+    status: "idle",
+    originPluginId: "tasks",
+    updatedAt: now - 10 * R12_DAY,
+  };
+
+  for (const err of [
+    new Error("events.list failed"),
+    Object.assign(new Error("gone"), { code: "thread_not_found" }),
+  ]) {
+    const reader = new SdkThreadEventReader({
+      events: {
+        list: async () => {
+          throw err;
+        },
+      },
+    });
+
+    const res = await runThreadsArchiveIdle(
+      archiveIdleConfig(SUBAGENTS_ON),
+      {
+        sdkThreads: {
+          list: async () => [sub],
+          get: async () => sub,
+          archive: async ({ threadId }) => {
+            archived.push(threadId);
+          },
+          experimental_listDescendants: descendantsOf({}),
+        },
+        journal: makeJournal(),
+        nowMs: () => now,
+        protectionProvider: async () => emptyProtectionSnapshot(),
+        eventReader: reader,
+      },
+      "apply",
+    );
+
+    assert.equal(res.status, "error");
+    assert.equal(res.itemsActioned, 0);
+    assert.deepEqual(archived, []);
+  }
+});
+
+test("§8 / §11.21 (H3): pre-archive re-check event count failure (candidate or descendant, including not_found) skips candidate without archiving", async () => {
+  const now = Date.now();
+  const sub = {
+    id: "thr-sub-recheck",
+    parentThreadId: "thr-coord",
+    visibility: "hidden",
+    status: "idle",
+    originPluginId: "tasks",
+    updatedAt: now - 10 * R12_DAY,
+  };
+  const desc = {
+    id: "thr-desc-recheck",
+    parentThreadId: "thr-sub-recheck",
+    visibility: "hidden",
+    status: "idle",
+    originPluginId: "other",
+    updatedAt: now - 10 * R12_DAY,
+  };
+
+  // Case 1: candidate fails during bypassCache re-check with structural not_found
+  {
+    const archived: string[] = [];
+    const journal = makeJournal();
+    let subCalls = 0;
+    const reader = new SdkThreadEventReader({
+      events: {
+        list: async ({ threadId }) => {
+          if (threadId === "thr-sub-recheck") {
+            subCalls++;
+            if (subCalls === 1) return [{ seq: 10 }];
+            throw Object.assign(new Error("vanished"), { status: 404 });
+          }
+          return [{ seq: 5 }];
+        },
+      },
+    });
+
+    const res = await runThreadsArchiveIdle(
+      archiveIdleConfig(SUBAGENTS_ON),
+      {
+        sdkThreads: {
+          list: async () => [sub],
+          get: async () => sub,
+          archive: async ({ threadId }) => {
+            archived.push(threadId);
+          },
+          experimental_listDescendants: descendantsOf({}),
+        },
+        journal,
+        nowMs: () => now,
+        protectionProvider: async () => emptyProtectionSnapshot(),
+        eventReader: reader,
+      },
+      "apply",
+    );
+
+    assert.equal(res.status, "ok");
+    assert.equal(res.itemsActioned, 0);
+    assert.deepEqual(archived, []);
+    assert.equal(subCalls, 2);
+    assert.ok(
+      Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Pre-archive event count failed (thr-sub-recheck)")),
+      JSON.stringify(res.skippedReasons),
+    );
+    const entries = journal.list({ module: "threads.archiveIdle" });
+    assert.ok(entries.some((e) => e.action === "skip" && e.targetId === "thr-sub-recheck" && e.reason?.includes("Pre-archive event count failed")));
+  }
+
+  // Case 2: descendant fails during bypassCache re-check
+  {
+    const archived: string[] = [];
+    const journal = makeJournal();
+    let descCalls = 0;
+    const reader = new SdkThreadEventReader({
+      events: {
+        list: async ({ threadId }) => {
+          if (threadId === "thr-desc-recheck") {
+            descCalls++;
+            if (descCalls === 1) return [{ seq: 10 }];
+            throw new Error("descendant events unavailable");
+          }
+          return [{ seq: 5 }];
+        },
+      },
+    });
+
+    const byId = new Map<string, Record<string, unknown>>([
+      ["thr-sub-recheck", sub],
+      ["thr-desc-recheck", desc],
+    ]);
+
+    const res = await runThreadsArchiveIdle(
+      archiveIdleConfig(SUBAGENTS_ON),
+      {
+        sdkThreads: {
+          list: async (args) => {
+            if (args?.threadIds) {
+              return args.threadIds.map((id) => byId.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
+            }
+            return [sub, desc];
+          },
+          get: async ({ threadId }) => byId.get(threadId)!,
+          archive: async ({ threadId }) => {
+            archived.push(threadId);
+          },
+          experimental_listDescendants: descendantsOf({ "thr-sub-recheck": ["thr-desc-recheck"] }),
+        },
+        journal,
+        nowMs: () => now,
+        protectionProvider: async () => emptyProtectionSnapshot(),
+        eventReader: reader,
+      },
+      "apply",
+    );
+
+    assert.equal(res.status, "ok");
+    assert.equal(res.itemsActioned, 0);
+    assert.deepEqual(archived, []);
+    assert.equal(descCalls, 2);
+    assert.ok(
+      Object.keys(res.skippedReasons ?? {}).some((r) => r.includes("Pre-archive event count failed (thr-desc-recheck)")),
+      JSON.stringify(res.skippedReasons),
+    );
+  }
 });
