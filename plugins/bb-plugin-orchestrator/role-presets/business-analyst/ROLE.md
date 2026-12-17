@@ -1,6 +1,6 @@
 ---
 id: business-analyst
-name: Business Analyst · Бизнес-аналитик
+name: Business analyst · Бизнес-аналитик
 description: Discovers requirements, actors, value, constraints, and measurable outcomes before design or implementation.
 extends: architect
 defaultLevel: architect

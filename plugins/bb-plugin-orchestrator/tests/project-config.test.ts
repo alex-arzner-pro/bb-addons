@@ -714,3 +714,22 @@ test("PLUG-532 (P2) fail-closed public vs publicProjects and zeroLeakGate", () =
     ),
   );
 });
+
+test("PLUG-540 (CR6) a project rolePack override retains other level fields and validates locally", () => {
+  const text = JSON.stringify({
+    ...BASE_GLOBAL_OBJ,
+    levels: { ...BASE_GLOBAL_OBJ.levels, review: { ...BASE_GLOBAL_OBJ.levels.review, rolePack: "global-auditor" } },
+  });
+  const global = parsePolicy(text);
+  assert.ok(global.policy);
+  const parsed = parseProjectConfigs(JSON.stringify({
+    "project-a": { policy: { levels: { review: { rolePack: "project-auditor" } } } },
+    "project-b": { policy: { levels: { "release-audit": { rolePack: "invalid-audit" } } } },
+  }), global, { globalRawText: text, t: T });
+  const selected = resolveProjectPolicyFromParsed(parsed, "project-a");
+  assert.deepEqual(selected.policy?.levels.review, { ...global.policy.levels.review, rolePack: "project-auditor" });
+  assert.equal(resolveProjectPolicyFromParsed(parsed, "other-project").policy?.levels.review?.rolePack, "global-auditor");
+  const invalid = resolveProjectPolicyFromParsed(parsed, "project-b");
+  assert.equal(invalid.policy, null);
+  assert.ok(invalid.errors.some(({ path, message }) => path.endsWith("levels.release-audit.rolePack") && message.startsWith("role-level-mismatch:")));
+});

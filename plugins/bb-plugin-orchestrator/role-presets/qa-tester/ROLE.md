@@ -1,6 +1,6 @@
 ---
 id: qa-tester
-name: QA Tester · Тестировщик
+name: QA tester · Тестировщик
 description: Explores edge cases and writes focused regression tests without changing implementation code.
 extends: executor
 defaultLevel: high

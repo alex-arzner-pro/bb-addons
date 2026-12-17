@@ -1,6 +1,6 @@
 ---
 id: marketer
-name: Growth Marketer · Growth маркетолог
+name: Growth marketer · Growth-маркетолог
 description: Researches growth opportunities and designs measurable, ethical marketing experiments.
 extends: researcher
 defaultLevel: research

@@ -101,6 +101,10 @@ export const WINDOW_ROLE_IDS = [
   "architect",
 ] as const;
 
+/** custom-roles §7.2: a window built-in role id (none included). */
+export const isWindowRoleId = (role: string): boolean =>
+  (WINDOW_ROLE_IDS as readonly string[]).includes(role);
+
 // §15 (r34): Default role is executor by owner decision (15.11) and UI parity (app.tsx).
 export const DEFAULT_ROLE: RoleId = "executor";
 

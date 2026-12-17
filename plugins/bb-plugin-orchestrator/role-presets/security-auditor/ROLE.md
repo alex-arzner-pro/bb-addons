@@ -1,6 +1,6 @@
 ---
 id: security-auditor
-name: Security Auditor · Аудитор безопасности
+name: Security auditor · Security-аудитор
 description: Reviews changes for security defects, secret exposure, unsafe trust boundaries, and missing validation.
 extends: auditor
 defaultLevel: review

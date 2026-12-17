@@ -272,6 +272,8 @@ export interface DelegateParams {
   projectId?: string | null;
   /** §33.0 п.3 / Zero-Leak §5.2: `--privacy <normal|strict>` (default normal). */
   privacy?: ZeroLeakPrivacy;
+  /** Confidential-path decision carried from the graph's node admission. */
+  graphTouchesConfidentialPaths?: boolean;
 }
 
 export interface DelegateResult {
@@ -1092,7 +1094,7 @@ export function resolveDelegateRolePack(input: {
 /** custom-roles §12.1 п.3: canonical task → project → policy → pack/level. */
 export async function resolveDelegatePlan(
   params: DelegateParams,
-  deps: DelegateDeps,
+  deps: Pick<DelegateDeps, "store" | "bbCli" | "loadPolicy" | "loadPolicyForProject" | "taskProjectOf" | "t">,
 ): Promise<DelegatePlan> {
   const t = deps.t ?? T_RU;
   const { store, bbCli } = deps;
@@ -1121,39 +1123,27 @@ export async function resolveDelegatePlan(
   taskKey = taskKey.toUpperCase();
 
   const roleOrder = params.role !== undefined;
-  let linkedTaskProjectId = roleOrder ? await readLinkedTaskProjectId(bbCli, taskKey) : "";
   const taskProject = roleOrder ? await deps.taskProjectOf?.(taskKey) : undefined;
-  const projectChain = (linked: string | null) =>
-    params.projectId ??
-    taskProject ??
-    store.getTask(taskKey)?.project_id ??
-    store.activeByTaskKey(taskKey)?.project_id ??
-    (linked || null) ??
-    store.delegationsByTask(taskKey).find((r) => r.project_id)?.project_id ??
-    params.caller.projectId ??
-    null;
-  let projectId = projectChain(linkedTaskProjectId || null);
-  let load = deps.loadPolicyForProject
+  const resolveProjectBeforePolicy = roleOrder || deps.loadPolicyForProject !== undefined;
+  let linkedTaskProjectId = resolveProjectBeforePolicy ? await readLinkedTaskProjectId(bbCli, taskKey) : "";
+  const projectId = resolveProjectBeforePolicy
+    ? params.projectId ??
+      taskProject ??
+      store.getTask(taskKey)?.project_id ??
+      store.activeByTaskKey(taskKey)?.project_id ??
+      (linkedTaskProjectId || null) ??
+      store.delegationsByTask(taskKey).find((r) => r.project_id)?.project_id ??
+      params.caller.projectId ??
+      null
+    : params.projectId ?? params.caller.projectId ?? null;
+  const load = deps.loadPolicyForProject
     ? await deps.loadPolicyForProject(projectId)
     : await deps.loadPolicy();
-  let policy = load.policy;
+  const policy = load.policy;
   if (!policy) throw policyLoadRefusalError(load, t);
-  if (!roleOrder) {
-    // Calls without `--role` keep the r1.0 refusal order: an invalid policy is
-    // reported before any tracker read. Once the policy is known valid, finish
-    // the project chain and reload the per-project policy when it differs.
+  if (!resolveProjectBeforePolicy) {
+    // The global-policy path still reads the task link for route admission.
     linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
-    const finalProjectId = projectChain(linkedTaskProjectId || null);
-    if (finalProjectId !== projectId) {
-      projectId = finalProjectId;
-      load = deps.loadPolicyForProject
-        ? await deps.loadPolicyForProject(projectId)
-        : await deps.loadPolicy();
-      policy = load.policy;
-      if (!policy) throw policyLoadRefusalError(load, t);
-    } else {
-      projectId = finalProjectId;
-    }
   }
   if (params.route && params.preset) {
     throw new OrchestratorError(
@@ -1355,6 +1345,7 @@ export async function runDelegate(
   // mode a live preflight runs for this decision (no cache).
   const privacy = parseZeroLeakPrivacy(params.privacy);
   const touchesConfidentialPaths = await resolveTouchesConfidentialPaths({
+    storedTouch: params.graphTouchesConfidentialPaths,
     confidentialPaths: policy.confidentialPaths,
     paths: params.attach ?? [],
     // Both declared bounds (`--base-sha`/`--head-sha`, spec_review range)
@@ -1596,11 +1587,12 @@ export async function runDelegate(
     continueFrom = taskPayload.spec_amend_aborted_base_sha;
   }
 
-  const taskProjectId =
-    params.projectId ??
-    taskRow?.project_id ??
-    (deps.loadPolicyForProject ? effectiveProjectId : undefined) ??
-    params.caller.projectId;
+  const taskProjectId = params.plan
+    ? effectiveProjectId ?? undefined
+    : params.projectId ??
+      taskRow?.project_id ??
+      (deps.loadPolicyForProject ? effectiveProjectId : undefined) ??
+      params.caller.projectId;
   let routeName: string;
   let route: PolicyRoute;
   let presetSnapshot: PresetSnapshot;
@@ -3740,7 +3732,11 @@ async function dispatchViaSpawn(
   if (isReleaseAudit && !releaseBinding && trust !== "public") {
     releaseBinding = await recoverLegacyReleaseBinding(context, deps);
   }
-  const spawnProjectId = context.projectId;
+  // An unlinked task remains private for route admission. Once a trusted
+  // route is admitted, its pinned worktree can use the project of the plan.
+  const pinnedProjectFallback = !context.projectId && row.role_pack_rev != null && trust !== "public"
+    ? row.project_id : null;
+  const spawnProjectId = context.projectId || pinnedProjectFallback;
   if (!spawnProjectId) {
     await refuse(`bb tasks show ${row.task_key}: project is not linked to a bb project`);
   }
@@ -3765,7 +3761,7 @@ async function dispatchViaSpawn(
   // §22.2: set when the published-base check could not run — the
   // delegate response carries «база не проверена: <причина>».
   let baseUnchecked: string | undefined;
-  if (p!.environmentKind !== "project-default") {
+  if (p!.environmentKind !== "project-default" || row.role_pack_base_sha) {
     let hostId = p!.machineId ?? "";
     if (!hostId) {
       try {
@@ -3940,7 +3936,8 @@ async function dispatchViaSpawn(
   if (!isReleaseAudit && (!task?.id || !task.key || typeof task.title !== "string")) {
     await refuse(`bb tasks show ${row.task_key}: task payload incomplete`);
   }
-  if (liveContext.projectId !== spawnProjectId ||
+  if (liveContext.projectId !== context.projectId ||
+      (pinnedProjectFallback && finalGate.trust === "public") ||
       JSON.stringify(liveContext.binding) !== JSON.stringify(context.binding)) {
     return refuseDispatch(row, opts, deps, "launch project changed during admission", "needs-configuration");
   }

@@ -138,3 +138,80 @@ test("PLUG-540 (CR9) safe glob rule accepts anchored patterns and rejects catch-
     "**/*/roles/**", ".bb/orchestrator/roles/**", ".BB/Orchestrator/Roles/x", "../x/**", "/abs/**",
   ]) assert.notEqual(rolePackGlobError(glob), null, glob);
 });
+
+import Database from "better-sqlite3";
+import { readFile } from "node:fs/promises";
+import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import { runRoleCli } from "../src/role-cli.js";
+import { makeTempDir } from "./helpers/temp.js";
+
+test("PLUG-540 (CR9) bundled names match the contract verbatim and DevOps requires owner approval for live changes", async () => {
+  const names = {
+    "spec-writer": "Spec writer · Спецификатор",
+    "qa-tester": "QA tester · Тестировщик",
+    "devops-engineer": "DevOps / SRE engineer · DevOps-инженер",
+    "security-auditor": "Security auditor · Security-аудитор",
+    "ux-auditor": "UX / UI auditor · UX-аудитор",
+    "business-analyst": "Business analyst · Бизнес-аналитик",
+    marketer: "Growth marketer · Growth-маркетолог",
+    "seo-specialist": "SEO / GEO specialist · SEO-специалист",
+  };
+  for (const [id, name] of Object.entries(names)) {
+    const valid = await validateRolePackDir(join(ROLE_PRESETS_DIR, id), "*");
+    assert.ok(valid.ok);
+    assert.equal(valid.compiled.name, name);
+    if (id === "devops-engineer") {
+      assert.match(valid.compiled.body, /Owner approval is required before deploying or changing any live system, network, VPN, or production/);
+    }
+  }
+});
+
+test("PLUG-540 (CR9) --preset --all is idempotent and all eight exports round-trip reproducibly", async (t) => {
+  const db = new Database(":memory:");
+  t.after(() => db.close());
+  for (const migration of MIGRATIONS) db.exec(migration);
+  const store = new DelegationStore(db);
+  const cwd = makeTempDir("role-presets-round-trip-");
+  const run = async (args: string[]) => (await runRoleCli(args, { cwd, json: true }, {
+    store,
+    runRoleSet: async () => assert.fail("not a role assignment"),
+  })).data;
+  type Installed = { id: string; scope: string; revId: number; reused: boolean };
+  const installAll = async (flags: string[]) =>
+    (await run(["install", ...flags]) as { installed: Installed[] }).installed;
+  const first = await installAll(["--preset", "--all", "--global"]);
+  assert.deepEqual(first.map((entry) => entry.id), Object.keys(EXPECTED).sort());
+  assert.ok(first.every(({ scope, reused }) => scope === "*" && !reused));
+  for (const flags of [["--all", "--global", "--preset"], ["--global", "--preset", "--all"], ["--preset", "--all"]]) {
+    assert.deepEqual(await installAll(flags), first.map((entry) => ({ ...entry, reused: true })));
+  }
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM role_pack_revisions").get() as { n: number }).n, 8);
+
+  const out1 = makeTempDir("role-presets-exports-a-");
+  const out2 = makeTempDir("role-presets-exports-b-");
+  for (const { id, revId } of first) {
+    assert.equal(store.rolePackRow("*", id)?.source_kind, "preset");
+    const rev = store.rolePackRevision(revId)!;
+    const source = await validateRolePackDir(join(ROLE_PRESETS_DIR, id), "*");
+    assert.ok(source.ok);
+    assert.equal(source.compiled.contentSha256, rev.content_sha256);
+    for (const out of [out1, out2]) {
+      await run(["export", id, "--dir", out]);
+      const dir = join(out, id);
+      const cli = await run(["validate", dir]) as { packId: string; docPaths: string[] };
+      assert.equal(cli.packId, id);
+      assert.deepEqual(cli.docPaths, source.compiled.docPaths);
+      const exported = await validateRolePackDir(dir, "*");
+      assert.ok(exported.ok);
+      const { contentSha256: _sourceHash, files: _sourceFiles, ...expected } = source.compiled;
+      const { contentSha256: _exportHash, files: _exportFiles, ...actual } = exported.compiled;
+      assert.deepEqual(actual, expected, id);
+      for (const rel of expected.docPaths) {
+        assert.equal(await readFile(join(dir, rel), "utf8"), store.rolePackFile(revId, rel));
+      }
+    }
+    for (const rel of ["ROLE.md", ...source.compiled.docPaths]) {
+      assert.deepEqual(await readFile(join(out1, id, rel)), await readFile(join(out2, id, rel)));
+    }
+  }
+});

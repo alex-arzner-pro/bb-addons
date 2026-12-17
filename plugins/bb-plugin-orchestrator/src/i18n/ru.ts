@@ -725,7 +725,7 @@ export const RU: Record<string, string> = {
   "cli.noCallerThread":
     "release работает только из треда bb (BB_THREAD_ID отсутствует)",
   "cli.delegateUsage":
-    "usage: bb orchestrator delegate <KEY> --level <уровень> " +
+    "usage: bb orchestrator delegate <KEY> [--level <level>] [--role <pack-id>] " +
     "[--route <м>|--preset <п>] [--instructions <т>] " +
     "[--from <sha|branch>] [--attach <п>]… [--privacy normal|strict] [--fresh] [--no-code]",
 

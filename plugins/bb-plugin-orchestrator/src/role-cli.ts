@@ -27,7 +27,7 @@ import {
   type RolePackArchetype,
 } from "./role-packs.js";
 import { coordinatorAllowed } from "./agent-config.js";
-import { isRoleId } from "./roles.js";
+import { isRoleId, isWindowRoleId } from "./roles.js";
 import type { DelegationStore, RolePackRevisionRow, RolePackRow } from "./store.js";
 
 export interface RoleCliContext {
@@ -54,8 +54,8 @@ export interface RoleCliDeps {
   getThread?(threadId: string): Promise<{
     projectId?: string | null;
     parentThreadId?: string | null;
-    archived?: boolean | null;
-    deleted?: boolean | null;
+    archivedAt?: number | null;
+    deletedAt?: number | null;
   } | null | undefined>;
   updatePluginMetadata?(input: {
     threadId: string;
@@ -69,6 +69,7 @@ export interface RoleCliDeps {
   knownProjectIds?(): string[];
   defaultRoles?(): { global?: string | null; projects?: Record<string, string | null | undefined> };
   envThreadId?: string | undefined;
+  presetDir?: string;
   log?: { warn?: (message: string) => void };
 }
 
@@ -83,6 +84,8 @@ const ownerOnly = (): never => {
     "run the command outside an agent thread",
   );
 };
+
+const BOOLEAN_FLAGS = new Set(["--global", "--all", "--force", "--install", "--json"]);
 
 function parseArgs(args: readonly string[]): {
   positional: string[];
@@ -100,7 +103,7 @@ function parseArgs(args: readonly string[]): {
     }
     present.add(a);
     const next = args[i + 1];
-    if (next !== undefined && !next.startsWith("--")) {
+    if (!BOOLEAN_FLAGS.has(a) && next !== undefined && !next.startsWith("--")) {
       values.set(a, next);
       i++;
     }
@@ -214,6 +217,7 @@ export async function runRoleCli(
   deps: RoleCliDeps,
 ): Promise<RoleCliResult> {
   const t = deps.t ?? T_RU;
+  const presetDir = deps.presetDir ?? ROLE_PRESETS_DIR;
   const parsed = parseArgs(args);
   const sub = parsed.positional[0];
   const owner = !ctx.threadId && !deps.envThreadId;
@@ -235,7 +239,7 @@ export async function runRoleCli(
       };
     }
     const packToken = isRolePackToken(role);
-    if (!isRoleId(role) && !packToken) {
+    if (!isWindowRoleId(role) && !packToken) {
       if (role.startsWith("pack:")) {
         throw new OrchestratorError("role-pack-not-found", `invalid role pack token "${role}"`);
       }
@@ -315,10 +319,10 @@ export async function runRoleCli(
   }
 
   if (sub === "presets") {
-    const entries = await readdir(ROLE_PRESETS_DIR, { withFileTypes: true });
+    const entries = await readdir(presetDir, { withFileTypes: true });
     const presets: Array<Record<string, unknown>> = [];
     for (const ent of entries.filter((e) => e.isDirectory()).map((e) => e.name).sort()) {
-      const dir = join(ROLE_PRESETS_DIR, ent);
+      const dir = join(presetDir, ent);
       const result = await validateRolePackDir(dir, "*", { t });
       const activeRow = deps.store.rolePackRow("*", ent);
       const activeRev = activeRow?.active === 1 ? deps.store.rolePackRevision(activeRow.active_rev) : undefined;
@@ -388,6 +392,8 @@ export async function runRoleCli(
   }
 
   if (sub === "new") {
+    const install = parsed.has("--install");
+    if (install && !owner) ownerOnly();
     const id = parsed.positional[1];
     const from = parsed.flag("--from");
     if (!id || !from) invalid(t("cli.roleUsage"));
@@ -400,21 +406,20 @@ export async function runRoleCli(
     if (!isRolePackArchetype(from)) {
       throw new OrchestratorError("role-pack-invalid", `unknown role archetype "${from}"`);
     }
+    const scope = scopeOf(parsed);
     const baseDir = resolveCliPath(parsed.flag("--dir") ?? ".", ctx);
     const dir = join(baseDir, id);
     const exists = await lstat(dir).then(() => true, () => false);
     if (exists) invalid(`directory ${dir} already exists`);
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "ROLE.md"), skeletonRoleMd(id, from, t), "utf8");
-    const valid = await validateRolePackDir(dir, scopeOf(parsed), { t });
+    const valid = await validateRolePackDir(dir, scope, { t });
     if (!valid.ok) {
       const first = valid.issues[0]!;
       throw new OrchestratorError(first.code, first.message, undefined, { issues: valid.issues });
     }
     let installed: { id: string; scope: string; revId: number; reused: boolean } | undefined;
-    if (parsed.has("--install")) {
-      if (!owner) ownerOnly();
-      const scope = scopeOf(parsed);
+    if (install) {
       const res = installRolePackRevision(deps.store, valid.compiled, {
         scope,
         sourceKind: scope === "*" ? "global" : "repo",
@@ -457,16 +462,16 @@ export async function runRoleCli(
     const candidates: Array<{ dir: string; preset: boolean }> = [];
     if (presetRequested) {
       if (parsed.has("--all")) {
-        const entries = await readdir(ROLE_PRESETS_DIR, { withFileTypes: true });
+        const entries = await readdir(presetDir, { withFileTypes: true });
         for (const ent of entries.filter((e) => e.isDirectory()).map((e) => e.name).sort()) {
-          candidates.push({ dir: join(ROLE_PRESETS_DIR, ent), preset: true });
+          candidates.push({ dir: join(presetDir, ent), preset: true });
         }
       } else {
         const preset = presetValue;
         if (!preset || !ROLE_PACK_ID_RE.test(preset)) {
           throw new OrchestratorError("role-pack-not-found", `role preset "${preset ?? ""}" was not found`);
         }
-        const dir = join(ROLE_PRESETS_DIR, preset);
+        const dir = join(presetDir, preset);
         const st = await lstat(dir).catch(() => null);
         if (!st?.isDirectory()) {
           throw new OrchestratorError("role-pack-not-found", `role preset "${preset}" was not found`);
@@ -546,7 +551,7 @@ export async function runRoleCli(
       if (deps.getThread) {
         try {
           const dto = await deps.getThread(r.thread_id);
-          isLive = Boolean(dto) && dto?.archived !== true && dto?.deleted !== true;
+          isLive = dto != null && dto.archivedAt == null && dto.deletedAt == null;
         } catch {
           isLive = true; // fail-closed
         }

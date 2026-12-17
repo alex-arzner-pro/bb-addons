@@ -12903,3 +12903,95 @@ test("PLUG-538 (U3) release: git config signal/spawnError fails closed with scan
     );
   }
 });
+
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createPlugin } from "../server.js";
+import { compileRolePackFiles, installRolePackRevision } from "../src/role-packs.js";
+import { isReleaseReviewRow } from "../src/release.js";
+
+test("PLUG-540 (CR7) release CLI refuses --role before graph resolution or task reads", async (t) => {
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: makeTempDir("role-release-cli-"),
+    settings: { workGraph: "strict", policy: POLICY },
+  });
+  const calls: string[][] = [];
+  const { store } = await createPlugin(host.bb, {
+    bbCli: { run: async (args) => { calls.push(args); return ok("{}"); } },
+  });
+  t.after(() => host.harness.lifecycle.dispose());
+  const before = calls.length;
+  const result = await host.harness.runCli(["release", "PLUG-101", "--role", "fixture-pack", "--json"], { threadId: "coordinator" });
+  assert.equal(result.exitCode, 1);
+  assert.equal(JSON.parse(result.stdout).error.code, "invalid-arguments");
+  assert.equal(calls.length, before);
+  assert.equal(store.getTask("PLUG-101"), null);
+});
+
+test("PLUG-540 (CR7) a finished release-audit with role auditor cannot open the step-1 review gate", async (t) => {
+  const { repo } = makeRepo();
+  const policyObject = JSON.parse(POLICY);
+  policyObject.levels["release-audit"] = { ...policyObject.levels["release-audit"], role: "auditor", autoFallback: true };
+  const policyText = JSON.stringify(policyObject);
+  const policy = parsePolicy(policyText).policy;
+  assert.ok(policy);
+  assert.equal(policy.levels["release-audit"]?.role, "auditor");
+  const h = makeDeps(repo, {
+    policyText, reviewLevel: "release-audit",
+    comments: [{ kind: "agent", threadId: "ordinary-reviewer", body: '{"verdict":"OK","blockers":0}' }],
+  });
+  t.after(() => h.db.close());
+  const loadRev = (id: number) => h.store.rolePackRevision(id);
+  const getReview = () => h.store.get(h.rev.id)!;
+  assert.equal(getReview().status, "done");
+  assert.equal(isReleaseReviewRow(getReview(), policy, loadRev), false);
+
+  const missing = createT("ru")("rel.missingNoReview", { sha7: getReview().continue_from!.slice(0, 7) });
+  const refused = () => assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, h.deps), (error) => {
+    assert.ok(error instanceof OrchestratorError);
+    assert.equal(error.code, "release-refused");
+    assert.ok(error.message.includes(missing), error.message);
+    return true;
+  });
+  await refused();
+  function installReviewPack(role: "executor" | "auditor") {
+    const id = `fixture-${role}`;
+    const md = `---\n${JSON.stringify({ id, name: "Review fixture", description: "Fixture", extends: role })}\n---\nBody.\n`;
+    const compiled = compileRolePackFiles(new Map([["ROLE.md", new TextEncoder().encode(md)]]), { scope: "*" });
+    assert.ok(compiled.ok);
+    const result = installRolePackRevision(h.store, compiled.compiled, { scope: "*", sourceKind: "test" });
+    return { id, rev: result.revId };
+  }
+  const auditor = installReviewPack("auditor");
+  const executor = installReviewPack("executor");
+  const pin = (id: number, ref: { id: string; rev: number }) => {
+    h.db.prepare("UPDATE delegations SET role_pack = ?, role_pack_rev = ? WHERE id = ?").run(ref.id, ref.rev, id);
+  };
+  pin(h.rev.id, auditor);
+  assert.equal(isReleaseReviewRow(getReview(), policy, loadRev), false);
+  await refused();
+
+  const ordinary = h.store.insert({
+    taskKey: h.rev.task_key, projectId: h.rev.project_id ?? undefined, coordinatorThreadId: h.rev.coordinator_thread_id!,
+    level: "review", route: h.rev.route, preset: h.rev.preset, provider: h.rev.provider,
+    continueFrom: h.rev.continue_from ?? undefined,
+  });
+  h.store.setThreadInfo(ordinary.id, "ordinary-reviewer");
+  h.store.setStatus(ordinary.id, "running");
+  h.store.setStatusIf(ordinary.id, "running", "done", { reviewVerdict: { verdict: "OK", blockers: 0 } });
+  pin(ordinary.id, executor);
+  await refused();
+  pin(ordinary.id, { id: auditor.id, rev: 999_999 });
+  await refused();
+  pin(ordinary.id, auditor);
+  const changedLevels = { ...policy.levels, review: { ...policy.levels.review!, role: "executor" as const } };
+  assert.equal(isReleaseReviewRow(h.store.get(ordinary.id)!, { ...policy, levels: changedLevels }, loadRev), false);
+  const result = await runRelease({ taskKey: "PLUG-1", caller: COORD }, h.deps);
+  assert.equal(result.status, "auditing");
+  const currentAudit = h.store.delegationsByTask("PLUG-1").find((row) => row.level === "release-audit" && row.id !== h.rev.id);
+  assert.ok(currentAudit);
+  assert.deepEqual([
+    currentAudit.role_pack, currentAudit.role_pack_rev, currentAudit.role_pack_base_sha,
+    currentAudit.role_pack_target_url, currentAudit.role_pack_target_branch,
+  ], [null, null, null, null, null]);
+});

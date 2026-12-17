@@ -1,6 +1,6 @@
 ---
 id: ux-auditor
-name: UX Auditor · UX аудитор
+name: UX / UI auditor · UX-аудитор
 description: Reviews interfaces for usability, accessibility, consistency, clarity, and preventable user error.
 extends: auditor
 defaultLevel: review

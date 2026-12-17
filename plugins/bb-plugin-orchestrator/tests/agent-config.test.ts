@@ -484,3 +484,113 @@ test("PLUG-539 (CR2) an orchestrator row with a pack binding on a parented threa
   assert.equal(store.threadRole("thr_child")?.role_pack ?? null, null);
   db.close();
 });
+
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createPlugin } from "../server.js";
+import { buildDelegateToolSelection } from "../src/agent-config.js";
+import { createT } from "../src/i18n/index.js";
+import { compileRolePackFiles, installRolePackRevision } from "../src/role-packs.js";
+import { makeTempDir } from "./helpers/temp.js";
+
+test("PLUG-540 (CR6) configured coordinators receive the visible packages in the original tool slot", async (t) => {
+  const language = createT("en");
+  const projectId = "fixture-project";
+  const host = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: makeTempDir("role-advert-host-"),
+    settings: {
+      language: "en",
+      policy: JSON.stringify({
+        version: 1,
+        levels: { review: { chain: ["r"], role: "auditor" } },
+        routes: { r: { preset: "p", provider: "acp-opencode" } },
+      }),
+    },
+  });
+  const { store } = await createPlugin(host.bb, { bbCli: { run: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) } });
+  t.after(() => host.harness.lifecycle.dispose());
+  const input = ctx({ project: { id: projectId } });
+  const provider = host.harness.registrations.agentConfigurationProvider;
+  assert.ok(provider);
+  const configure = () => provider(input);
+  const original = configure();
+  assert.ok(original);
+  assert.ok(original.tools.every((tool) => typeof tool === "string"));
+  const install = (id: string, name: string, role = "auditor", scope = "*", tools: string[] = []) => {
+    const md = `---\n${JSON.stringify({ id, name, description: "Fixture", extends: role, git: "none", tools })}\n---\nRole body.\n`;
+    const files = new Map([["ROLE.md", new TextEncoder().encode(md)]]);
+    const compiled = compileRolePackFiles(files, { scope });
+    assert.ok(compiled.ok, JSON.stringify(compiled));
+    return installRolePackRevision(store, compiled.compiled, { scope, sourceKind: "test" }).revId;
+  };
+  install("fixture-01", "First");
+  install("fixture-02", "Second global");
+  install("fixture-02", "Second project", "auditor", projectId);
+  install("fixture-disabled", "Disabled");
+  store.setRolePackActive("*", "fixture-disabled", false, Date.now());
+  install("fixture-research", "No research level", "researcher");
+  install("fixture-hidden", "Different project", "auditor", "other-project");
+  const coordRev = install("fixture-coordinator", "Coordinator role", "orchestrator", "*", ["orchestrator_delegate"]);
+
+  function delegateSelection(config: Awaited<ReturnType<typeof configure>>) {
+    assert.ok(config);
+    const objects = config.tools.filter((tool) => typeof tool !== "string");
+    assert.equal(objects.length, 1);
+    const selection = objects[0]!;
+    assert.equal(selection.name, "orchestrator_delegate");
+    assert.equal(selection.parameters.type, "object");
+    const role = (selection.parameters.properties as { role: { enum: string[]; description: string } }).role;
+    return { selection, role };
+  }
+  const withPacks = configure();
+  const first = delegateSelection(withPacks);
+  assert.deepEqual(first.role.enum, ["pack:fixture-01", "pack:fixture-02"]);
+  assert.match(first.role.description, /First/);
+  assert.match(first.role.description, /Second project/);
+  assert.doesNotMatch(first.role.description, /Second global|Different project|No research level|Disabled|Coordinator role/);
+  assert.deepEqual(withPacks?.tools, original.tools.map((tool) => tool === "orchestrator_delegate" ? first.selection : tool));
+  assert.equal(withPacks?.instructions, original.instructions);
+
+  for (let n = 3; n <= 65; n++) install(`fixture-${String(n).padStart(2, "0")}`, `Package ${n}`);
+  const capped = delegateSelection(configure());
+  assert.equal(capped.role.enum.length, 64);
+  assert.equal(capped.role.enum.at(-1), "pack:fixture-64");
+  assert.equal(capped.role.description.split("\n").at(-1), language("tool.delRoleAdvertMore", { count: 1 }));
+
+  store.setThreadRole(input.thread.id, "orchestrator", "owner", { packId: "fixture-coordinator", rev: coordRev });
+  const packed = provider({ ...input, pluginMetadata: { role: "orchestrator", rolePack: "fixture-coordinator" } });
+  assert.deepEqual(delegateSelection(packed).selection, capped.selection);
+  assert.deepEqual(fallbackAgentConfiguration(input, true, "RULE").tools, original.tools);
+});
+
+test("PLUG-540 (CR6) delegate schema accepts exactly 131072 UTF-8 bytes and falls back with a log above it", () => {
+  const warnings: string[] = [];
+  const input = {
+    baseParameters: { type: "object" },
+    packs: [{ packId: "fixture-pack", name: "Проверка", extends: "auditor", level: "review" }],
+    t: createT("en"),
+    log: (message: string) => warnings.push(message),
+  };
+  const small = buildDelegateToolSelection(input);
+  assert.ok(small);
+  const used = Buffer.byteLength(JSON.stringify(small.parameters), "utf8");
+  const available = 131_072 - used;
+  input.packs[0]!.level += "я".repeat(Math.floor(available / 2)) + "x".repeat(available % 2);
+  const exact = buildDelegateToolSelection(input);
+  assert.ok(exact);
+  const serialized = JSON.stringify(exact.parameters);
+  assert.equal(Buffer.byteLength(serialized, "utf8"), 131_072);
+  assert.ok(serialized.length < 131_072);
+  assert.deepEqual(warnings, []);
+
+  const original = buildAgentConfiguration(ctx({}), deps);
+  input.packs[0]!.level += "я";
+  const over = buildAgentConfiguration(ctx({}), {
+    ...deps, delegateToolSelection: () => buildDelegateToolSelection(input),
+  });
+  assert.deepEqual(over, original);
+  assert.deepEqual(warnings, ["orchestrator: role-pack-advert-too-large"]);
+  assert.deepEqual(buildAgentConfiguration(ctx({}), {
+    ...deps, delegateToolSelection: () => buildDelegateToolSelection({ ...input, packs: [] }),
+  }), original);
+});

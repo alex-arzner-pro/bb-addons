@@ -8703,3 +8703,56 @@ test("PLUG-539 (CR5) a local git:none final on the anchor with a deleted revisio
   assert.match(fresh.setup_errors, /unverifiable/);
   assert.equal(h.store.listEvents("review.verdict").length, 0, "verdict not counted");
 });
+
+test("PLUG-540 (CR7) the watchdog requires the ordinary JSON verdict for a pinned security-auditor", async () => {
+  const { ROLE_PRESETS_DIR, validateRolePackDir, installRolePackRevision } = await import("../src/role-packs.js");
+  const preset = await validateRolePackDir(join(ROLE_PRESETS_DIR, "security-auditor"), "*");
+  assert.ok(preset.ok);
+  for (const withVerdict of [false, true]) {
+    const repo = makeExecutorRepo({ commits: 0 });
+    const h = makeHarness({ round: roundDeps(repo), rolePackGate: { env: gateEnv() } });
+    const row = h.insertActive({ threadId: "thr_e1", route: "simple", level: "review" });
+    const { revId } = installRolePackRevision(h.store, preset.compiled, { scope: "*", sourceKind: "preset" });
+    h.db.prepare("UPDATE delegations SET role_pack = ?, role_pack_rev = ?, role_pack_base_sha = ? WHERE id = ?")
+      .run("security-auditor", revId, git(repo, ["rev-parse", "HEAD"]), row.id);
+    const done = await runPinnedRound(h, row.id, withVerdict ? '{"verdict":"OK","blockers":0}' : "Report without a verdict");
+    const events = h.store.listEvents("review.verdict");
+    if (withVerdict) {
+      assert.equal(done.status, "done");
+      assert.deepEqual(events.map((event) => JSON.parse(event.payload).verdict), ["OK"]);
+    } else {
+      assert.equal(events.length, 0);
+      assert.notEqual(done.status, "done");
+    }
+  }
+});
+
+test("PLUG-540 (CR6) a quota or first-response timeout reissue copies the complete role-pack pin", async () => {
+  for (const reason of ["quota", "timeout"] as const) {
+    const repo = makeExecutorRepo({ commits: 0 });
+    const sha = git(repo, ["rev-parse", "HEAD"]);
+    const h = makeHarness();
+    const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+    const rev = await pinRolePack(h, row.id, { extends: "executor", git: "docs-only" }, sha);
+    const target = "https://example.invalid/repository.git";
+    h.db.prepare("UPDATE delegations SET role_pack_target_url = ?, role_pack_target_branch = ? WHERE id = ?")
+      .run(target, "main", row.id);
+    if (reason === "quota") {
+      h.threadDtos.set("thr_e1", dto("thr_e1", "error"));
+      await h.wd.onTurnFailed({ threadId: "thr_e1", errorInfo: { category: "rate-limit" } });
+    } else {
+      h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+      h.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
+      await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
+      h.setNow(T0 + 31_000);
+      await h.wd.checkTimers();
+    }
+    assert.equal(h.store.get(row.id)?.status, "reissued", reason);
+    const fresh = h.store.listActive()[0]!;
+    assert.equal(fresh.reissue_of, row.id);
+    assert.deepEqual([
+      fresh.role_pack, fresh.role_pack_rev, fresh.role_pack_base_sha,
+      fresh.role_pack_target_url, fresh.role_pack_target_branch,
+    ], ["syn-pack", rev, sha, target, "main"], reason);
+  }
+});

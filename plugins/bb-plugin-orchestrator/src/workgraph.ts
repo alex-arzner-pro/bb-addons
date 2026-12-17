@@ -6388,7 +6388,7 @@ async function recordSpecGateRefusal(opts: {
   }
 }
 
-function workgraphLevelForNode(
+export function workgraphLevelForNode(
   policy: Policy | null | undefined,
   task: TaskQueueRow,
   node: TaskNode,

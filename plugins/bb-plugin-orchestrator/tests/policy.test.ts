@@ -907,3 +907,30 @@ test("PLUG-523 (C3) validates coordinator failover block and requires trusted ca
       JSON.stringify(result.errors));
   }
 });
+
+test("PLUG-540 (CR6/CR7) policy rolePack accepts a bare id and release-audit rejects it even when its role is auditor", () => {
+  const input = {
+    ...JSON.parse(VALID),
+    levels: {
+      review: { chain: ["simple"], role: "auditor", rolePack: "review-pack" },
+      "release-audit": { chain: ["simple"], role: "auditor", autoFallback: true },
+    },
+  };
+  const load = parsePolicy(JSON.stringify(input));
+  assert.deepEqual(load.errors, []);
+  assert.equal(load.policy?.levels.review?.rolePack, "review-pack");
+  assert.equal(levelRole(load.policy, "release-audit"), "auditor");
+  for (const rolePack of ["pack:review-pack", "UPPER", "q", "path/part"]) {
+    const bad = parsePolicy(JSON.stringify({
+      ...input, levels: { ...input.levels, review: { ...input.levels.review, rolePack } },
+    }));
+    assert.equal(bad.policy, null);
+    assert.ok(bad.errors.some(({ path }) => path === "levels.review.rolePack"));
+  }
+  const audit = parsePolicy(JSON.stringify({
+    ...input, levels: { ...input.levels, "release-audit": { ...input.levels["release-audit"], rolePack: "audit-pack" } },
+  }));
+  assert.equal(audit.policy, null);
+  const error = audit.errors.find(({ path }) => path === "levels.release-audit.rolePack");
+  assert.match(error?.message ?? "", /^role-level-mismatch:/);
+});

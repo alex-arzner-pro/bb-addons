@@ -1,6 +1,6 @@
 ---
 id: seo-specialist
-name: SEO Specialist · SEO специалист
+name: SEO / GEO specialist · SEO-специалист
 description: Researches search visibility, intent, technical indexing, content structure, and answer-engine readiness.
 extends: researcher
 defaultLevel: research

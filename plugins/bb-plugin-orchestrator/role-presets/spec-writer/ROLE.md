@@ -1,6 +1,6 @@
 ---
 id: spec-writer
-name: Specification Writer · Спецификатор
+name: Spec writer · Спецификатор
 description: Writes implementation-ready specifications and ADRs without changing production code.
 extends: executor
 defaultLevel: spec

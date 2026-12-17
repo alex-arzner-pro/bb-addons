@@ -181,6 +181,7 @@ import {
   handoffSourceRole,
   handoffPathError,
   isRoleId,
+  isWindowRoleId,
   NO_ROLE,
   parseRoleTexts,
   PICKABLE_ROLE_IDS,
@@ -318,6 +319,8 @@ import {
   runReleaseNote,
   runResume,
   runRunQueue,
+  workgraphLevelForNode,
+  type RunQueueDeps,
   recoverSpecAmendState,
   resolveTransition,
   extractCounters,
@@ -593,10 +596,6 @@ export const rpcContract = defineRpcContract({
     }),
   },
 });
-
-/** custom-roles §7.2: a window built-in role id (none included). */
-const isWindowRoleId = (role: string): boolean =>
-  (WINDOW_ROLE_IDS as readonly string[]).includes(role);
 
 /** The `pending_roles` RPC handlers; `projectId = null` (projectless
  * compose) stores nothing and reads back the default. §19.3.2 (r33):
@@ -3555,6 +3554,36 @@ export async function createPlugin(
       );
   };
 
+  const makeDelegateDeps = (taskPid: string | null | undefined, wtCtx: { repoRoot?: string } | null) => ({
+    store,
+    bbCli,
+    threads: bb.sdk.threads as unknown as DelegateThreads,
+    loadPolicy: () => loadPolicy(true),
+    loadPolicyForProject: (pid: string | null | undefined) => loadPolicyForProject(pid, true),
+    policyForProject: strictPolicyForProject,
+    probes,
+    primaryHostId,
+    gitInstructions: (pid?: string | null) =>
+      effectiveGitInstructions(projectBehavior(pid ?? taskPid).gitInstructions, t),
+    cmd,
+    localHostId,
+    leaksSnapshot,
+    t,
+    now: stepsDeps.now,
+    policy: stepsDeps.policy,
+    unavailableRoutes: stepsDeps.unavailableRoutes,
+    log: bb.log,
+    workGraphMode: (pid?: string) => getWorkGraphMode(pid ?? taskPid ?? undefined),
+    approvalMode: getApprovalMode,
+    repoRoot: wtCtx?.repoRoot,
+    resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+    workerPoolHealth,
+    onRemoteDelegationStarted: (row: DelegationRow) => {
+      watchdog.startRemoteLease(row);
+      watchdog.startRemoteCheckpoints(row);
+    },
+  });
+
   const delegate = (input: {
     taskKey: string;
     level?: string;
@@ -3593,41 +3622,12 @@ export async function createPlugin(
           `calling thread ${input.threadId} is not readable: ${describeError(e)}`,
         );
       }
-      const makeDeps = (taskPid: string | null | undefined, wtCtx: { repoRoot?: string } | null) => ({
-        store,
-        bbCli,
-        threads: bb.sdk.threads as unknown as DelegateThreads,
-        loadPolicy: () => loadPolicy(true),
-        loadPolicyForProject: (pid: string | null | undefined) => loadPolicyForProject(pid, true),
-        policyForProject: strictPolicyForProject,
-        probes,
-        primaryHostId,
-        gitInstructions: (pid?: string | null) =>
-          effectiveGitInstructions(projectBehavior(pid ?? taskPid).gitInstructions, t),
-        cmd,
-        localHostId,
-        leaksSnapshot,
-        t,
-        now: stepsDeps.now,
-        policy: stepsDeps.policy,
-        unavailableRoutes: stepsDeps.unavailableRoutes,
-        log: bb.log,
-        workGraphMode: (pid?: string) => getWorkGraphMode(pid ?? taskPid ?? undefined),
-        approvalMode: getApprovalMode,
-        repoRoot: wtCtx?.repoRoot,
-        resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
-        workerPoolHealth,
-        onRemoteDelegationStarted: (row: DelegationRow) => {
-          watchdog.startRemoteLease(row);
-          watchdog.startRemoteCheckpoints(row);
-        },
-      });
       if (input.role !== undefined) {
         // custom-roles §12.1 п.4: authority first, without lazy role writes;
         // only then one canonical plan, the graph gate and runDelegate.
         assertCallerMayDelegate(caller, probes, t);
         watchdog.markCoordinatorAction(input.threadId);
-        const baseDeps = makeDeps(caller.projectId, null);
+        const baseDeps = makeDelegateDeps(caller.projectId, null);
         const plan = input.plan ?? await resolveDelegatePlan(
           { ...input, privacy, caller },
           {
@@ -3650,7 +3650,7 @@ export async function createPlugin(
         });
         return runDelegate(
           { ...input, privacy, caller, projectId: plan.projectId, plan },
-          makeDeps(taskPid, wtCtx),
+          makeDelegateDeps(taskPid, wtCtx),
         );
       }
       const taskPid =
@@ -3660,9 +3660,40 @@ export async function createPlugin(
       const wtCtx = await resolveWorktreeContext(input.threadId, taskPid ?? undefined, undefined).catch(() => null);
       return runDelegate(
         { ...input, privacy, caller, projectId: taskPid },
-        makeDeps(taskPid, wtCtx),
+        makeDelegateDeps(taskPid, wtCtx),
       );
     });
+
+  // The graph has already applied its transition and admission gates before
+  // this callback. Enable dispatch for policy-bound packs without changing
+  // how ordinary nodes are handled.
+  const dispatchGraphRolePack: NonNullable<RunQueueDeps["dispatchNode"]> = async (task, node, launch) => {
+    if (node === "release" || node === "checks" || getWorkGraphMode(task.project_id) !== "strict") return;
+    const policy = strictPolicyForProject(task.project_id);
+    if (!policy || !Object.values(policy.levels).some((level) => level.rolePack)) return;
+    const level = workgraphLevelForNode(policy, task, node);
+    if (!policy.levels[level] || level === "release-audit") return;
+    const caller = await callerFacts(task.coordinator_thread_id);
+    assertCallerMayDelegate(caller, probes, t);
+    const payload = parseTaskPayload(task.payload);
+    const params = {
+      caller,
+      taskKey: task.task_key,
+      projectId: task.project_id,
+      level,
+      kind: node === "spec_review" ? "spec_review" : undefined,
+      from: typeof payload.from === "string" ? payload.from : undefined,
+      attach: Array.isArray(payload.attach_paths)
+        ? payload.attach_paths.filter((path): path is string => typeof path === "string")
+        : undefined,
+      privacy: launch?.privacy ?? parseZeroLeakPrivacy(payload.privacy),
+      graphTouchesConfidentialPaths: launch?.touchesConfidentialPaths ?? payload.touches_confidential_paths === true,
+    };
+    const plan = await resolveDelegatePlan(params, makeDelegateDeps(task.project_id, null));
+    if (!plan.pack) return;
+    const wtCtx = await resolveWorktreeContext(caller.threadId, task.project_id).catch(() => null);
+    return runDelegate({ ...params, plan }, makeDelegateDeps(task.project_id, wtCtx));
+  };
 
   const findDelegation = (ref: string): DelegationRow | undefined =>
     /^\d+$/.test(ref) ? store.get(Number(ref)) : store.byThreadId(ref);
@@ -5804,6 +5835,7 @@ export async function createPlugin(
       workGraphMode: mode,
       workGraphProjects: projectsMap,
       getWorkGraphMode: getWorkGraphMode,
+      dispatchNode: dispatchGraphRolePack,
       maxActiveTasks: getMaxActiveTasks(),
       repoRoot,
       cmd,
@@ -8033,7 +8065,7 @@ export async function createPlugin(
         name: "delegate",
         summary: t("cli.helpDelegateS"),
         usage:
-          "bb orchestrator delegate <KEY> --level <level> [--route <route>|--preset <preset>] [--instructions <text>] [--from <sha|branch>] [--attach <path>]… [--privacy normal|strict] [--fresh] [--no-code] [--json]",
+          "bb orchestrator delegate <KEY> [--level <level>] [--role <pack-id>] [--route <route>|--preset <preset>] [--instructions <text>] [--from <sha|branch>] [--attach <path>]… [--privacy normal|strict] [--fresh] [--no-code] [--json]",
       },
       {
         name: "status",
@@ -9509,8 +9541,7 @@ export async function createPlugin(
             t,
             runRoleSet: roleSet,
             envThreadId: process.env.BB_THREAD_ID,
-            getThread: async (threadId) =>
-              (await bb.sdk.threads.get({ threadId })) as never,
+            getThread: (threadId) => bb.sdk.threads.get({ threadId }),
             updatePluginMetadata: async (input) =>
               bb.sdk.threads.updatePluginMetadata(input as never),
             loadPolicy: () => policyLoad.policy,
@@ -11174,6 +11205,7 @@ abandoned: ${res.reported
             workGraphMode: getWorkGraphMode(),
             workGraphProjects: getWorkGraphProjectsMap(),
             getWorkGraphMode: getWorkGraphMode,
+            dispatchNode: dispatchGraphRolePack,
             maxActiveTasks: getMaxActiveTasks(),
             repoRoot: ctx.cwd || process.cwd(),
             getTrackerStatus,
@@ -11342,7 +11374,7 @@ abandoned: ${res.reported
     } catch {}
   });
 
-  return { settings, store, workerPoolHealth };
+  return { settings, store, workerPoolHealth, watchdog };
 }
 
 export default async function plugin(bb: BbPluginApi) {
