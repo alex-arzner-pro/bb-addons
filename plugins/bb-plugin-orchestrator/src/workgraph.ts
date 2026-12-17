@@ -510,6 +510,9 @@ export interface DirectActionOptions {
   /** §41.7: optional sync per-project policy lookup for project-scoped spec/review rules. */
   policyForProject?: (projectId?: string | null) => Policy | null;
   projectId?: string | null;
+  /** custom-roles §12.1 п.4: pre-resolved canonical task project. When the
+   * key is present (even null), do not resolve the project again. */
+  resolvedProjectId?: string | null;
   projectsMap?: Record<string, WorkGraphMode>;
   getWorkGraphMode?: (projectId?: string | null) => WorkGraphMode;
   tracker?: TaskTrackerLike | null;
@@ -531,13 +534,16 @@ export async function assertGraphAllowsDirectAction(
   const globalMode: WorkGraphMode =
     typeof mode === "function" ? mode(undefined) : normalizeWorkGraphMode(mode);
 
-  // 2. Resolve task projectId using 3-step order
-  const projectId = await resolveTaskProjectId(store, key, {
-    tracker: action?.tracker,
-    bbCli: action?.bbCli,
-    cmd: action?.cmd,
-    log: action?.log,
-  });
+  // 2. Resolve task projectId using 3-step order — unless the caller
+  // already resolved it from the canonical task key (custom-roles §12.1).
+  const projectId = action && "resolvedProjectId" in action
+    ? action.resolvedProjectId ?? null
+    : await resolveTaskProjectId(store, key, {
+        tracker: action?.tracker,
+        bbCli: action?.bbCli,
+        cmd: action?.cmd,
+        log: action?.log,
+      });
 
   let effectiveMode: WorkGraphMode;
   if (!projectId) {

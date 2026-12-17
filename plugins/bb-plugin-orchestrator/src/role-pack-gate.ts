@@ -111,60 +111,91 @@ export type GateGitRunner = (
   opts: { env: NodeJS.ProcessEnv; cwd?: string },
 ) => Promise<GateGitResult>;
 
-export const defaultGateGitRunner: GateGitRunner = (args, opts) =>
-  new Promise((resolvePromise) => {
-    let child;
-    try {
-      child = spawn("git", args, {
-        env: opts.env,
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (e) {
-      resolvePromise({ status: null, stdout: Buffer.alloc(0), stderr: "", error: e as Error });
-      return;
-    }
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    let timedOut = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
+export interface GateGitRunnerOptions {
+  timeoutMs?: number;
+  command?: string;
+}
+
+/** custom-roles §10.3 п.3 (Wave 2): factory for tests — the command and
+ * timeout are injectable; production uses `git` and the 60 s constant. */
+export function createGateGitRunner(options: GateGitRunnerOptions = {}): GateGitRunner {
+  const timeoutMs = options.timeoutMs ?? ROLE_PACK_GATE_GIT_TIMEOUT_MS;
+  const command = options.command ?? "git";
+  return (args, opts) =>
+    new Promise((resolvePromise) => {
+      let child: ReturnType<typeof spawn>;
       try {
-        child.kill("SIGTERM");
-      } catch {
-        // the process already exited — close wins the race
+        child = spawn(command, args, {
+          env: opts.env,
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          stdio: ["ignore", "pipe", "pipe"],
+          // Wave 2: the transport child (`ssh`, `git-remote-https`) is part
+          // of the timeout contract too — git leads its own process group.
+          detached: true,
+        });
+      } catch (e) {
+        resolvePromise({ status: null, stdout: Buffer.alloc(0), stderr: "", error: e as Error });
+        return;
       }
-      killTimer = setTimeout(() => {
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      let settled = false;
+      const finish = (result: GateGitResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(result);
+      };
+      const detachListeners = () => {
+        child.stdout?.removeAllListeners("data");
+        child.stderr?.removeAllListeners("data");
+        child.removeAllListeners("exit");
+        child.removeAllListeners("close");
+        child.removeAllListeners("error");
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        // One synchronous timer handler: kill the whole process group,
+        // drop listeners, destroy held pipes and answer immediately. A
+        // child transport may keep `close` pending forever and the leader
+        // may already have emitted `exit`; neither is awaited here.
         try {
-          child.kill("SIGKILL");
+          if (typeof child.pid === "number") process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
         } catch {
-          // already exited
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ESRCH — the group is already gone.
+          }
         }
-      }, 5_000);
-      killTimer.unref?.();
-    }, ROLE_PACK_GATE_GIT_TIMEOUT_MS);
-    timer.unref?.();
-    const clear = () => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-    };
-    child.stdout.on("data", (c: Buffer) => out.push(c));
-    child.stderr.on("data", (c: Buffer) => err.push(c));
-    child.on("error", (e) => {
-      clear();
-      resolvePromise({ status: null, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8"), error: e, timedOut });
-    });
-    child.on("close", (code, signal) => {
-      clear();
-      resolvePromise({
-        status: signal ? null : code,
-        stdout: Buffer.concat(out),
-        stderr: Buffer.concat(err).toString("utf8"),
-        ...(timedOut ? { timedOut } : {}),
+        detachListeners();
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish({
+          status: null,
+          stdout: Buffer.concat(out),
+          stderr: Buffer.concat(err).toString("utf8"),
+          timedOut: true,
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.on("data", (c: Buffer) => out.push(c));
+      child.stderr?.on("data", (c: Buffer) => err.push(c));
+      child.on("error", (e) => {
+        finish({ status: null, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8"), error: e });
+      });
+      child.on("close", (code, signal) => {
+        finish({
+          status: signal ? null : code,
+          stdout: Buffer.concat(out),
+          stderr: Buffer.concat(err).toString("utf8"),
+        });
       });
     });
-  });
+}
+
+export const defaultGateGitRunner: GateGitRunner = createGateGitRunner();
 
 export interface RolePackGateDeps {
   git?: GateGitRunner;

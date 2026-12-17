@@ -14,9 +14,11 @@
  *      exists — the window between INSERT (§4 step 2) and the dispatch
  *      result, when the executor's first `configure` can already run.
  */
+import type { T } from "./i18n/index.js";
 import type {
   PluginAgentConfiguration,
   PluginAgentConfigurationContext,
+  PluginAgentToolSelection,
 } from "@get-bb/plugin-sdk";
 import {
   DEFAULT_USER_THREAD_PLUGINS,
@@ -346,6 +348,45 @@ export interface AgentConfigDeps {
    * language and the thread project's `approvalMode`. Default: RU catalog
    * without the auto fragment. */
   rolePackInstructions?(rev: RolePackRevisionRow, projectId?: string | null): string;
+  /** custom-roles §12.3: per-configure object form of orchestrator_delegate. */
+  delegateToolSelection?(projectId: string | null | undefined): PluginAgentToolSelection | undefined;
+}
+
+const withDelegateToolSelection = (
+  tools: readonly (string | PluginAgentToolSelection)[],
+  selection: PluginAgentToolSelection | undefined,
+): Array<string | PluginAgentToolSelection> =>
+  tools.map((tool) => (tool === "orchestrator_delegate" && selection ? selection : tool));
+
+/** custom-roles §12.3 п.3: build the one-shot delegate tool schema with
+ * the delegable role-pack tokens. UTF-8 bytes decide the 128 KiB limit. */
+export function buildDelegateToolSelection(input: {
+  baseParameters: Record<string, unknown>;
+  packs: ReadonlyArray<{ packId: string; name: string; extends: string; level: string }>;
+  moreCount?: number;
+  t: T;
+  log?: (message: string) => void;
+}): PluginAgentToolSelection | undefined {
+  if (input.packs.length === 0) return undefined;
+  const lines = input.packs.map(
+    (p) => `pack:${p.packId} — ${p.name} (${p.extends}, ${p.level})`,
+  );
+  if (input.moreCount && input.moreCount > 0) {
+    lines.push(input.t("tool.delRoleAdvertMore", { count: input.moreCount }));
+  }
+  const parameters = JSON.parse(JSON.stringify(input.baseParameters)) as Record<string, unknown>;
+  const properties = { ...((parameters.properties as Record<string, unknown> | undefined) ?? {}) };
+  properties.role = {
+    type: "string",
+    enum: input.packs.map((p) => `pack:${p.packId}`),
+    description: input.t("tool.delRoleAdvert", { list: lines.join("\n") }),
+  };
+  parameters.properties = properties;
+  if (Buffer.byteLength(JSON.stringify(parameters), "utf8") > 131_072) {
+    input.log?.("orchestrator: role-pack-advert-too-large");
+    return undefined;
+  }
+  return { name: "orchestrator_delegate", parameters };
 }
 
 export function buildAgentConfiguration(
@@ -404,7 +445,13 @@ export function buildAgentConfiguration(
   if (packRev && role) {
     const tools = parseJsonStringArray(packRev.tools_json);
     if (parseJsonStringArray(packRev.doc_paths_json).length > 0) tools.push(ROLE_DOC_TOOL);
-    const config: PluginAgentConfiguration = { tools, skills: [] };
+    const config: PluginAgentConfiguration = {
+      tools: withDelegateToolSelection(
+        tools,
+        role.delegates ? deps.delegateToolSelection?.(context.project?.id) : undefined,
+      ),
+      skills: [],
+    };
     if (deps.injectInstructions) {
       const text =
         deps.rolePackInstructions?.(packRev, context.project?.id) ??
@@ -440,7 +487,10 @@ ${deps.instructionsText}`
 
 
   const config: PluginAgentConfiguration = {
-    tools: [...COORDINATOR_TOOLS],
+    tools: withDelegateToolSelection(
+      [...COORDINATOR_TOOLS],
+      deps.delegateToolSelection?.(context.project?.id),
+    ),
     skills: deps.injectInstructions
       ? [skills.coordinator, skills.setup]
       : [skills.setup],

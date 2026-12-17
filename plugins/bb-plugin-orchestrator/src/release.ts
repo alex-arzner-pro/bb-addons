@@ -1201,6 +1201,21 @@ function releaseLevelRole(
   return level === AUDIT_LEVEL ? "release-audit" : levelRole(policy, level);
 }
 
+/** custom-roles §12.1 п.11 / release §2 шаг 1: one review-row selector.
+ * `release-audit` is NEVER a step-1 review, even when policy gives that
+ * level role auditor; a pinned pack counts only when both the current
+ * level role and the pinned revision archetype are auditor. */
+export function isReleaseReviewRow(
+  d: DelegationRow,
+  policy: Policy | null | undefined,
+  rolePackRevision?: (rev: number) => { extends?: string } | undefined,
+): boolean {
+  if (d.level === AUDIT_LEVEL) return false;
+  if (levelRole(policy, d.level) !== "auditor") return false;
+  if (d.role_pack_rev == null) return true;
+  return rolePackRevision?.(d.role_pack_rev)?.extends === "auditor";
+}
+
 /** A code-level round with a result makes the task code-bearing even when
  * the final commit sitting on the branch tip is documentation-only. */
 function hasCodeExecutorRound(
@@ -1481,7 +1496,7 @@ async function acceptTask(
       specReviews: boolean,
     ): Promise<DelegationRow | undefined> => {
       const matchesKind = (d: DelegationRow) =>
-        roleOf(d.level) === "auditor" &&
+        isReleaseReviewRow(d, policy, (rev) => deps.store.rolePackRevision(rev)) &&
         (specReviews ? isSpecReviewDelegation(d) : !isSpecReviewDelegation(d));
       const exact = taskDelegations.find(
         (d) => matchesKind(d) && d.continue_from === requiredSha,
@@ -1502,7 +1517,7 @@ async function acceptTask(
     if (
       !review &&
       taskDelegations.some(
-        (d) => roleOf(d.level) === "auditor" && isSpecReviewDelegation(d),
+        (d) => isReleaseReviewRow(d, policy, (rev) => deps.store.rolePackRevision(rev)) && isSpecReviewDelegation(d),
       )
     ) {
       const repo = await reviewRepo();
@@ -4217,7 +4232,7 @@ async function okReviewOn(
     .delegationsByTask(taskKey)
     .filter(
       (d) =>
-        levelRole(policy, d.level) === "auditor" &&
+        isReleaseReviewRow(d, policy, (rev) => deps.store.rolePackRevision(rev)) &&
         d.status === "done" &&
         d.continue_from === sha,
     );
@@ -4291,7 +4306,7 @@ async function reviewGate(
     }
     const taskRows = deps.store.delegationsByTask(taskKey);
     const reviewRows = taskRows.filter(
-      (d) => levelRole(policy, d.level) === "auditor" && d.continue_from,
+      (d) => isReleaseReviewRow(d, policy, (rev) => deps.store.rolePackRevision(rev)) && d.continue_from,
     );
     if (reviewRows.some((d) => isSpecReviewDelegation(d))) {
       let plainBound = false;
@@ -4376,7 +4391,7 @@ async function reviewGate(
       .delegationsByContinueFrom(candidate)
       .filter(
         (d) =>
-          levelRole(policy, d.level) === "auditor" && d.status === "done",
+          isReleaseReviewRow(d, policy, (rev) => deps.store.rolePackRevision(rev)) && d.status === "done",
       );
     const tipReview =
       tipReviews.find((d) => !isSpecReviewDelegation(d)) ??
@@ -4495,7 +4510,7 @@ async function reviewGate(
       .delegationsByTask(row.task_key)
       .filter(
         (d) =>
-          levelRole(policy, d.level) === "auditor" &&
+          isReleaseReviewRow(d, policy, (rev) => deps.store.rolePackRevision(rev)) &&
           d.continue_from === row.merged_sha,
       );
     const rReview =

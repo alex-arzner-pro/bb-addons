@@ -111,6 +111,7 @@ import {
 } from "./src/bb-cli.js";
 import {
   buildAgentConfiguration,
+  buildDelegateToolSelection,
   coordinatorAllowed,
   effectiveRoleBinding,
   fallbackAgentConfiguration,
@@ -133,6 +134,9 @@ import {
   finishDispatchSteps,
   retrySetupSteps,
   runDelegate,
+  resolveDelegatePlan,
+  assertCallerMayDelegate,
+  type DelegatePlan,
   type DelegateThreads,
 } from "./src/delegate.js";
 import { createHash } from "node:crypto";
@@ -192,13 +196,16 @@ import {
   type RolePackTokenString,
   handoffSourceBinding,
 } from "./src/roles.js";
+import { runRoleCli } from "./src/role-cli.js";
 import {
   composeRolePackInstructions,
+  delegableRolePacks,
   isRolePackToken,
   listResolvedRolePacks,
   parseJsonStringArray,
   resolveRolePack,
   ROLE_DOC_TOOL,
+  ROLE_PACK_ADVERT_MAX,
   roleDocResult,
 } from "./src/role-packs.js";
 import {
@@ -3072,6 +3079,79 @@ export async function createPlugin(
       : t("instr.setupHint");
   };
 
+  const delegateParamsSchema = z.object({
+      taskKey: z.string().min(1).describe(t("tool.delTaskKey")),
+      level: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(t("tool.delLevel")),
+      role: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(t("tool.delRole")),
+      route: z
+        .string()
+        .optional()
+        .describe(t("tool.delRoute")),
+      preset: z
+        .string()
+        .optional()
+        .describe(t("tool.delPreset")),
+      instructions: z
+        .string()
+        .optional()
+        .describe(t("tool.delInstructions")),
+      from: z
+        .string()
+        .optional()
+        .describe(t("tool.delFrom")),
+      fresh: z
+        .boolean()
+        .optional()
+        .describe(t("tool.delFresh")),
+      noCode: z
+        .boolean()
+        .optional()
+        .describe(t("cli.noCodeDescribe")),
+      attach: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(t("tool.delAttach")),
+      kind: z
+        .string()
+        .optional()
+        .describe(t("tool.delKind")),
+      baseSha: z
+        .string()
+        .optional()
+        .describe(t("tool.delBaseSha")),
+      headSha: z
+        .string()
+        .optional()
+        .describe(t("tool.delHeadSha")),
+      privacy: z
+        .enum(["normal", "strict"])
+        .optional()
+        .describe(t("tool.delPrivacy")),
+    });
+
+  const delegateBaseParameters = () =>
+    z.toJSONSchema(delegateParamsSchema) as Record<string, unknown>;
+  const delegateToolSelection = (projectId: string | null | undefined) => {
+    const effective = strictPolicyForProject(projectId) ?? policyLoad.policy;
+    const all = delegableRolePacks(store, effective, projectId, Number.MAX_SAFE_INTEGER);
+    const packs = all.slice(0, ROLE_PACK_ADVERT_MAX);
+    return buildDelegateToolSelection({
+      baseParameters: delegateBaseParameters(),
+      packs,
+      moreCount: Math.max(0, all.length - packs.length),
+      t,
+      log: (m) => bb.log.warn(m),
+    });
+  };
+
   // §3: one configure handler, the choice delegated to agent-config.ts. A
   // throw inside must not silence the plugin (SDK fail-closed), so it falls
   // back to static facts and warns.
@@ -3089,6 +3169,7 @@ export async function createPlugin(
         roleInstructions: roleTextFor,
         // custom-roles §6 п.2: pack text in the plugin language and the
         // thread project's approval mode.
+        delegateToolSelection,
         rolePackInstructions: (rev, projectId) =>
           composeRolePackInstructions(rev, {
             t,
@@ -3476,7 +3557,8 @@ export async function createPlugin(
 
   const delegate = (input: {
     taskKey: string;
-    level: string;
+    level?: string;
+    role?: string;
     route?: string;
     preset?: string;
     instructions?: string;
@@ -3490,6 +3572,7 @@ export async function createPlugin(
     headSha?: string;
     privacy?: string;
     projectId?: string | null;
+    plan?: DelegatePlan;
   }) =>
     enqueue(async () => {
       // §33.0 п.3: an invalid `--privacy` fails before any read or write.
@@ -3510,17 +3593,12 @@ export async function createPlugin(
           `calling thread ${input.threadId} is not readable: ${describeError(e)}`,
         );
       }
-      const taskPid =
-        input.projectId ??
-        (await resolveTaskProjectId(store, input.taskKey, { bbCli, heal: true, log: bb.log })) ??
-        caller.projectId;
-      const wtCtx = await resolveWorktreeContext(input.threadId, taskPid, undefined).catch(() => null);
-      return runDelegate({ ...input, privacy, caller, projectId: taskPid }, {
+      const makeDeps = (taskPid: string | null | undefined, wtCtx: { repoRoot?: string } | null) => ({
         store,
         bbCli,
         threads: bb.sdk.threads as unknown as DelegateThreads,
         loadPolicy: () => loadPolicy(true),
-        loadPolicyForProject: (pid) => loadPolicyForProject(pid, true),
+        loadPolicyForProject: (pid: string | null | undefined) => loadPolicyForProject(pid, true),
         policyForProject: strictPolicyForProject,
         probes,
         primaryHostId,
@@ -3534,16 +3612,56 @@ export async function createPlugin(
         policy: stepsDeps.policy,
         unavailableRoutes: stepsDeps.unavailableRoutes,
         log: bb.log,
-        workGraphMode: (pid?: string) => getWorkGraphMode(pid ?? taskPid),
+        workGraphMode: (pid?: string) => getWorkGraphMode(pid ?? taskPid ?? undefined),
         approvalMode: getApprovalMode,
         repoRoot: wtCtx?.repoRoot,
         resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
         workerPoolHealth,
-        onRemoteDelegationStarted: (row) => {
+        onRemoteDelegationStarted: (row: DelegationRow) => {
           watchdog.startRemoteLease(row);
           watchdog.startRemoteCheckpoints(row);
         },
       });
+      if (input.role !== undefined) {
+        // custom-roles §12.1 п.4: authority first, without lazy role writes;
+        // only then one canonical plan, the graph gate and runDelegate.
+        assertCallerMayDelegate(caller, probes, t);
+        watchdog.markCoordinatorAction(input.threadId);
+        const baseDeps = makeDeps(caller.projectId, null);
+        const plan = input.plan ?? await resolveDelegatePlan(
+          { ...input, privacy, caller },
+          {
+            ...baseDeps,
+            taskProjectOf: (key) =>
+              resolveTaskProjectId(store, key, { bbCli, heal: true, log: bb.log }),
+          },
+        );
+        const taskPid = plan.projectId;
+        const wtCtx = await resolveWorktreeContext(input.threadId, taskPid ?? undefined, undefined).catch(() => null);
+        await assertGraphAllowsDirectAction(store, plan.taskKey, getWorkGraphMode, {
+          command: "delegate",
+          level: plan.level,
+          route: input.route,
+          actor: "shadow:coordinator",
+          policyForProject,
+          log: bb.log,
+          bbCli,
+          resolvedProjectId: plan.projectId,
+        });
+        return runDelegate(
+          { ...input, privacy, caller, projectId: plan.projectId, plan },
+          makeDeps(taskPid, wtCtx),
+        );
+      }
+      const taskPid =
+        input.projectId ??
+        (await resolveTaskProjectId(store, input.taskKey, { bbCli, heal: true, log: bb.log })) ??
+        caller.projectId;
+      const wtCtx = await resolveWorktreeContext(input.threadId, taskPid ?? undefined, undefined).catch(() => null);
+      return runDelegate(
+        { ...input, privacy, caller, projectId: taskPid },
+        makeDeps(taskPid, wtCtx),
+      );
     });
 
   const findDelegation = (ref: string): DelegationRow | undefined =>
@@ -7060,70 +7178,25 @@ export async function createPlugin(
     name: "orchestrator_delegate",
     description: t("tool.delegate"),
     instructions: t("tool.delegateInstr"),
-    parameters: z.object({
-      taskKey: z.string().min(1).describe(t("tool.delTaskKey")),
-      level: z
-        .string()
-        .min(1)
-        .describe(t("tool.delLevel")),
-      route: z
-        .string()
-        .optional()
-        .describe(t("tool.delRoute")),
-      preset: z
-        .string()
-        .optional()
-        .describe(t("tool.delPreset")),
-      instructions: z
-        .string()
-        .optional()
-        .describe(t("tool.delInstructions")),
-      from: z
-        .string()
-        .optional()
-        .describe(t("tool.delFrom")),
-      fresh: z
-        .boolean()
-        .optional()
-        .describe(t("tool.delFresh")),
-      noCode: z
-        .boolean()
-        .optional()
-        .describe(t("cli.noCodeDescribe")),
-      attach: z
-        .array(z.string().min(1))
-        .optional()
-        .describe(t("tool.delAttach")),
-      kind: z
-        .string()
-        .optional()
-        .describe(t("tool.delKind")),
-      baseSha: z
-        .string()
-        .optional()
-        .describe(t("tool.delBaseSha")),
-      headSha: z
-        .string()
-        .optional()
-        .describe(t("tool.delHeadSha")),
-      privacy: z
-        .enum(["normal", "strict"])
-        .optional()
-        .describe(t("tool.delPrivacy")),
-    }),
+    parameters: delegateParamsSchema,
     async execute(params, ctx) {
-      // §5.6 (r33.11): a productive call resets the idle nudge schedule.
-      watchdog.markCoordinatorAction(ctx.threadId);
       try {
-        await assertGraphAllowsDirectAction(store, params.taskKey, getWorkGraphMode, {
-          command: "delegate",
-          level: params.level,
-          route: params.route,
-          actor: "shadow:coordinator",
-          policyForProject,
-          log: bb.log,
-          bbCli,
-        });
+        if (!params.level && !params.role) {
+          throw new OrchestratorError("invalid-arguments", t("cli.delegateUsage"));
+        }
+        if (!params.role) {
+          // §5.6 (r33.11): a productive call resets the idle nudge schedule.
+          watchdog.markCoordinatorAction(ctx.threadId);
+          await assertGraphAllowsDirectAction(store, params.taskKey, getWorkGraphMode, {
+            command: "delegate",
+            level: params.level,
+            route: params.route,
+            actor: "shadow:coordinator",
+            policyForProject,
+            log: bb.log,
+            bbCli,
+          });
+        }
         const res = await delegate({ ...params, threadId: ctx.threadId });
         // §32.5.1–§32.5.2 (PLUG-398): приём/следование зеркала после раздачи
         await observeShadowDelegate({
@@ -8186,7 +8259,9 @@ export async function createPlugin(
           argv[i - 1] !== "--target" && argv[i - 1] !== "--comment" &&
           argv[i - 1] !== "--project" && argv[i - 1] !== "--since" &&
           argv[i - 1] !== "--layer" && argv[i - 1] !== "--layer-file" &&
-          argv[i - 1] !== "--privacy" && argv[i - 1] !== "--code-tip",
+          argv[i - 1] !== "--privacy" && argv[i - 1] !== "--code-tip" &&
+          argv[i - 1] !== "--role" && argv[i - 1] !== "--dir" &&
+          argv[i - 1] !== "--rev",
       );
       /** §33.0 п.3: `--privacy` without a value is invalid, never «normal». */
       const privacyFlag = (): string | undefined => {
@@ -8228,7 +8303,8 @@ export async function createPlugin(
             "approve",
             "release-note",
             "run-queue",
-          ].includes(cmd)
+          ].includes(cmd) &&
+          !(cmd === "delegate" && argv.includes("--role"))
         ) {
           watchdog.markCoordinatorAction(ctx.threadId);
         }
@@ -9424,28 +9500,42 @@ export async function createPlugin(
         }
 
         if (cmd === "role") {
-          if (positional[1] !== "set" || !positional[2] || !positional[3]) {
-            throw new OrchestratorError(
-              "invalid-arguments",
-              t("cli.roleUsage"),
-            );
-          }
-          const res = await roleSet({
-            threadId: positional[2],
-            role: positional[3],
-            actor: ctx.threadId ?? "cli",
+          const result = await runRoleCli(argv.slice(1), {
+            cwd: ctx.cwd,
+            threadId: ctx.threadId,
+            json,
+          }, {
+            store,
+            t,
+            runRoleSet: roleSet,
+            envThreadId: process.env.BB_THREAD_ID,
+            getThread: async (threadId) =>
+              (await bb.sdk.threads.get({ threadId })) as never,
+            updatePluginMetadata: async (input) =>
+              bb.sdk.threads.updatePluginMetadata(input as never),
+            loadPolicy: () => policyLoad.policy,
+            policyForProject: (pid) => {
+              try {
+                return strictPolicyForProject(pid) ?? policyLoad.policy;
+              } catch {
+                return null;
+              }
+            },
+            knownProjectIds: () => [...getParsedProjectConfigs().projects.keys()],
+            defaultRoles: () => ({
+              global: globalDefaultRole(),
+              projects: Object.fromEntries(
+                [...getParsedProjectConfigs().projects.keys()].map((pid) => [
+                  pid,
+                  projectBehavior(pid).defaultRole,
+                ]),
+              ),
+            }),
+            log: bb.log,
           });
           return json
-            ? jsonOk(res)
-            : {
-                exitCode: 0,
-                stdout:
-                  t("cli.roleSet", {
-                    thread: res.threadId,
-                    role: res.role,
-                    previous: res.previous ?? "—",
-                  }) + "\n",
-              };
+            ? jsonOk(result.data)
+            : { exitCode: 0, stdout: `${result.text ?? ""}\n` };
         }
 
         if (cmd === "tell") {
@@ -9542,26 +9632,30 @@ export async function createPlugin(
         if (cmd === "delegate") {
           const taskKey = positional[1];
           const level = flag("--level");
-          if (!taskKey || !level) {
+          const roleArg = flag("--role");
+          if (!taskKey || (!level && !roleArg)) {
             throw new OrchestratorError(
               "invalid-arguments",
               t("cli.delegateUsage"),
             );
           }
-          await assertGraphAllowsDirectAction(store, taskKey, getWorkGraphMode, {
-            command: "delegate",
-            level,
-            route: flag("--route"),
-            actor: "shadow:coordinator",
-            policyForProject,
-            log: bb.log,
-            bbCli,
-          });
+          if (!roleArg) {
+            await assertGraphAllowsDirectAction(store, taskKey, getWorkGraphMode, {
+              command: "delegate",
+              level,
+              route: flag("--route"),
+              actor: "shadow:coordinator",
+              policyForProject,
+              log: bb.log,
+              bbCli,
+            });
+          }
           const attach = flags("--attach");
           const privacy = privacyFlag();
           const res = await delegate({
             taskKey,
             level,
+            role: roleArg,
             route: flag("--route"),
             preset: flag("--preset"),
             instructions: flag("--instructions"),
@@ -9596,6 +9690,13 @@ export async function createPlugin(
                     thread: res.threadId ?? "—",
                     id: res.delegationId,
                   }) +
+                  (res.rolePack
+                    ? "\n" + t("del.rolePackLine", {
+                        id: res.rolePack.packId,
+                        rev: res.rolePack.rev,
+                        extends: store.rolePackRevision(res.rolePack.rev)?.extends ?? "pack",
+                      })
+                    : "") +
                   (res.note
                     ? "\n" + t("cli.note", { note: res.note })
                     : "") +
@@ -10063,7 +10164,7 @@ export async function createPlugin(
 
         if (cmd === "release") {
           const key = positional[1];
-          if (!key) {
+          if (!key || flag("--role") !== undefined || argv.includes("--role")) {
             throw new OrchestratorError(
               "invalid-arguments",
               t("cli.releaseUsageShort"),

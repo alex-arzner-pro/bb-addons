@@ -762,6 +762,26 @@ export const RU: Record<string, string> = {
   "pol.releaseAuditAutoFallbackRequired": "true required",
   "pol.isBool": "должен быть boolean",
   "pol.roleEnum": 'должно быть "auditor", "researcher", "architect" или "executor"',
+  "pol.rolePackId": "rolePack должен быть голым id пакета (^[a-z][a-z0-9-]{1,47}$), без pack:",
+  "pol.rolePackReleaseAudit": "role-level-mismatch: уровень release-audit не принимает rolePack — аудит выкладки всегда выполняет встроенный release-auditor",
+  "rp.newDescription": "Черновик пакета роли {id} ({archetype}); отредактируйте перед использованием",
+  "rp.newBody": "Вы — пакет роли {id} архетипа {archetype}. Опишите здесь точные обязанности, границы, критерии качества и формат отчёта. Не выходите за задачу и не меняйте файлы вне разрешённой области.",
+  "cli.rolePresetLine": "{id} — {name}",
+  "cli.roleListLine": "{id} {scope} rev {rev}{inactive}",
+  "cli.roleInactive": " (inactive)",
+  "cli.roleShow": "{id} ({scope}) rev {rev}\n{description}",
+  "cli.roleNew": "{id}: {dir}",
+  "cli.roleValidate": "{id}: {sha}",
+  "cli.roleInstallLine": "{id} rev {rev}{reused}",
+  "cli.roleReused": " (reused)",
+  "cli.roleExport": "{id} rev {rev}: {dir}",
+  "cli.roleRemove": "{id} ({scope}): inactive",
+  "cli.roleInvalidPreset": "повреждённый пресет",
+  "del.rolePackNoGit": "Роль без git: не коммить, не сливать и не перематывать ветку, включая `git merge --ff-only` и `git pull`; любое движение ветки отклоняет раунд",
+  "del.rolePackLine": "пакет роли: `{id}`@`{rev}` (`{extends}`)",
+  "tool.delRole": "пакет роли (`pack:<id>` или `<id>`); встроенную роль задаёт уровень",
+  "tool.delRoleAdvert": "Пакет роли. Доступно:\n{list}",
+  "tool.delRoleAdvertMore": "ещё {count} — `bb orchestrator role list`",
   // §20.2 (r34.4): устаревшие поля маршрута — предупреждения, не ошибки.
   "pol.toolsDeprecated":
     "route-tools-deprecated: поле tools устарело и удалено в r34.4 " +
@@ -1246,9 +1266,8 @@ export const RU: Record<string, string> = {
     "маршрут «{route}» занят — повтори позже или выбери другой уровень",
   "cli.helperCancelled": "helper#{id} отменён",
   "cli.noHelper": "нет помощника {ref}",
-  "cli.helpRoleS": "ручная смена роли треда",
-  "cli.roleUsage":
-    "запуск: bb orchestrator role set <тред> none",
+  "cli.helpRoleS": "пакеты ролей и ручная роль: set, presets, list, show, new, validate, install, export, remove, doc",
+  "cli.roleUsage": "bb orchestrator role <set|presets|list|show|new|validate|install|export|remove|doc> … [--json]",
   "cli.roleSet": "роль {thread}: {role} (была {previous})",
   "tool.helper":
     "Запустить помощника — скрытый дочерний тред в ТВОЕЙ копии: одна ограниченная задача и отчёт. Задача в трекере не создаётся; помощник не коммитит, не пушит, не ветвится и не запускает субагентов.",

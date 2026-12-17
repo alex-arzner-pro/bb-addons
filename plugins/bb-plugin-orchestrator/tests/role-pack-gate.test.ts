@@ -12,6 +12,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, st
 import { join, relative } from "node:path";
 import {
   checkRolePackPin,
+  createGateGitRunner,
   defaultGateGitRunner,
   ROLE_PACK_GATE_STRIP_ENV,
   resolveRolePackTarget,
@@ -694,4 +695,54 @@ test("PLUG-539 (CR5) remote pull: a broken pin never requests the snapshot; git:
   assert.equal(store.get(row.id)?.result_sha, null);
   assert.equal(store.getRemoteEpoch("TST-7")?.last_pulled_sha, outside);
   db.close();
+});
+
+
+/** PLUG-540 (CR10): process-group timeout behavior — both event orderings. */
+async function pulseTimeoutCase(leaderWaits: boolean) {
+  const tmp = makeTempDir("role-gate-timeout");
+  const pulse = join(tmp, "pulse.txt");
+  const script = `( while :; do echo x >> "$1"; sleep 0.1; done ) & echo $! >&2; ${leaderWaits ? "wait" : "exit 0"}`;
+  const runner = createGateGitRunner({ timeoutMs: 300, command: "sh" });
+  const started = Date.now();
+  const result = await runner(["-c", script, "sh", pulse], { env: fixtureEnv() });
+  const elapsed = Date.now() - started;
+  assert.equal(result.timedOut, true);
+  assert.equal(result.status, null);
+  assert.ok(elapsed < 3_000, `timeout answer took ${elapsed} ms`);
+  const pidText = result.stderr.match(/^\s*(\d+)/m)?.[1];
+  assert.ok(pidText, `no child pid in stderr: ${result.stderr}`);
+  const pid = Number(pidText);
+  await new Promise((r) => setTimeout(r, 500));
+  const first = existsSync(pulse) ? statSync(pulse).size : 0;
+  await new Promise((r) => setTimeout(r, 1_000));
+  const second = existsSync(pulse) ? statSync(pulse).size : 0;
+  assert.equal(second, first, "the background transport child kept writing after the timeout");
+  let aliveNonZombie = false;
+  try {
+    process.kill(pid, 0);
+    const stat = existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, "utf8") : "";
+    const state = stat.split(/\s+/)[2];
+    aliveNonZombie = state !== "Z";
+  } catch {
+    aliveNonZombie = false;
+  }
+  assert.equal(aliveNonZombie, false, `pid ${pid} is still a live non-zombie process`);
+}
+
+test("PLUG-540 (CR10) leader exit before close still times out and kills the process group", { skip: process.platform === "win32" }, async () => {
+  await pulseTimeoutCase(false);
+});
+
+test("PLUG-540 (CR10) live leader times out once and kills the process group", { skip: process.platform === "win32" }, async () => {
+  await pulseTimeoutCase(true);
+});
+
+test("PLUG-540 (CR10) a normal close keeps the pre-timeout result shape", async () => {
+  const runner = createGateGitRunner({ timeoutMs: 5_000, command: "sh" });
+  const result = await runner(["-c", "echo out; echo err >&2; exit 3"], { env: fixtureEnv() });
+  assert.equal(result.status, 3);
+  assert.notEqual(result.timedOut, true);
+  assert.equal(result.stdout.toString("utf8"), "out\n");
+  assert.equal(result.stderr, "err\n");
 });

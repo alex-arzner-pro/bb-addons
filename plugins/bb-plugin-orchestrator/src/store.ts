@@ -1610,6 +1610,19 @@ export class DelegationStore {
     return this.db.transaction(fn)();
   }
 
+  private delegationRolePackColumnsPresent(): boolean {
+    const names = new Set(
+      (this.db.prepare(`PRAGMA table_info(delegations)`).all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    return [
+      "role_pack",
+      "role_pack_rev",
+      "role_pack_base_sha",
+      "role_pack_target_url",
+      "role_pack_target_branch",
+    ].every((name) => names.has(name));
+  }
+
   insert(input: {
     taskKey: string;
     taskId?: string;
@@ -1627,17 +1640,30 @@ export class DelegationStore {
     noCode?: boolean;
     /** §20.1 п.4: the attach spec JSON — `{"paths","from"}`. */
     attach?: string | null;
+    /** custom-roles §12.1 п.5: pinned role pack round (all five columns). */
+    rolePack?: {
+      packId: string;
+      rev: number;
+      baseSha: string;
+      targetUrl: string | null;
+      targetBranch: string | null;
+    } | null;
     /** Test helper: explicit creation timestamp */
     now?: number;
   }): DelegationRow {
     const now = input.now ?? Date.now();
+    const hasRolePackColumns = this.delegationRolePackColumnsPresent();
+    if (!hasRolePackColumns && input.rolePack) {
+      throw new Error("delegations role_pack columns are missing (migration 82)");
+    }
     const info = this.db
       .prepare(
         `INSERT INTO delegations (
           task_key, task_id, project_id, coordinator_thread_id, level, route,
           preset, provider, status, round, continue_from, explicit_route,
-          no_code, attach, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, ?, ?, ?, ?)`,
+          no_code, attach${hasRolePackColumns ? `, role_pack, role_pack_rev, role_pack_base_sha,
+          role_pack_target_url, role_pack_target_branch` : ""}, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, ?, ?${hasRolePackColumns ? ", ?, ?, ?, ?, ?" : ""}, ?, ?)`,
       )
       .run(
         normalizeTaskKey(input.taskKey),
@@ -1653,6 +1679,13 @@ export class DelegationStore {
         input.explicitRoute ? 1 : 0,
         input.noCode ? 1 : 0,
         input.attach ?? null,
+        ...(hasRolePackColumns ? [
+          input.rolePack?.packId ?? null,
+          input.rolePack?.rev ?? null,
+          input.rolePack?.baseSha ?? null,
+          input.rolePack?.targetUrl ?? null,
+          input.rolePack?.targetBranch ?? null,
+        ] : []),
         now,
         now,
       );
@@ -3630,13 +3663,16 @@ export class DelegationStore {
         ? attachReleaseRepoBinding(row.attach)?.project_id ??
           auditRelease.settings_project_id ?? auditRelease.project_id ?? row.project_id
         : next.projectId ?? row.project_id;
+      const hasRolePackColumns = this.delegationRolePackColumnsPresent();
       const info = this.db
         .prepare(
           `INSERT INTO delegations (
             task_key, task_id, project_id, coordinator_thread_id, level,
             route, preset, provider, status, reissue_of, round, continue_from,
-            explicit_route, no_code, attach, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            explicit_route, no_code, attach${hasRolePackColumns ? `, role_pack, role_pack_rev,
+            role_pack_base_sha, role_pack_target_url, role_pack_target_branch` : ""},
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, ?, ?, ?${hasRolePackColumns ? ", ?, ?, ?, ?, ?" : ""}, ?, ?)`,
         )
         .run(
           row.task_key,
@@ -3664,6 +3700,13 @@ export class DelegationStore {
           next.presetSnapshot
             ? withPresetSnapshot(row.attach, next.presetSnapshot, "policy")
             : withoutPresetSnapshot(row.attach),
+          ...(hasRolePackColumns ? [
+            row.role_pack ?? null,
+            row.role_pack_rev ?? null,
+            row.role_pack_base_sha ?? null,
+            row.role_pack_target_url ?? null,
+            row.role_pack_target_branch ?? null,
+          ] : []),
           now,
           now,
         );
@@ -4468,6 +4511,24 @@ export class DelegationStore {
           .join(",")}) ORDER BY pack_id, scope`,
       )
       .all(...scopes) as RolePackRow[];
+  }
+
+  /** All pack rows of the given scopes, active or not (CLI list/show). */
+  rolePacksInScopes(scopes: readonly string[]): RolePackRow[] {
+    if (scopes.length === 0) return [];
+    return this.db
+      .prepare(
+        `SELECT * FROM role_packs WHERE scope IN (${scopes.map(() => "?").join(",")})
+         ORDER BY pack_id, scope`,
+      )
+      .all(...scopes) as RolePackRow[];
+  }
+
+  /** All pack rows of one scope (CLI/global introspection). */
+  rolePacksAll(scope?: string): RolePackRow[] {
+    return scope === undefined
+      ? (this.db.prepare(`SELECT * FROM role_packs ORDER BY pack_id, scope`).all() as RolePackRow[])
+      : (this.db.prepare(`SELECT * FROM role_packs WHERE scope = ? ORDER BY pack_id, scope`).all(scope) as RolePackRow[]);
   }
 
   /** custom-roles §4 п.3: one `BEGIN IMMEDIATE` transaction — reuse the

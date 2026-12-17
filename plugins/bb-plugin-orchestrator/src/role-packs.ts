@@ -14,10 +14,11 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { fileURLToPath } from "node:url";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { OrchestratorError } from "./errors.js";
 import { createT, T_RU, type T } from "./i18n/index.js";
-import { ROLE_INSTRUCTIONS_MAX, ROLES, type RoleId } from "./roles.js";
+import { ROLE_INSTRUCTIONS_MAX, ROLES, roleForLevel, type RoleId } from "./roles.js";
 import type {
   DelegationStore,
   RolePackRevisionRow,
@@ -76,6 +77,11 @@ export const ROLE_PACK_ID_RE = /^[a-z][a-z0-9-]{1,47}$/;
 /** custom-roles §1 п.5: the selector token of a pack. */
 export const ROLE_PACK_TOKEN_RE = /^pack:[a-z][a-z0-9-]{1,47}$/;
 export type RolePackToken = `pack:${string}`;
+
+/** custom-roles §12.5: bundled reference presets, reachable from src and dist. */
+export const ROLE_PRESETS_DIR = fileURLToPath(new URL("../role-presets", import.meta.url));
+/** custom-roles §12.3: at most this many packs are advertised in one schema. */
+export const ROLE_PACK_ADVERT_MAX = 64;
 
 const DOC_FILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(md|txt)$/;
 const DEFAULT_LEVEL_RE = /^[a-z][a-z0-9-]{0,31}$/;
@@ -241,8 +247,47 @@ export function rolePackGlobError(glob: unknown): string | null {
     if (s === "." || s === "..") return "segments . and .. are not allowed";
     if (s.includes("**") && s !== "**") return "** must be a whole segment";
   }
-  if (segs[0] === "*" || segs[0] === "**") return "the first segment cannot be * or **";
-  if (globReachesProtected(segs)) return "matches .bb/orchestrator/roles/";
+  // (a) the exact first segment `*` is never anchored; leading `**`
+  // segments are allowed only when the remainder carries an anchor.
+  if (segs[0] === "*") return "the first segment cannot be *";
+  let leading = 0;
+  while (leading < segs.length && segs[leading] === "**") leading++;
+  const rest = segs.slice(leading);
+  // (b) an anchor is a literal segment (no `*`) or a filename marker
+  // `.<word>.` in the final segment of the remainder (`*.test.*`).
+  const final = rest[rest.length - 1] ?? "";
+  const hasLiteral = rest.some((seg) => seg !== "**" && !seg.includes("*"));
+  const hasNameMarker = /\.[A-Za-z0-9_-]{2,32}\./.test(final);
+  if (rest.length === 0 || (!hasLiteral && !hasNameMarker)) {
+    return "glob has no literal or filename anchor";
+  }
+  // (c) the protected role directory stays closed. Without a leading
+  // `**` the historical root check applies unchanged; with one, the
+  // remainder must not reach any protected suffix (`.bb/orchestrator/roles`,
+  // `orchestrator/roles`, `roles`) — the leading `**` itself already
+  // accounts for the missing prefix.
+  if (leading === 0) {
+    if (globReachesProtected(segs)) return "matches .bb/orchestrator/roles/";
+  } else {
+    const tails = [
+      PROTECTED_SEGMENTS,
+      PROTECTED_SEGMENTS.slice(1),
+      PROTECTED_SEGMENTS.slice(2),
+    ];
+    const reachesTail = (tail: readonly string[]): boolean => {
+      const go = (i: number, j: number): boolean => {
+        if (j === tail.length) return true;
+        if (i === rest.length) return false;
+        const g = rest[i]!;
+        if (g === "**") return go(i + 1, j) || go(i, j + 1);
+        return segmentRegex(g.normalize("NFC").toLowerCase(), "i").test(tail[j]!)
+          ? go(i + 1, j + 1)
+          : false;
+      };
+      return go(0, 0);
+    };
+    if (tails.some(reachesTail)) return "matches .bb/orchestrator/roles/";
+  }
   return null;
 }
 
@@ -600,6 +645,73 @@ export async function validateRolePackDir(
   return compileRolePackFiles(entries, { scope, dirName: basename(dir), t });
 }
 
+
+/** custom-roles §12.1 п.2: bare `id` and `pack:<id>` both normalize to
+ * the id; every syntax failure is the delegation-time `role-pack-not-found`. */
+export function normalizeRolePackArg(value: string): string {
+  const raw = value.trim();
+  const id = raw.startsWith("pack:") ? raw.slice("pack:".length) : raw;
+  if (!ROLE_PACK_ID_RE.test(id) || RESERVED_ROLE_IDS.includes(id)) {
+    throw new OrchestratorError(
+      "role-pack-not-found",
+      `role pack "${value}" was not found`,
+      "built-in roles are selected by the level; --role is only for packs — see bb orchestrator role list",
+    );
+  }
+  return id;
+}
+
+/** custom-roles §12.4: canonical manifest of an exported revision. */
+export function renderRolePackManifest(rev: RolePackRevisionRow): string {
+  const obj: Record<string, unknown> = {
+    id: rev.pack_id,
+    name: rev.name,
+    description: rev.description,
+    extends: rev.extends,
+    ...(rev.default_level ? { defaultLevel: rev.default_level } : {}),
+    git: rev.git_mode,
+    ...(rev.git_mode === "paths" ? { allowedPaths: parseJsonStringArray(rev.allowed_paths_json) } : {}),
+    tools: parseJsonStringArray(rev.tools_json),
+  };
+  return `---
+${stringifyYaml(obj).trimEnd()}
+---
+
+${rev.body_markdown}
+`;
+}
+
+/** custom-roles §12.3 п.3: active delegable packs visible in a project. */
+export function delegableRolePacks(
+  store: Pick<DelegationStore, "activeRolePacks" | "rolePackRevision">,
+  policy: { levels: Record<string, { role?: string }> } | null | undefined,
+  projectId: string | null | undefined,
+  max = ROLE_PACK_ADVERT_MAX,
+): Array<ResolvedRolePack & { level: string }> {
+  if (!policy) return [];
+  const out: Array<ResolvedRolePack & { level: string }> = [];
+  for (const pack of listResolvedRolePacks(store, projectId)) {
+    if (pack.extends === "orchestrator") continue;
+    const rev = store.rolePackRevision(pack.revId);
+    const preferred = rev?.default_level;
+    let level: string | undefined;
+    if (
+      preferred &&
+      preferred !== "release-audit" &&
+      Object.prototype.hasOwnProperty.call(policy.levels, preferred) &&
+      roleForLevel(preferred, policy as never) === pack.extends
+    ) {
+      level = preferred;
+    } else {
+      level = Object.keys(policy.levels).find(
+        (name) => name !== "release-audit" && roleForLevel(name, policy as never) === pack.extends,
+      );
+    }
+    if (level) out.push({ ...pack, level });
+  }
+  return out.sort((a, b) => cmpCodePoints(a.packId, b.packId)).slice(0, max);
+}
+
 // ── Instruction composition (custom-roles §5) ───────────────────────
 
 const AUTO_ARCHETYPES = new Set(["orchestrator", "architect"]);
@@ -739,7 +851,7 @@ export function listResolvedRolePacks(
 }
 
 export interface RolePackReference {
-  kind: "delegation" | "pending-role" | "default-role" | "thread-role";
+  kind: "delegation" | "pending-role" | "default-role" | "thread-role" | "policy-level";
   ref: string;
 }
 
@@ -753,6 +865,8 @@ export function deactivateRolePack(
     isThreadLive?: (threadId: string) => boolean;
     /** Global `defaultRole` and `projectConfigs.<proj>.defaultRole`. */
     defaultRoles?: { global?: string | null; projects?: Record<string, string | null | undefined> };
+    /** custom-roles §12.2 п.3: level → pack id, global and per project. */
+    policyRolePacks?: { global?: Record<string, string>; projects?: Record<string, Record<string, string>> };
     now?: number;
   } = {},
 ): { ok: true; refs: RolePackReference[] } {
@@ -778,6 +892,20 @@ export function deactivateRolePack(
     }
     if (scope !== "*" && dr.global === token && !(dr.projects ?? {})[scope]) {
       refs.push({ kind: "default-role", ref: "defaultRole" });
+    }
+  }
+  const pr = opts.policyRolePacks;
+  if (pr) {
+    for (const [level, id] of Object.entries(pr.global ?? {})) {
+      if (id === packId && scope === "*") refs.push({ kind: "policy-level", ref: `*:${level}` });
+    }
+    for (const [proj, levels] of Object.entries(pr.projects ?? {})) {
+      for (const [level, id] of Object.entries(levels ?? {})) {
+        if (id !== packId) continue;
+        if (scope === proj || (scope === "*" && !store.rolePackRow(proj, packId))) {
+          refs.push({ kind: "policy-level", ref: `${proj}:${level}` });
+        }
+      }
     }
   }
   for (const r of rows.threadRoles) {

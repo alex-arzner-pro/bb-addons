@@ -61,6 +61,7 @@ import {
 } from "./store.js";
 import type { ResolvedProject } from "./release-config.js";
 import {
+  effectiveRoleId,
   isCoordinator,
   isR33NewThread,
   type ExecutorProbes,
@@ -135,6 +136,13 @@ import {
   type PrepareRemoteDelegationResult,
 } from "./remote-delegate.js";
 import { SHA40_RE, sha256Hex } from "./worker-pool-contract.js";
+import {
+  normalizeRolePackArg,
+  resolveRolePack,
+  type ResolvedRolePack,
+} from "./role-packs.js";
+import { resolveRolePackTarget } from "./role-pack-gate.js";
+import type { RolePackRevisionRow } from "./store.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
 import {
   collectTaskDiffs,
@@ -236,7 +244,11 @@ export async function resolveSpecAmendBase(
 
 export interface DelegateParams {
   taskKey: string;
-  level: string;
+  level?: string;
+  /** custom-roles §12.1: bare pack id or `pack:<id>`. */
+  role?: string;
+  /** custom-roles §12.1 п.4: a plan computed once by the server handler. */
+  plan?: DelegatePlan;
   route?: string;
   /** §2.3: a one-off existing preset, dispatched outside the policy
    * routes. Mutually exclusive with `route`. */
@@ -257,7 +269,7 @@ export interface DelegateParams {
   kind?: string;
   baseSha?: string;
   headSha?: string;
-  projectId?: string;
+  projectId?: string | null;
   /** §33.0 п.3 / Zero-Leak §5.2: `--privacy <normal|strict>` (default normal). */
   privacy?: ZeroLeakPrivacy;
 }
@@ -283,6 +295,8 @@ export interface DelegateResult {
   skipped?: { route: string; reason: string }[];
   /** §33.0 п.4: how the admitted route runs (`snapshot-sandbox` for public). */
   executionMode?: ZeroLeakExecutionMode;
+  /** custom-roles §12.1 п.10: the pinned pack, when this round has one. */
+  rolePack?: { packId: string; rev: number; scope: string };
 }
 
 interface DispatchResponse {
@@ -413,6 +427,9 @@ export interface DelegateDeps {
   loadPolicyForProject?(
     projectId: string | null | undefined,
   ): Promise<ProjectPolicyLoad>;
+  /** custom-roles §12.1: canonical task project lookup (server passes it
+   * only for calls with an explicit role pack). */
+  taskProjectOf?(taskKey: string): Promise<string | null | undefined>;
   /** §41.7: optional sync per-project policy lookup for cross-project quota accounting. */
   policyForProject?(projectId: string | null | undefined): Policy | null;
   probes: ExecutorProbes;
@@ -919,41 +936,169 @@ async function refuseOnEmptyOrigin(
   }
 }
 
-export async function runDelegate(
-  params: DelegateParams,
-  deps: DelegateDeps,
-): Promise<DelegateResult> {
-  const t = deps.t ?? T_RU;
-  const { store, bbCli } = deps;
+export type DelegateRolePack = ResolvedRolePack & {
+  revision: RolePackRevisionRow;
+};
 
-  await requireServerMetadataContracts(deps.serverCapabilities);
+export interface DelegatePlan {
+  taskKey: string;
+  projectId: string | null;
+  linkedTaskProjectId: string;
+  load: PolicyLoad & Partial<ProjectPolicyLoad>;
+  policy: Policy;
+  level: string;
+  levelNote?: string;
+  pack: DelegateRolePack | null;
+  packSource: "flag" | "policy" | null;
+}
 
-  // Caller gate (§4): only a coordinator may delegate, even from a CLI shell
-  // running inside an executor thread. §19.3: a thread with the explicit
-  // `none` role — or a NEW thread the r33 hook saw but could not assign —
-  // gets the stable `no-role` code instead of `not-a-coordinator`.
-  if (!isCoordinator(params.caller, deps.probes)) {
-    const recorded = deps.probes.roleByThreadId?.(params.caller.threadId);
-    if (
-      recorded === NO_ROLE ||
-      (recorded === undefined &&
-        isR33NewThread(params.caller, deps.probes))
-    ) {
-      throw new OrchestratorError(
-        "no-role",
-        `thread ${params.caller.threadId} has no orchestrator role`,
-        "a role is assigned on the thread's first message — or pick one in the new-chat window",
-      );
-    }
+/** custom-roles §12.1 п.4 шаг 2а: the caller-authority check without the
+ * legacy lazy `none` write. Same refusal codes/texts as runDelegate r1.0. */
+export function assertCallerMayDelegate(
+  caller: ThreadFacts,
+  probes: ExecutorProbes,
+  t: T = T_RU,
+): void {
+  const cleanProbes: ExecutorProbes = { ...probes, writeRole: undefined };
+  if (isCoordinator(caller, cleanProbes)) return;
+  const effective = effectiveRoleId(caller, cleanProbes);
+  if (
+    effective === NO_ROLE ||
+    (effective === undefined && isR33NewThread(caller, cleanProbes))
+  ) {
     throw new OrchestratorError(
-      "not-a-coordinator",
-      t("del.notCoordinator", { threadId: params.caller.threadId }),
-      t("del.notCoordinatorHint"),
+      "no-role",
+      `thread ${caller.threadId} has no orchestrator role`,
+      "a role is assigned on the thread's first message — or pick one in the new-chat window",
     );
   }
+  throw new OrchestratorError(
+    "not-a-coordinator",
+    t("del.notCoordinator", { threadId: caller.threadId }),
+    t("del.notCoordinatorHint"),
+  );
+}
 
-  // §4 input: a task ULID resolves to its key before every check, so the
-  // dedup index works on one canonical form.
+function resolvePinnedPack(
+  store: DelegationStore,
+  packId: string,
+  projectId: string | null,
+  hint: string,
+): DelegateRolePack {
+  const normalized = normalizeRolePackArg(packId);
+  const found = resolveRolePack(store, normalized, projectId);
+  const revision = found ? store.rolePackRevision(found.revId) : undefined;
+  if (!found || !revision) {
+    throw new OrchestratorError(
+      "role-pack-not-found",
+      `role pack "${packId}" was not found`,
+      hint,
+    );
+  }
+  if (found.extends === "orchestrator") {
+    throw new OrchestratorError(
+      "role-cannot-be-delegated",
+      `role pack "${found.packId}" extends orchestrator and cannot be delegated`,
+      "choose a pack extending executor, auditor, researcher or architect",
+    );
+  }
+  return { ...found, revision };
+}
+
+const levelMismatch = (level: string, levelRoleId: string, ext: string): OrchestratorError =>
+  new OrchestratorError(
+    "role-level-mismatch",
+    `role-level-mismatch: level "${level}" has role "${levelRoleId}", but the pack extends "${ext}"`,
+    "choose a level whose role matches the pack archetype",
+  );
+
+/** custom-roles §12.1 п.3 steps 5–9 over already loaded inputs. */
+export function resolveDelegateRolePack(input: {
+  store: DelegationStore;
+  policy: Policy;
+  projectId: string | null;
+  level?: string;
+  role?: string;
+  reviewMap: (level: string) => { level: string; note?: string };
+}): {
+  level: string;
+  levelNote?: string;
+  pack: DelegateRolePack | null;
+  packSource: "flag" | "policy" | null;
+} {
+  const { store, policy, projectId } = input;
+  let pack: DelegateRolePack | null = null;
+  let packSource: "flag" | "policy" | null = null;
+  if (input.role !== undefined) {
+    pack = resolvePinnedPack(
+      store,
+      input.role,
+      projectId,
+      "see bb orchestrator role list",
+    );
+    packSource = "flag";
+  }
+  let sourceLevel = input.level;
+  if (!sourceLevel) {
+    if (!pack) {
+      throw new OrchestratorError("invalid-arguments", T_RU("cli.delegateUsage"));
+    }
+    const preferred = pack.revision.default_level;
+    if (preferred && Object.prototype.hasOwnProperty.call(policy.levels, preferred)) {
+      sourceLevel = preferred;
+    } else {
+      sourceLevel = Object.keys(policy.levels).find(
+        (name) => name !== "release-audit" && roleForLevel(name, policy) === pack!.extends,
+      );
+    }
+    if (!sourceLevel) {
+      throw new OrchestratorError(
+        "role-no-matching-level",
+        `role-no-matching-level: no policy level except release-audit matches archetype "${pack.extends}"`,
+        "pass --level explicitly or add a matching level to the policy",
+      );
+    }
+  }
+  const mapped = input.reviewMap(sourceLevel);
+  const finalLevel = mapped.level;
+  if (!pack) {
+    const policyPack = policy.levels[finalLevel]?.rolePack;
+    if (policyPack) {
+      pack = resolvePinnedPack(
+        store,
+        policyPack,
+        projectId,
+        `fix policy.levels.${finalLevel}.rolePack or install the pack`,
+      );
+      packSource = "policy";
+    }
+  }
+  if (!pack) {
+    return { level: finalLevel, levelNote: mapped.note, pack: null, packSource: null };
+  }
+  if (finalLevel === "release-audit") throw levelMismatch(finalLevel, "release-auditor", pack.extends);
+  if (!Object.prototype.hasOwnProperty.call(policy.levels, finalLevel)) {
+    throw new OrchestratorError(
+      "unknown-level",
+      `level "${finalLevel}" is not in the policy`,
+      `levels: ${Object.keys(policy.levels).join(", ")}`,
+    );
+  }
+  const actual = roleForLevel(finalLevel, policy);
+  if (actual !== pack.extends) throw levelMismatch(finalLevel, actual, pack.extends);
+  return { level: finalLevel, levelNote: mapped.note, pack, packSource };
+}
+
+/** custom-roles §12.1 п.3: canonical task → project → policy → pack/level. */
+export async function resolveDelegatePlan(
+  params: DelegateParams,
+  deps: DelegateDeps,
+): Promise<DelegatePlan> {
+  const t = deps.t ?? T_RU;
+  const { store, bbCli } = deps;
+  if (!params.level && !params.role) {
+    throw new OrchestratorError("invalid-arguments", t("cli.delegateUsage"));
+  }
   let taskKey = params.taskKey.trim();
   if (!TASK_KEY_RE.test(taskKey)) {
     const shown = await runJson<{ task?: { key?: string; id?: string } }>(
@@ -975,42 +1120,41 @@ export async function runDelegate(
   }
   taskKey = taskKey.toUpperCase();
 
-  let linkedTaskProjectId = "";
-  let effectiveProjectId: string | null =
-    params.projectId ?? params.caller.projectId ?? null;
-  let load: PolicyLoad & Partial<ProjectPolicyLoad>;
-  if (deps.loadPolicyForProject) {
-    // §33.0 п.3а + §41.6 п.1: resolve the task's canonical project BEFORE
-    // loading its effective policy so nested/cross-project tasks use their own layer.
+  const roleOrder = params.role !== undefined;
+  let linkedTaskProjectId = roleOrder ? await readLinkedTaskProjectId(bbCli, taskKey) : "";
+  const taskProject = roleOrder ? await deps.taskProjectOf?.(taskKey) : undefined;
+  const projectChain = (linked: string | null) =>
+    params.projectId ??
+    taskProject ??
+    store.getTask(taskKey)?.project_id ??
+    store.activeByTaskKey(taskKey)?.project_id ??
+    (linked || null) ??
+    store.delegationsByTask(taskKey).find((r) => r.project_id)?.project_id ??
+    params.caller.projectId ??
+    null;
+  let projectId = projectChain(linkedTaskProjectId || null);
+  let load = deps.loadPolicyForProject
+    ? await deps.loadPolicyForProject(projectId)
+    : await deps.loadPolicy();
+  let policy = load.policy;
+  if (!policy) throw policyLoadRefusalError(load, t);
+  if (!roleOrder) {
+    // Calls without `--role` keep the r1.0 refusal order: an invalid policy is
+    // reported before any tracker read. Once the policy is known valid, finish
+    // the project chain and reload the per-project policy when it differs.
     linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
-    const preTaskRow = store.getTask(taskKey);
-    effectiveProjectId =
-      params.projectId ??
-      preTaskRow?.project_id ??
-      store.activeByTaskKey(taskKey)?.project_id ??
-      (linkedTaskProjectId || null) ??
-      store.delegationsByTask(taskKey).find((r) => r.project_id)?.project_id ??
-      params.caller.projectId ??
-      null;
-    load = await deps.loadPolicyForProject(effectiveProjectId);
-  } else {
-    load = await deps.loadPolicy();
+    const finalProjectId = projectChain(linkedTaskProjectId || null);
+    if (finalProjectId !== projectId) {
+      projectId = finalProjectId;
+      load = deps.loadPolicyForProject
+        ? await deps.loadPolicyForProject(projectId)
+        : await deps.loadPolicy();
+      policy = load.policy;
+      if (!policy) throw policyLoadRefusalError(load, t);
+    } else {
+      projectId = finalProjectId;
+    }
   }
-  const policy = load.policy;
-  if (!policy) {
-    throw policyLoadRefusalError(load, t);
-  }
-
-  // §33.0 п.3а: the admission project is the task's linked bb project,
-  // resolved BEFORE pickRoute/store.insert. A failed/unlinked read is
-  // fail-closed for public routes (`projectId = ""`) and is never
-  // replaced by the coordinator's project.
-  if (!deps.loadPolicyForProject) {
-    linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
-  }
-
-  // §2.3: --route and --preset pick different kinds of destinations —
-  // together the call is ambiguous.
   if (params.route && params.preset) {
     throw new OrchestratorError(
       "incompatible-flags",
@@ -1018,34 +1162,133 @@ export async function runDelegate(
       t("del.routePresetHint"),
     );
   }
-
-  // §2.3 reviewByLevel: bare `--level review` resolves to the auditor
-  // level mapped from the latest executor delegation's complexity —
-  // explicit levels, --route and --preset keep the caller's choice.
-  let level = params.level;
-  let levelNote: string | undefined;
-  if (
-    level === "review" &&
-    policy.reviewByLevel &&
-    !params.route &&
-    !params.preset
-  ) {
-    // §2.3 (PLUG-182): the LATEST executor-role delegation decides —
-    // mapped or not; a level missing from the map falls back to `review`.
-    const latestExec = store
-      .delegationsByTask(taskKey)
-      .find((r) => roleForLevel(r.level, policy) === "executor");
-    if (latestExec) {
-      const mapped = policy.reviewByLevel[latestExec.level] ?? "review";
-      if (mapped !== "review") {
-        levelNote = t("del.levelNote", {
-          mapped,
-          level: latestExec.level,
-        });
+  const reviewMap = (source: string): { level: string; note?: string } => {
+    let level = source;
+    let note: string | undefined;
+    if (level === "review" && policy.reviewByLevel && !params.route && !params.preset) {
+      const latestExec = store
+        .delegationsByTask(taskKey)
+        .find((r) => roleForLevel(r.level, policy) === "executor");
+      if (latestExec) {
+        const mapped = policy.reviewByLevel[latestExec.level] ?? "review";
+        if (mapped !== "review") {
+          note = t("del.levelNote", { mapped, level: latestExec.level });
+        }
+        level = mapped;
       }
-      level = mapped;
+    }
+    return { level, note };
+  };
+  const rp = resolveDelegateRolePack({
+    store,
+    policy,
+    projectId,
+    level: params.level,
+    role: params.role,
+    reviewMap,
+  });
+  return {
+    taskKey,
+    projectId,
+    linkedTaskProjectId,
+    load,
+    policy,
+    level: rp.level,
+    levelNote: rp.levelNote,
+    pack: rp.pack,
+    packSource: rp.packSource,
+  };
+}
+
+/** custom-roles §12.1 п.5: resolve the immutable round anchor and trusted
+ * target before inserting the delegation row. */
+export async function resolveRolePackPin(input: {
+  pack: DelegateRolePack;
+  projectId: string | null;
+  from?: string | null;
+  baseBranch?: string | null;
+}, deps: Pick<DelegateDeps, "cmd" | "repoRoot" | "bbCli">): Promise<{
+  packId: string;
+  rev: number;
+  baseSha: string;
+  targetUrl: string | null;
+  targetBranch: string | null;
+}> {
+  const fail = (): never => {
+    throw new OrchestratorError(
+      "role-pack-base-unresolved",
+      `role-pack-base-unresolved: cannot resolve the immutable base commit for pack "${input.pack.packId}"`,
+      "ensure the repository and the start commit exist, then retry the delegation",
+    );
+  };
+  if (!deps.cmd || !deps.repoRoot) fail();
+  const pinCmd = deps.cmd;
+  const pinRepoRoot = deps.repoRoot as string;
+  let ref = input.from ?? undefined;
+  if (!ref) {
+    try {
+      ref = await resolveExecutorBaseSha({
+        cmd: pinCmd,
+        repoRoot: pinRepoRoot,
+        baseBranch: input.baseBranch ?? "main",
+      });
+    } catch {
+      fail();
     }
   }
+  if (!ref) fail();
+  let sha = "";
+  try {
+    const r = await deps.cmd!.run(
+      "git",
+      ["rev-parse", "--verify", `${ref}^{commit}`],
+      { cwd: pinRepoRoot, timeoutMs: 30_000 },
+    );
+    sha = r.stdout.trim();
+    if (r.exitCode !== 0 || r.timedOut || !/^[0-9a-f]{40}$/i.test(sha)) fail();
+  } catch {
+    fail();
+  }
+  const target = await resolveRolePackTarget(
+    { projectId: input.projectId, baseBranch: input.baseBranch ?? "main" },
+    { bbCli: deps.bbCli },
+  );
+  return {
+    packId: input.pack.packId,
+    rev: input.pack.revId,
+    baseSha: sha,
+    targetUrl: target.url,
+    targetBranch: target.branch,
+  };
+}
+
+export async function runDelegate(
+  params: DelegateParams,
+  deps: DelegateDeps,
+): Promise<DelegateResult> {
+  const t = deps.t ?? T_RU;
+  const { store, bbCli } = deps;
+
+  await requireServerMetadataContracts(deps.serverCapabilities);
+
+  // Caller gate (§4): the legacy lazy correction still happens here for
+  // calls that entered runDelegate directly (without a server-side plan);
+  // the authority check itself is the pure Wave-2 function.
+  effectiveRoleId(params.caller, deps.probes);
+  assertCallerMayDelegate(params.caller, deps.probes, t);
+
+  // custom-roles §12.1: one plan per dispatch. Server handlers pass the
+  // plan they already authorized and graph-checked; direct/legacy callers
+  // compute it here in exactly the same order as r1.0.
+  const delegatePlan = params.plan ?? (await resolveDelegatePlan(params, deps));
+  const taskKey = delegatePlan.taskKey;
+  const linkedTaskProjectId = delegatePlan.linkedTaskProjectId;
+  const effectiveProjectId: string | null = delegatePlan.projectId;
+  const load = delegatePlan.load;
+  const policy = delegatePlan.policy;
+  const level = delegatePlan.level;
+  const levelNote = delegatePlan.levelNote;
+  const delegateRolePack = delegatePlan.pack;
 
   // §17.3 (мелко 3): the release pipeline alone assigns `release-audit`
   // — a coordinator must not mint a release auditor by hand.
@@ -1127,7 +1370,7 @@ export async function runDelegate(
   const sandbox = await sandboxAdmission(store, policy, { now: deps.now });
 
   const held = store.heldGroups(Date.now(), sandbox.holdScope);
-  const role = roleForLevel(level, policy);
+  const role = delegateRolePack?.extends ?? roleForLevel(level, policy);
   let taskRow = store.getTask?.(taskKey);
 
   // §37.2: an empty `origin` refuses `remote-empty` for EVERY role
@@ -1993,6 +2236,27 @@ export async function runDelegate(
     Object.keys(specOnlyAttach).length > 0 || Object.keys(attachSpecBody).length > 0
       ? { ...specOnlyAttach, ...attachSpecBody }
       : {};
+  const rolePackBaseBranch = delegateRolePack
+    ? (await resolvePresetBaseBranch(params.preset ?? route.preset, {
+        bbCli: deps.bbCli,
+        policy,
+        presetDetails: (policy as { presetDetails?: ReadonlyMap<string, { baseBranch?: string | null }> }).presetDetails,
+      })) ??
+      ((deps.project as { baseBranch?: string } | null | undefined)?.baseBranch) ??
+      ((policy as { baseBranch?: string }).baseBranch) ??
+      "main"
+    : null;
+  const rolePackPin = delegateRolePack
+    ? await resolveRolePackPin(
+        {
+          pack: delegateRolePack,
+          projectId: taskProjectId ?? effectiveProjectId,
+          from: params.from ?? effectiveContinueFrom,
+          baseBranch: rolePackBaseBranch ?? "main",
+        },
+        deps,
+      )
+    : null;
   try {
     row = store.insert({
       taskKey,
@@ -2006,6 +2270,7 @@ export async function runDelegate(
       continueFrom: effectiveContinueFrom,
       explicitRoute: params.route !== undefined || params.preset !== undefined,
       noCode: effectiveNoCode,
+      rolePack: rolePackPin,
       // §20.1 п.4: the attach spec survives onto the row — a reissue
       // lists the same `--attach` paths in the seed prompt. §33.0/§7:
       // the verified preset snapshot rides beside it for the deferred
@@ -2061,7 +2326,7 @@ export async function runDelegate(
         commentOnRefusal: true,
         from: params.from,
         specBeforeCode: params.specBeforeCode,
-        immutableBaseSha: executorBaseSha,
+        immutableBaseSha: rolePackPin?.baseSha ?? executorBaseSha,
         coordinatorProjectId: params.caller.projectId ?? null,
       },
       {
@@ -2131,6 +2396,9 @@ export async function runDelegate(
     status: res.status,
     setupErrors: res.setupErrors,
     baseUnchecked: res.baseUnchecked,
+    ...(delegateRolePack
+      ? { rolePack: { packId: delegateRolePack.packId, rev: delegateRolePack.revId, scope: delegateRolePack.scope } }
+      : {}),
     ...(launchedMode(store, row.id, res, executionMode) === "snapshot-sandbox"
       ? { executionMode: "snapshot-sandbox" as const }
       : {}),
@@ -2271,7 +2539,12 @@ export async function dispatchToRoute(
       : deps.loadCurrentPolicy
         ? await deps.loadCurrentPolicy()
         : deps.policy?.() ?? null;
-  const role = roleForLevel(row.level, policy);
+  const rowRoleBinding = delegationRoleBinding(row, policy, (rev) => store.rolePackRevision(rev));
+  const role = rowRoleBinding.role;
+  const rowRolePackRev = row.role_pack_rev != null ? store.rolePackRevision(row.role_pack_rev) : undefined;
+  if (row.role_pack_base_sha && SHA40_RE.test(row.role_pack_base_sha)) {
+    opts.immutableBaseSha = row.role_pack_base_sha;
+  }
   const policyRoute = row.route.startsWith("preset:")
     ? undefined
     : findRoute(policy, row.route);
@@ -2617,29 +2890,31 @@ export async function dispatchToRoute(
       ]
         .filter(Boolean)
         .join("\n\n") || undefined;
-    instructions = mergeDispatchInstructions(
-      role === "researcher" || role === "architect"
-        ? undefined
-        : deps.gitInstructions?.(rowProjectId),
-      extra,
-      row.continue_from && role !== "researcher"
-        ? role === "auditor" || role === "architect"
-          ? reviewRoundLine(
-              row.continue_from,
-              resultRef?.branch,
-              resultRef?.round,
-              t,
-            )
-          : roundSection(
-              row.round,
-              row.continue_from,
-              resultRef?.branch,
-              t,
-            )
-        : undefined,
-      row.no_code === 1,
-      t,
-    );
+    instructions = rowRolePackRev?.git_mode === "none"
+      ? mergeDispatchInstructions(undefined, extra, t("del.rolePackNoGit"), row.no_code === 1, t)
+      : mergeDispatchInstructions(
+        role === "researcher" || role === "architect"
+          ? undefined
+          : deps.gitInstructions?.(rowProjectId),
+        extra,
+        row.continue_from && role !== "researcher"
+          ? role === "auditor" || role === "architect"
+            ? reviewRoundLine(
+                row.continue_from,
+                resultRef?.branch,
+                resultRef?.round,
+                t,
+              )
+            : roundSection(
+                row.round,
+                row.continue_from,
+                resultRef?.branch,
+                t,
+              )
+          : undefined,
+        row.no_code === 1,
+        t,
+      );
   }
   const innerOpts: DispatchOpts = {
     ...opts,
@@ -3550,7 +3825,7 @@ async function dispatchViaSpawn(
         workspace: {
           type: "managed-worktree",
           baseBranch:
-            opts.immutableBaseSha && row.round === 1 && !opts.from
+            opts.immutableBaseSha && (row.role_pack_base_sha === opts.immutableBaseSha || (row.round === 1 && !opts.from))
               ? { kind: "named", name: opts.immutableBaseSha }
               : base.kind === "skip"
                 ? p!.baseBranch

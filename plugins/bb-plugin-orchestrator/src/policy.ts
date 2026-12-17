@@ -71,6 +71,8 @@ export interface PolicyLevel {
   /** §2.3: `auditor` marks a review level; default `executor`, except a
    * level named `review` which stays `auditor` as before. */
   role?: LevelRole;
+  /** custom-roles §12.2: bare id of the role pack bound to this level. */
+  rolePack?: string;
   chain: string[];
   autoFallback?: boolean;
 }
@@ -571,6 +573,16 @@ export function parsePolicy(
       ) {
         err(`${path}.role`, t("pol.roleEnum"));
       }
+      if (value.rolePack !== undefined) {
+        if (
+          typeof value.rolePack !== "string" ||
+          !/^[a-z][a-z0-9-]{1,47}$/.test(value.rolePack)
+        ) {
+          err(`${path}.rolePack`, t("pol.rolePackId"));
+        } else if (name === "release-audit") {
+          err(`${path}.rolePack`, t("pol.rolePackReleaseAudit"));
+        }
+      }
       let chain: string[] = [];
       if (!Array.isArray(value.chain) || value.chain.length === 0) {
         err(`${path}.chain`, t("pol.chainReq"));
@@ -604,6 +616,7 @@ export function parsePolicy(
         value.role === "spec"
           ? { role: value.role }
           : {}),
+        ...(typeof value.rolePack === "string" ? { rolePack: value.rolePack } : {}),
         chain,
         ...(typeof value.autoFallback === "boolean"
           ? { autoFallback: value.autoFallback }
