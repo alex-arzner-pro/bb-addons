@@ -175,7 +175,7 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   release row (`settings_project_id`); any resolver error refuses
   (`release-settings-unknown` / `release-settings-ambiguous`). Test
   fixtures for leak paths live in `tests/fixtures/leak-samples.ts`
-  (listed in `leaks.allow`), negative samples use `/home/example/`.
+  (listed in `leaks.allow`), including samples that exercise home-directory detection.
   **Deterministic outcome (§2 r10):** one release at a time per
   repository+target (guarded by the release row's `repo_root`), one
   outcome line per release — success, post-check findings and the
@@ -227,13 +227,14 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   `bb orchestrator reconcile` runs a pass immediately.
 - **CLI**: `delegate`, `status`, `show`, `cancel`, `merge`, `policy show|validate`,
   `instructions`, `reconcile`, `release`, `janitor`, `hooks-dir`, `helper`,
-  `role set`, `kb`.
+  `role` (assignment and pack management), `kb`.
 
 ## Roles
 
 Built-in roles (§13.1, r33 §19/§21): `orchestrator` (the only one with
 `delegates: true`), `executor`, `auditor`, `release-auditor`,
-`researcher` (internet research without project files — §21), `helper`
+`researcher` (internet research without project files — §21), `architect`
+(architecture and contracts — §30), `helper`
 (the worker a plugin launch creates — never pickable), and `none` — an
 explicit "no plugin" verdict: no tools, no skills, no instructions, no
 coordinator fallback. A role is its instruction text plus the plugin
@@ -250,11 +251,11 @@ tools and skills the thread may use.
   with `source = "owner"`, refreshes the `pluginMetadata.role` badge,
   and journals `role.manual` — it takes effect on the thread's NEXT
   turn (`configure` re-reads the role every turn); the running turn is
-  not interrupted. There are no participation restrictions: the owner
-  may re-role a thread that runs delegations or helpers — a thread
-  that became `orchestrator` may `delegate`/`merge`/`release`, even
-  delegations another coordinator authored (merge/release check the
-  caller's role, not `coordinator_thread_id`).
+  not interrupted. The owner may change the role of a thread that runs
+  delegations or helpers. The `orchestrator` role is available only to
+  root threads that are neither delegated threads nor helpers. A thread
+  with that role may `delegate`/`merge`/`release`, including work another
+  coordinator delegated.
 - **Decision**: the `message.dispatch` hook decides the role once, on the
   thread's first message, and writes it to `thread_roles` — the source of
   truth (`pluginMetadata.role` is display-only). A CLI thread without a
@@ -262,20 +263,95 @@ tools and skills the thread may use.
   Threads older than the r33 migration fall back to the §3 criterion:
   no parent and no executor markers → coordinator; newer threads without
   a recorded role are `none` (a journal warning names the hole).
-- **Manual role**: the owner changes the role in the thread window
-  (§25 — see Picker). From the CLI, `bb orchestrator role set <thread>
-  none` is the ONLY manual change (§19.4) — every other target refuses
-  `role-not-allowed`; an agent never promotes a role (the `setThreadRole`
-  RPC is technically reachable, so every change lands in `role.manual`
-  with its actor and the role texts forbid calling it). A helper
-  thread's role cannot be touched, active work refuses `role-active`,
-  and the demotion clears the `pluginMetadata.role` badge.
+- **Manual role**. The owner can change a role in the thread window (§25)
+  or use `bb orchestrator role set <thread> <role|pack:id|none>` with a
+  selectable built-in role, a token such as `pack:spec-writer`, or `none`.
+  From an agent thread, other values are rejected with `role-not-allowed`.
+  Setting `none` retains
+  the checks for helper threads (`role-not-allowed`) and active work
+  (`role-active`) and clears the role and pack badges. Helpers keep their
+  plugin-assigned role. Use the other `role` subcommands below to manage packs.
 - **Limitations** (§13.2 item 5, §13.3): the plugin grants and withholds only
   its own tools — provider built-ins (file edits, shell) stay governed by
   the preset's permission mode. The role's instruction reaches the agent
   only if the provider delivers BB instructions; on a provider that does
   not, the role carries no text (agy on the ACP bridge delivers it; `acp-devin`
   restores instructions after compaction via `provider-devin`).
+
+## Custom Role Packs (§42)
+
+A role pack specializes a built-in role with its own instructions, materials, tool selection and commit restrictions. The built-in role is the pack's archetype and determines how the orchestrator handles the thread.
+
+### Pack layout
+
+Each pack lives in a directory named after its `id`. Its `ROLE.md` contains YAML front matter between `---` lines followed by a Markdown instruction body.
+
+| Field | What it controls |
+|---|---|
+| `id`, `name`, `description` | Required. `id` matches the directory name. `name` and `description` identify the role to users. |
+| `extends` | Required archetype. Choose `executor`, `architect`, `auditor`, `researcher` or `orchestrator`. |
+| `defaultLevel` | Optional policy level to try when delegating with `--role` and no `--level`. |
+| `git` | `none` forbids commits, `docs-only` limits commits to predefined documentation paths, `paths` uses an allowlist, and `worktree` allows regular worktree commits within the pack's protections. Allowed modes and defaults depend on the archetype. |
+| `allowedPaths` | Required for `git: paths` only. List 1–32 repository-relative globs, such as `tests/**`. |
+| `tools` | Optional subset of the archetype's plugin tools. Omitting it uses the full set. `[]` selects none of those tools. |
+
+Optional `references/` and `templates/` directories hold `.md` or `.txt` files. The system prompt includes their filenames, and the agent reads the contents on demand through the read-only `orchestrator_role_doc` tool. Validation limits the assembled `L1` instruction (body, material index and mandatory text) to 2,500 characters in both Russian and English with `approvalMode="auto"`.
+
+### Built-in presets
+
+All eight presets ship with the plugin and require explicit installation.
+
+| Preset | `extends` | `git` | `defaultLevel` | Use |
+|---|---|---|---|---|
+| `spec-writer` | `executor` | `docs-only` | `spec` | Write implementation-ready specifications and ADRs. |
+| `qa-tester` | `executor` | `paths` | `high` | Analyze edge cases and write regression tests in allowed test paths. |
+| `devops-engineer` | `executor` | `paths` | `high` | Prepare repository changes for infrastructure and deployment. The owner handles live changes. |
+| `security-auditor` | `auditor` | `none` | `review` | Review changes for security defects and secret exposure. |
+| `ux-auditor` | `auditor` | `none` | `review` | Review usability, accessibility and consistency. |
+| `business-analyst` | `architect` | `none` | `architect` | Clarify requirements, constraints and measurable outcomes. |
+| `marketer` | `researcher` | `none` | `research` | Research markets and design measurable marketing experiments. |
+| `seo-specialist` | `researcher` | `none` | `research` | Research search intent, indexing and visibility in search and answer engines. |
+
+### 30-second quick start
+
+1. List the presets and install all of them globally or install `spec-writer` for one project. Replace angle-bracket placeholders with your values.
+
+   ```sh
+   bb orchestrator role presets
+   bb orchestrator role install --preset --all --global
+   bb orchestrator role install --preset spec-writer --project <project-id>
+   ```
+
+2. To create your own pack, generate a draft from `executor`, edit the resulting `ROLE.md` and optionally add `references/usage.md` inside the pack. Validate and install the edited directory.
+
+   ```sh
+   bb orchestrator role new my-role --from executor --dir ./.bb/orchestrator/roles
+   bb orchestrator role validate ./.bb/orchestrator/roles/my-role --project <project-id>
+   bb orchestrator role install ./.bb/orchestrator/roles/my-role --project <project-id>
+   ```
+
+3. Open **Role ▾** in the new-chat or thread composer and select the pack by name. The menu shows its archetype. A change to an existing thread takes effect on its next turn.
+4. To dispatch with a pack, run `bb orchestrator delegate <TASK-KEY> --role <id>` as the coordinator. With no `--level`, the plugin uses `defaultLevel` if it exists in the task project's policy, or the first matching level otherwise. The final level's role must match `extends`. Set `policy.levels.<level>.rolePack` to the bare pack ID to use it when delegating at that level without `--role`.
+
+### Inspect, export or deactivate a pack
+
+| Command | Result |
+|---|---|
+| `bb orchestrator role list --project <project-id>` | List global and project packs, including inactive entries. Omit `--project` for global packs only. |
+| `bb orchestrator role show my-role --project <project-id> --json` | Inspect the revision and get its `revId`. |
+| `bb orchestrator role doc --rev <rev-id>` | List the materials in the revision. Omit `--rev` from a thread to use its bound revision. |
+| `bb orchestrator role doc references/usage.md --rev <rev-id>` | Read a material by its exact relative path. |
+| `bb orchestrator role export my-role --dir . --project <project-id>` | Write the manifest and materials to a new `./my-role` directory inside the existing output directory. |
+| `bb orchestrator role remove my-role --project <project-id>` | Deactivate the project pack. References from live threads, active rounds or configuration can block removal with `role-pack-in-use`. |
+
+### Safety and scope
+
+- Installation compiles the pack into an immutable SQLite revision. The plugin binds threads and delegated rounds to revisions. Edits on disk take effect after explicit installation, with no `fs.watch`. An active project pack normally takes precedence over a global pack with the same ID.
+- Installing, deactivating and using `role new --install` are `owner-only` operations from the BB owner's terminal outside an agent thread. Assigning a built-in role or pack through `role set` requires the same context. The existing `role set <thread> none` behavior is preserved.
+- The anti-nesting rule reserves packs with `extends: orchestrator` for global installation and root threads that are neither delegated threads nor helpers. These packs take precedence over project packs with the same ID and cannot be delegated.
+- The `pre-commit` hook checks staged changes against the pack's commit rules. The server independently checks the delegated round's commit range with `verifyRolePackPathsRange` before accepting the result and again before merging. It uses the revision pinned at dispatch, even if the thread changes role.
+
+See the [Custom Role Packs specification](../../docs/specs/orchestrator-custom-roles.md) and [ADR 0083](../../docs/adr/0083-orchestrator-custom-role-packs.md).
 
 ## Coordinator worktrees
 
@@ -552,7 +628,7 @@ only the commands run.
   "projects": {
     "proj_repo": {
       "postPublish": {
-        "checkout": "/home/example/bb-addons",
+        "checkout": "/example/bb-addons",
         "branch": "main",
         "reloadPlugins": true
       }
@@ -576,7 +652,7 @@ when configured, else the repository's main directory. The env carries
 "postPublish": {
   "on": "published",
   "commands": [
-    { "name": "deploy", "run": ["/home/example/deploy.sh", "main"],
+    { "name": "deploy", "run": ["/example/deploy.sh", "main"],
       "timeoutSec": 600, "stopOnFail": true },
     { "name": "docs", "command": "mkdocs build",
       "when": ["docs/**", "mkdocs.yml"] }
@@ -632,15 +708,15 @@ GitLab via `command` (example with `glab` wrapper scripts):
   "target": { "action": "pr", "branch": "main" },
   "prProvider": {
     "type": "command",
-    "create": ["/home/example/tools/mr-create.sh"],
-    "view": ["/home/example/tools/mr-view.sh"],
-    "find": ["/home/example/tools/mr-find.sh"]
+    "create": ["/example/tools/mr-create.sh"],
+    "view": ["/example/tools/mr-view.sh"],
+    "find": ["/example/tools/mr-find.sh"]
   }
 }
 ```
 
 ```sh
-# /home/example/tools/mr-view.sh — prints the tracking JSON
+# /example/tools/mr-view.sh — prints the tracking JSON
 glab mr view "$ORCH_PR_URL" -F json | jq '{
   state: (if .state == "merged" then "MERGED"
           elif .state == "closed" then "CLOSED" else "OPEN" end),
@@ -692,14 +768,14 @@ produces no events.
   {
     "name": "chat",
     "on": ["release.published", "pr.merged"],
-    "run": ["/home/example/tools/notify-chat.sh"],
+    "run": ["/example/tools/notify-chat.sh"],
     "timeoutSec": 120,
     "notifyOnFail": true
   },
   {
     "name": "stalled-watch",
     "on": ["delegation.stalled"],
-    "run": ["/home/example/tools/stalled.sh"],
+    "run": ["/example/tools/stalled.sh"],
     "projects": ["proj_repo"]
   }
 ]
@@ -757,7 +833,7 @@ that continue a human's chat (empty by default).
 
 ```json
 "roleTexts": "{\"orchestrator\": \"- Owner reports go in Russian.\"}",
-"handoffPath": "/home/example/HANDOFF.md",
+"handoffPath": "/example/HANDOFF.md",
 "userThreadPlugins": "handoff external-compact"
 ```
 
