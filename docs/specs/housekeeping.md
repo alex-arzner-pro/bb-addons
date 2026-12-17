@@ -1,8 +1,8 @@
 ---
 title: housekeeping — единая уборка BB (треды, хранилища, рабочие копии, временные файлы)
 status: approved
-updated: 2026-12-05
-revision: 13 (инвариант упаковки: §8 — пакеты, импортируемые серверным entry и рантайм-модулями (включая `zod`), только в `dependencies`, потому что `git:`-установки ставят пакеты с `--omit=dev`; §11 п.18 — приёмка production-only установки и сборки; 12 — PLUG-473, правки spec_review r11: §8 — каждый проход `threads.archiveIdle` запрашивает оба источника защиты независимо от числа кандидатов (`housekeepingProtection` минимум один раз, при пустом списке — `threadIds: []`; `automations_overview` один раз); §9 — `report --module M` запускает модуль и при выключенном модуле, и при выключенном плагине (`config.enabled: false`), только dry-run; определение `itemsExamined` для `threads.archiveIdle`; поле `protection.checked` `{ automations, orchestrator }`; §10, §11 п.16–17 — критерий боевого включения требует оба `protection.checked` равными `true` и живую проверку `bb housekeeping report --module storage.native --json`; 11 — PLUG-473, правки повторного spec_review: §6.2 — определение скрытого субагента (`visibility === "hidden"` и непустой `parentThreadId`, скрытый корень субагентом не является), перепроверка заново перечисляет потомков через `experimental_listDescendants` и читает каждого; §8 — нормативные поля ответа `automations_overview` (`execution.targetThreadId`, `execution.script`, `execution.scriptFile` + `execution.storedScriptPath`, `trigger.triggerType`, `trigger.cron`), прочие поля — только терпимые запасные; §9 — машиночитаемый результат `threads.archiveIdle` (`protection.unavailable`, `candidateReport`); §10, §11 п.16 — проверяемый критерий боевого включения по `bb housekeeping report --module threads.archiveIdle --json`; 10 — PLUG-473, правки spec_review: §6.2 — инвариант «видимые неархивированные треды не архивируются и не удаляются» абсолютен при любом значении `archiveRootThreads`, неизвестная видимость = видимая, `true` разрешает только скрытые корневые треды, перепроверка перед архивацией с пропуском при любой ошибке; §4.1 — строка архивации; §7 — `archiveRootThreads` только boolean; §8 — точные поля путей скрипта и лимит 1 МБ, fail-closed при нечитаемом теле активной script-автоматизации, точное определение повторяющейся автоматизации; §10 — критерий боевого включения по живому `report`; §11 — пункты 13–16; 9 — PLUG-473, блокеры боевого включения: §6.2 — флаг `archiveRootThreads` (по умолчанию `false`) и инвариант владельца «видимые неархивированные треды сайдбара плагин не архивирует и не удаляет»; §7 — ключ в примере; §8 — у каждого вызова `callRpc` Zod `outputSchema`, список автоматизаций через `automations_overview` (вход `null`) вместо `automations_list` с `{}` (HTTP 400), защита тредов, упомянутых в теле активных script-автоматизаций; 8 — PLUG-445, правки по аудиту выкладки без смены поведения: §6.1 — условие запуска описано по фактической проверке `backupCheck` (сервис по умолчанию, необязательный `command`, `maxAgeHours`, `minFreeDiskGb`, запрет локальной копии `bb.db`); §7 — пояснение и пример необязательного ключа `command`; §10 этап 0 — снят остаток ложного блокера (проверка штатного плагина и её критерий перехода); 7 — PLUG-445, перенумерация ADR-0045 → ADR-0046: номер 0045 занят ADR remote-thread-pills, поведение не меняется; 6 — PLUG-445, выравнивание текста под §8 и код без смены поведения: §6.3 — модуль для проектов, не управляемых уборщиком оркестратора, при недоступности оркестратора каждый проект пропускается fail-closed; §12.4 — пропуск по одному проекту, не всего прохода; 5 — PLUG-445, правки strict-ревью: в §8 проверка спасённой работы и граница с уборщиком разделены на две строки по коду — граница вызывается всегда и fail-closed пропускает каждый проект §6.3; точный охват fail-closed §6.1, §6.2 для данных защиты; 4 — PLUG-445: фиксация RPC orchestrator.housekeepingProtection в §8 с fail-closed семантикой, точный ключ idleDays в §6.2/§7, обезличивание хоста бэкапа в §12.2; 3 — корни поддеревьев, пагинация, archiveHiddenSubagents, hiddenAfterDays; 2 — решения владельца утверждены 28.11)
+updated: 2026-12-17
+revision: 14 (2026-12-17, PLUG-544, ADR-0046 доп. — §5 п.11: `bb.db` не открывается из процесса плагина ни одним драйвером SQLite (`node:sqlite`, `better-sqlite3`), разрешён только `stat` размеров в `report.health`; §8: счётчик событий треда — `SdkThreadEventReader` [new] поверх `bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1", signal })` вместо `SqliteThreadEventReader`, кэш с `bypassCache` и `clearCache()`, дедупликация, `concurrency = 4`, таймаут 5 с на вызов, fail-closed без подмены нулём, пропуск удалённого треда только в `report.health`; §6.7 — источник счётчика; §11 п.19–21 — статический тест и тесты читателя); 13 (инвариант упаковки: §8 — пакеты, импортируемые серверным entry и рантайм-модулями (включая `zod`), только в `dependencies`, потому что `git:`-установки ставят пакеты с `--omit=dev`; §11 п.18 — приёмка production-only установки и сборки; 12 — PLUG-473, правки spec_review r11: §8 — каждый проход `threads.archiveIdle` запрашивает оба источника защиты независимо от числа кандидатов (`housekeepingProtection` минимум один раз, при пустом списке — `threadIds: []`; `automations_overview` один раз); §9 — `report --module M` запускает модуль и при выключенном модуле, и при выключенном плагине (`config.enabled: false`), только dry-run; определение `itemsExamined` для `threads.archiveIdle`; поле `protection.checked` `{ automations, orchestrator }`; §10, §11 п.16–17 — критерий боевого включения требует оба `protection.checked` равными `true` и живую проверку `bb housekeeping report --module storage.native --json`; 11 — PLUG-473, правки повторного spec_review: §6.2 — определение скрытого субагента (`visibility === "hidden"` и непустой `parentThreadId`, скрытый корень субагентом не является), перепроверка заново перечисляет потомков через `experimental_listDescendants` и читает каждого; §8 — нормативные поля ответа `automations_overview` (`execution.targetThreadId`, `execution.script`, `execution.scriptFile` + `execution.storedScriptPath`, `trigger.triggerType`, `trigger.cron`), прочие поля — только терпимые запасные; §9 — машиночитаемый результат `threads.archiveIdle` (`protection.unavailable`, `candidateReport`); §10, §11 п.16 — проверяемый критерий боевого включения по `bb housekeeping report --module threads.archiveIdle --json`; 10 — PLUG-473, правки spec_review: §6.2 — инвариант «видимые неархивированные треды не архивируются и не удаляются» абсолютен при любом значении `archiveRootThreads`, неизвестная видимость = видимая, `true` разрешает только скрытые корневые треды, перепроверка перед архивацией с пропуском при любой ошибке; §4.1 — строка архивации; §7 — `archiveRootThreads` только boolean; §8 — точные поля путей скрипта и лимит 1 МБ, fail-closed при нечитаемом теле активной script-автоматизации, точное определение повторяющейся автоматизации; §10 — критерий боевого включения по живому `report`; §11 — пункты 13–16; 9 — PLUG-473, блокеры боевого включения: §6.2 — флаг `archiveRootThreads` (по умолчанию `false`) и инвариант владельца «видимые неархивированные треды сайдбара плагин не архивирует и не удаляет»; §7 — ключ в примере; §8 — у каждого вызова `callRpc` Zod `outputSchema`, список автоматизаций через `automations_overview` (вход `null`) вместо `automations_list` с `{}` (HTTP 400), защита тредов, упомянутых в теле активных script-автоматизаций; 8 — PLUG-445, правки по аудиту выкладки без смены поведения: §6.1 — условие запуска описано по фактической проверке `backupCheck` (сервис по умолчанию, необязательный `command`, `maxAgeHours`, `minFreeDiskGb`, запрет локальной копии `bb.db`); §7 — пояснение и пример необязательного ключа `command`; §10 этап 0 — снят остаток ложного блокера (проверка штатного плагина и её критерий перехода); 7 — PLUG-445, перенумерация ADR-0045 → ADR-0046: номер 0045 занят ADR remote-thread-pills, поведение не меняется; 6 — PLUG-445, выравнивание текста под §8 и код без смены поведения: §6.3 — модуль для проектов, не управляемых уборщиком оркестратора, при недоступности оркестратора каждый проект пропускается fail-closed; §12.4 — пропуск по одному проекту, не всего прохода; 5 — PLUG-445, правки strict-ревью: в §8 проверка спасённой работы и граница с уборщиком разделены на две строки по коду — граница вызывается всегда и fail-closed пропускает каждый проект §6.3; точный охват fail-closed §6.1, §6.2 для данных защиты; 4 — PLUG-445: фиксация RPC orchestrator.housekeepingProtection в §8 с fail-closed семантикой, точный ключ idleDays в §6.2/§7, обезличивание хоста бэкапа в §12.2; 3 — корни поддеревьев, пагинация, archiveHiddenSubagents, hiddenAfterDays; 2 — решения владельца утверждены 28.11)
 ---
 
 # housekeeping
@@ -162,6 +162,7 @@ flowchart TD
 8. **Потолок на проход.** Каждый модуль удаляет не больше заданного числа объектов за запуск.
 9. **Каждое удаление — запись в журнале**: что, по какому правилу, сколько байт, какие проверки пройдены.
 10. **Перепроверка перед действием.** Кандидат отобран по снимку, условия проверяются заново непосредственно перед удалением.
+11. **`bb.db` из процесса плагина не открывается** (ADR-0046, дополнение 2026-12-17). Ни одним драйвером SQLite (`node:sqlite`, `better-sqlite3` или любым другим), ни на чтение, ни на запись, ни в режиме read-only. Треды и их события плагин читает только через SDK ядра (§8, «Счётчик событий треда»). Единственное допустимое обращение к файлам базы — `stat` размеров `bb.db` и `bb.db-wal` в `report.health` (`src/modules/report-health.ts`, §6.7): `stat(2)` не открывает дескриптор файла и не трогает его блокировки. Собственный журнал плагина живёт в `bb.storage.database()` и к `bb.db` не относится.
 
 ## 6. Модули
 
@@ -240,8 +241,8 @@ flowchart TD
 
 Только отчёт, ничего не удаляет:
 
-- размер базы, доля событий в архивных тредах, свободные страницы;
-- треды тяжелее порога (по умолчанию 25 000 событий) — кандидаты на перенос в свежий тред;
+- размер базы, доля событий в архивных тредах, свободные страницы (размер `bb.db` и `bb.db-wal` — только через `stat`, файл базы не открывается, §5 п.11);
+- треды тяжелее порога (по умолчанию 25 000 событий) — кандидаты на перенос в свежий тред; число событий треда берётся из SDK через `SdkThreadEventReader` [new] (§8, «Счётчик событий треда»), тред, удалённый между `threads.list` и `threads.events.list`, пропускается из списка без падения отчёта;
 - свободное место на диске по машинам;
 - что каждый модуль удалил бы в режиме `apply`.
 
@@ -303,6 +304,7 @@ flowchart TD
 | Зависимость | Нужна для | Если нет |
 |---|---|---|
 | SDK тредов (`archive`, `delete`, список) | §6.1, §6.2 | плагин не запускается |
+| SDK событий тредов (`threads.events.list`) | счётчик событий: VETO гигантов в §6.2, §6.7, `giant-thread-summary` (§9) | метода нет, вызов упал или не уложился в 5 с — ошибка пробрасывается, нулём не подменяется (fail-closed): §6.2 пропускает проход или кандидата без архивации, §6.7 завершается `status: "error"`, `giant-thread-summary` — ошибкой команды. Исключение одно: в §6.7 тред, которого уже нет (структурная ошибка «не найден»), пропускается из списка гигантов. Подробно — «Счётчик событий треда» ниже |
 | `bb--storage-retention` | §6.4 | модуль выключен, предупреждение; остальные работают |
 | `bb-plugin-orchestrator` (`orchestrator.housekeepingProtection`, вход `threadIds`) | спасённая работа (`protect.orchestratorRescue`), §6.1, §6.2 | если `protect.orchestratorRescue: false`, проверка не вызывается и отсутствие плагина игнорируется; при `true` отсутствие плагина или метода, ошибка вызова или невалидный ответ (не объект, `undeliveredRescueThreadIds` не массив строк) — fail-closed: модули §6.1 и §6.2 пропускают весь проход |
 | `bb-plugin-orchestrator` (`orchestrator.housekeepingProtection`, вход `projectIds`) | граница с уборщиком оркестратора (`janitor`), §6.3 | проверка вызывается **всегда**, независимо от `protect.orchestratorRescue`, отдельным вызовом на каждый проект из `modules["git.copies"].projects`. Отсутствие оркестратора или метода, ошибка вызова или ответ не-объект — fail-closed: проект считается управляемым оркестратором и пропускается как ошибка настройки (запись в журнал со `status: failed`, причина «Managed by orchestrator (boundary collision)»); на хосте без оркестратора §6.3 поэтому не обслуживает ни одного проекта. Это консервативное поведение по контракту аудита. Ответ-объект, где `janitorConfigured` или `janitorEnabled` не `true`, значит «уборщик выключен» — проект обслуживается; при включённом уборщике проект обслуживается, только если он есть в `janitorExcludedProjectIds` |
@@ -342,6 +344,64 @@ flowchart TD
 
 > [!NOTE]
 > Зависание сервера 28.11 17:30 UTC (223–228с) было вызвано синхронным `chmodRecursive` публикации release #496 (PLUG-439) в `bb-plugin-orchestrator` (форензика `server.41.log` + `orchestrator/data.db`), а не штатным `bb--storage-retention`. Ложный блокер со штатного retention снят. Все вызовы SDK/RPC из housekeeping выполняются строго асинхронно ограниченными батчами (с yield в event loop между итерациями), исключая блокировку event loop.
+
+### Счётчик событий треда — только через SDK
+
+> [!IMPORTANT]
+> ADR-0046, дополнение 2026-12-17 (PLUG-544). Плагин работает в процессе сервера BB, который уже держит `bb.db` в режиме WAL своей копией SQLite. Вторая копия SQLite в том же процессе (прежний `SqliteThreadEventReader` на `node:sqlite`) при закрытии своего дескриптора снимает все POSIX-блокировки (`fcntl`) процесса на `bb.db` и `bb.db-shm` — риск падения всего сервера по `SIGBUS` при контрольной точке WAL и порчи базы. Поэтому класс `SqliteThreadEventReader` и импорт `node:sqlite` удаляются, а прямое открытие `bb.db` запрещено (§5 п.11).
+
+**Интерфейс.** `ThreadEventReader` (`src/thread-events.ts`) сохраняется:
+
+```ts
+export interface ThreadEventReader {
+  getEventCount(threadId: string, options?: { bypassCache?: boolean }): Promise<number>;
+  getEventCounts(threadIds: string[], options?: { skipNotFound?: boolean }): Promise<Map<string, number>>;
+  clearCache?(): void;
+  close?(): void;
+}
+```
+
+Новое в нём только необязательное `options.skipNotFound` [new] у `getEventCounts`. `MockThreadEventReader` для тестов поддерживает ту же сигнатуру.
+
+**Реализация по умолчанию — `SdkThreadEventReader` [new]** (`src/thread-events.ts`). Её создаёт движок (`src/engine.ts`) из `deps.sdkThreads`, если `deps.eventReader` не передан; `dataDir` движку для читателя больше не нужен (остаётся для `stat` в §6.7). Число событий треда — `seq` его самого свежего события:
+
+```ts
+const rows = await sdkThreads.events.list({
+  threadId,
+  order: "desc",
+  limit: "1",
+  signal: AbortSignal.timeout(EVENT_COUNT_TIMEOUT_MS),
+});
+const count = rows[0]?.seq ?? 0;
+```
+
+- Сигнатура по `@get-bb/plugin-sdk@0.6.132`: `bb.sdk.threads.events.list(args: ThreadEventsListArgs): Promise<ThreadEventRow[]>`, где `ThreadEventsListArgs = { threadId: string; order?: "asc" | "desc"; limit?: string; afterSeq?: string; beforeSeq?: string; types?: …; signal?: AbortSignal }`, у строки `ThreadEventRow` есть `seq: number`. `limit` — строка, не число.
+- Величина та же, что `MAX(sequence)` по треду в прежнем запросе к `events`, поэтому порог `heavyThreadEvents` (§7) и VETO гигантов (§6.2, §12.5) не меняются.
+- Узкий тип SDK — `SdkThreadEventsLike` [new]: `{ events?: { list(args: { threadId: string; order?: "asc" | "desc"; limit?: string; signal?: AbortSignal }): Promise<Array<{ seq: number }>> } }`. `SdkThreadsApi` (`src/modules/threads-delete-archived.ts`), который движок получает как `deps.sdkThreads`, дополняется необязательным полем `events` этого типа. Если у SDK нет `events.list`, плагин загружается, но каждый вызов читателя завершается ошибкой «`threads.events.list` is unavailable» (fail-closed, ниже).
+
+**Кэш.** In-memory `Map<string, number>` внутри читателя. В кэш попадает только успешно прочитанное значение. `getEventCount(id)` без опций отдаёт значение из кэша, если оно есть; `{ bypassCache: true }` всегда идёт в SDK и обновляет кэш. `clearCache()` движок вызывает перед каждым проходом и командой, как сейчас.
+
+**Пакетное чтение `getEventCounts(threadIds, options?)`.**
+
+- входные `threadIds` дедуплицируются: повтор идентификатора — один вызов SDK;
+- идентификаторы с значением в кэше в SDK не ходят;
+- остальные читаются не больше чем `EVENT_COUNT_CONCURRENCY = 4` [new] одновременными вызовами `events.list`;
+- у каждого вызова свой `AbortSignal.timeout(EVENT_COUNT_TIMEOUT_MS)`, `EVENT_COUNT_TIMEOUT_MS = 5_000` [new];
+- первая ошибка (кроме пропускаемой по `skipNotFound`) останавливает запуск новых вызовов, и промис отклоняется этой ошибкой; частичный результат наружу не отдаётся;
+- в результате есть ключ для каждого входного идентификатора, кроме пропущенных по `skipNotFound`.
+
+**Fail-closed (PLUG-473, r12).** Нулём считается только подтверждённый пустой ответ: `events.list` вернул массив `[]` — у треда 0 событий. Всё остальное — исключение SDK, таймаут или отмена сигнала, ответ не массив, `seq` первой строки не конечное неотрицательное число, отсутствие `events.list` — пробрасывается наверх как ошибка, нулём не подменяется и в кэш не попадает.
+
+| Потребитель | Вызов | Ошибка чтения |
+|---|---|---|
+| §6.2 `threads.archiveIdle`, снимок (`src/modules/threads-archive-idle.ts`) | `getEventCounts(кандидаты и их потомки)` без `skipNotFound` | весь проход `status: "error"`, ни одной архивации, причина в журнале (как сейчас) |
+| §6.2, перепроверка перед `sdk.threads.archive` | `getEventCount(id, { bypassCache: true })` для кандидата и каждого свежего потомка | кандидат пропускается без архивации с причиной в журнале; ненайденный тред или потомок тоже блокирует архивацию — `skipNotFound` в §6.2 не применяется никогда |
+| §6.7 `report.health` (`src/modules/report-health.ts`) | `getEventCounts(все треды, { skipNotFound: true })` | тред, которого уже нет, выпадает из списка гигантов, отчёт продолжается; любая другая ошибка — `status: "error"` (как сейчас) |
+| `giant-thread-summary` (`src/modules/giant-thread-summary.ts`) | `getEventCount(threadId)` | команда завершается ошибкой, сводка не строится |
+
+**Что считается «тред не найден».** Только структурная ошибка SDK, которую распознаёт `isThreadNotFoundError` [new] (`src/thread-events.ts`): поле `code` равно `"not_found"` или `"thread_not_found"`, либо поле `status` или `statusCode` равно `404`. Текст сообщения не разбирается; таймаут, отмена и любая другая ошибка «не найден» не считаются.
+
+**Запрет регрессии.** Статический тест `tests/no-direct-bb-db.test.ts` [new] обходит `server.ts` и все `src/**/*.ts` плагина и требует: 0 вхождений `node:sqlite`, `DatabaseSync` и `better-sqlite3`; строка `bb.db` встречается только в `src/modules/report-health.ts` (пути для `stat`) и `src/backup-check.ts` (текст отказа проверки локальной копии, §6.1). Тесты (`tests/**`) могут использовать SQLite для собственных фикстур в памяти, но не открывают `bb.db`.
 
 ## 9. Команды
 
@@ -438,6 +498,9 @@ bb housekeeping report --module storage.native --json
 16. Живой `bb housekeeping report --module threads.archiveIdle --json` после выкладки проходит критерий боевого включения §10: один результат модуля, `status: "ok"`, `itemsExamined > 0`, `protection.checked.orchestrator == true`, `protection.checked.automations == true`, пустой `protection.unavailable`, `candidateReport.byVisibility.visible == 0`, `candidateReport.byVisibility.unknown == 0`, `candidateReport.nonHidden == 0`. Живой `bb housekeeping report --module storage.native --json` даёт один результат модуля со `status: "ok"` без `error`. Поля `protection.checked`, `protection.unavailable` и `candidateReport` (§9) есть в выводе и проверяются тестами.
 17. Проход `threads.archiveIdle` без единого кандидата (настройки по умолчанию) вызывает `orchestrator.housekeepingProtection` ровно один раз со входом `{ threadIds: [] }` и `automations_overview` ровно один раз, и выставляет оба `protection.checked` в `true`; сбой любого из этих вызовов попадает в `protection.unavailable`. `itemsExamined` равен числу просмотренных живых тредов, а не кандидатов. `report --module M` запускает модуль в dry-run и при `modules[M].enabled: false`, и при `config.enabled: false`, ничего не меняя. Проверяется unit- и интеграционными тестами.
 18. Production-only установка во временной копии плагина (`npm ci --omit=dev`, без `devDependencies`) разрешает `zod` и все прочие рантайм-импорты, и `bb plugin build` собирает housekeeping без ошибки неразрешённого пакета. `package.json` и `package-lock.json` синхронизированы (`npm ci` не меняет lock-файл); `npm test` проходит.
+19. В `server.ts` и `src/**/*.ts` плагина 0 вхождений `node:sqlite`, `DatabaseSync` и `better-sqlite3`, класса `SqliteThreadEventReader` нет; строка `bb.db` есть только в `src/modules/report-health.ts` (`stat` размеров) и `src/backup-check.ts` (текст отказа). Проверяется статическим тестом `tests/no-direct-bb-db.test.ts` [new] (§8, «Счётчик событий треда», §5 п.11).
+20. `SdkThreadEventReader` [new] проверяется unit-тестами на поддельном SDK (`tests/thread-events.test.ts` переписывается без `node:sqlite`): вызов `events.list` ровно с `{ threadId, order: "desc", limit: "1", signal }`; `[]` даёт 0, `[{ seq: N }]` даёт `N`; кэш, `bypassCache: true` и `clearCache()`; дедупликация входа `getEventCounts`; не больше `EVENT_COUNT_CONCURRENCY = 4` [new] одновременных вызовов; вызов дольше `EVENT_COUNT_TIMEOUT_MS = 5_000` [new] отклоняется по сигналу; исключение, неверный ответ и отсутствие `events.list` пробрасываются, не дают 0 и не кэшируются; структурная ошибка «не найден» пропускается только при `skipNotFound: true`, при его отсутствии — пробрасывается.
+21. Fail-closed по счётчику событий: `threads.archiveIdle` при ошибке чтения в снимке завершает проход `status: "error"` без архиваций, а при ошибке перепроверки (включая «не найден») пропускает кандидата без `sdk.threads.archive`; `report.health` с удалённым между `threads.list` и `threads.events.list` тредом даёт `status: "ok"`, и этого треда нет в списке гигантов, а с любой другой ошибкой чтения даёт `status: "error"`; размеры базы по-прежнему берутся `stat` без открытия файла. Проверяется unit-тестами модулей.
 
 ## 12. Утверждённые решения владельца (28.11.2026)
 
